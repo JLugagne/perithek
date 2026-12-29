@@ -1,0 +1,6 @@
+domain: sandbox
+prefix: SBX
+title: Sandbox backend integration
+description: Abstraction over the sbx CLI, sandbox name resolution, direct subprocess invocation without a shell, and real-time event stream synchronization.
+depends_on:
+  - security

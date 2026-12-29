@@ -1,0 +1,12 @@
+domain: network
+terms:
+  - term: notification feed
+    definition: A fixed-capacity ring buffer of network and sandbox alert entries with repetition deduplication.
+  - term: approval request
+    definition: An open access request from the sbx daemon that awaits an explicit host-user decision through sbx policy approval respond.
+  - term: connection log
+    definition: The list of allowed and blocked network connections reported by sbx policy log for the active sandbox.
+  - term: sandbox network rule
+    definition: A host allow or deny policy rule scoped exclusively to the active sandbox via the --sandbox flag.
+  - term: deduplication count
+    definition: The integer counter that collapses consecutive or repeated block alerts for the same host into one entry with an xN suffix.

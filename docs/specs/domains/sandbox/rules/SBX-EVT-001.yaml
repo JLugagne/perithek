@@ -1,0 +1,53 @@
+id: SBX-EVT-001
+domain: sandbox
+title: Daemon event stream consumption and reconnect resynchronization
+status: validated
+rev: 2
+validated_hash: ad8ccfa9
+glossary_hash: 6d9718b4
+statement: |
+  Perithek must subscribe to the real-time event stream via sbx events --json on a dedicated OS thread with a bounded queue.
+  Perithek must run resynchronization on initial connect, reconnect, queue overflow, and sandbox recreation without periodic poll loops.
+terms:
+  - event stream
+  - resynchronization
+  - sandbox
+  - sandbox name
+invariants:
+  - id: SBX-EVT-001.I1
+    text: The event worker reads sbx events --no-input --json line by line with a 64 KiB line limit. Parsed events enter a 256-entry bounded queue, and oversized lines drain to the next newline and count as malformed.
+  - id: SBX-EVT-001.I2
+    text: Perithek filters arrived events to the active sandbox name and ignores events for unrelated sandboxes.
+  - id: SBX-EVT-001.I3
+    text: Resynchronization runs sbx ls, sbx policy approval ls, and sbx policy log <sandbox> (each with --no-input --json) on startup, reconnect, queue overflow, and sandbox recreation. Startup resynchronization sets per-host baselines without an unread_count increment. Live blocked events advance baselines, reconnect or overflow resynchronization counts only positive deltas, and sandbox recreation resets baselines and stale approvals.
+  - id: SBX-EVT-001.I4
+    text: When the event stream disconnects, the stream thread retries with bounded exponential backoff until shutdown.
+  - id: SBX-EVT-001.I5
+    text: When the 256-entry queue is full, perithek drops the oldest non-approval event (or the oldest entry if all entries are approvals). Perithek then sets a resync flag to trigger resynchronization.
+  - id: SBX-EVT-001.I6
+    text: Perithek tracks malformed or oversized event lines with a clamped u64 diagnostic counter that resets on process start.
+  - id: SBX-EVT-001.I7
+    text: On normal or signal exit, perithek signals the event worker to stop and joins its thread. Before join, perithek terminates and reaps the sbx events child with SIGTERM, bounded wait, and SIGKILL fallback.
+scenarios:
+  - id: SBX-EVT-001.S1
+    given: The event stream is connected for sandbox claude-demo.
+    when: The daemon emits a blocked-network event for claude-demo.
+    then: Perithek enqueues the event, updates the notification feed, and increments the unread counter.
+  - id: SBX-EVT-001.S2
+    given: The sbx events --json child process exits unexpectedly.
+    when: The stream worker reconnects after backoff.
+    then: Perithek runs full resynchronization so sandbox status, approval counts, and blocked logs match daemon state.
+errors:
+  - id: SBX-EVT-001.E1
+    when: An event line contains invalid JSON or an unknown event type.
+    response: Perithek ignores the line, keeps the stream open, and increments the clamped diagnostic counter.
+  - id: SBX-EVT-001.E2
+    when: The event stream disconnects or resynchronization fails because sandboxd is unreachable.
+    response: Perithek keeps the last known state and displays a sanitized offline indicator in the status bar. Perithek clears the indicator once resynchronization succeeds after reconnect.
+links:
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SBX-NAM-001
+  - type: depends_on
+    target: SEC-DSP-001

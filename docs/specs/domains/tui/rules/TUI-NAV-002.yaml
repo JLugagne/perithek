@@ -1,0 +1,51 @@
+id: TUI-NAV-002
+domain: tui
+title: Active PTY key passthrough and shortcut interception
+status: validated
+rev: 2
+validated_hash: 879e53e0
+glossary_hash: 8ae0a412
+statement: |
+  When focus mode is AGENT or VM, perithek must intercept only the configured host shortcut, guest shortcut, and local VT scrollback keys (TRM-RND-001.I4).
+  Perithek must forward every other keyboard event, control sequence, and bracketed paste payload directly to the active PTY.
+terms:
+  - focus mode
+invariants:
+  - id: TUI-NAV-002.I1
+    text: In focus mode AGENT or VM, every key event goes verbatim to the active PTY master fd. The only exceptions are the configured shortcuts and Shift+PageUp/Shift+PageDown when VT mouse mode is off (TRM-RND-001.I4).
+  - id: TUI-NAV-002.I2
+    text: The guest shortcut in focus mode AGENT or VM toggles between the agent PTY and VM console PTY without PTY passthrough.
+  - id: TUI-NAV-002.I3
+    text: The host shortcut never forwards its bytes to the active PTY.
+  - id: TUI-NAV-002.I4
+    text: In focus mode MENU, the menu consumes all keyboard events, mouse events, and bracketed paste payloads and sends zero bytes to either PTY.
+  - id: TUI-NAV-002.I5
+    text: In focus mode DIALOG, keyboard events, mouse events, and bracketed paste payloads go only to the active dialog and never reach either PTY. Perithek consumes the configured host shortcut and guest shortcut without PTY switches, menu opens, or stray text.
+scenarios:
+  - id: TUI-NAV-002.S1
+    given: Focus mode is AGENT with default shortcuts Alt+H and Alt+G.
+    when: The host-user presses Ctrl+C, Esc, or Alt+X.
+    then: Perithek writes the encoded key bytes directly to the agent PTY.
+  - id: TUI-NAV-002.S2
+    given: Focus mode is DIALOG because the Secrets dialog is open.
+    when: The host-user pastes a token via bracketed paste into the masked input field.
+    then: The paste enters only the masked input field and zero bytes reach either PTY.
+  - id: TUI-NAV-002.S3
+    given: Focus mode is MENU.
+    when: The host-user triggers a bracketed paste.
+    then: Perithek discards the pasted payload and keeps both PTYs untouched.
+errors:
+  - id: TUI-NAV-002.E1
+    when: A write to the active PTY master fd returns EPIPE or EIO because the child exited.
+    response: Perithek stops writes to that fd and delegates lifecycle transition to the PTY manager without a panic.
+links:
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: TUI-NAV-001
+  - type: depends_on
+    target: TRM-PTY-001
+  - type: depends_on
+    target: TRM-PTY-002
+  - type: relates_to
+    target: TRM-RND-001

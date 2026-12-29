@@ -1,0 +1,45 @@
+id: TUI-BAR-001
+domain: tui
+title: Bottom status bar layout, focus badge, and live counters
+status: validated
+rev: 2
+validated_hash: e6c5ac37
+glossary_hash: db68b96b
+statement: |
+  Perithek must display a single-row status bar at the bottom of the terminal at all times.
+  The status bar must show the sanitized sandbox name, a color-coded focus badge (AGENT or VM), the agent name, open approvals, and the unread counter.
+terms:
+  - status bar
+  - focus mode
+  - unread counter
+invariants:
+  - id: TUI-BAR-001.I1
+    text: The status bar occupies the last terminal row (row H - 1 in 0-based coordinates).
+  - id: TUI-BAR-001.I2
+    text: The status bar distinguishes AGENT and VM focus mode (plus MENU and DIALOG overlay badges when open) with distinct dedicated badge colors and explicit labels.
+  - id: TUI-BAR-001.I3
+    text: The status bar displays the sanitized sandbox name, agent name, optional active template label (tpl:<filename>), and configured shortcut hints. It also displays open approval count, unread counter, and a sanitized daemon offline indicator when sandboxd is unreachable (SBX-EVT-001.E2).
+  - id: TUI-BAR-001.I4
+    text: Every string drawn in the status bar passes through SEC-DSP-001 sanitization and truncates cleanly to width W without line wrap.
+scenarios:
+  - id: TUI-BAR-001.S1
+    given: Sandbox claude-demo runs claude with focus on AGENT, 2 open approvals, and 5 unread blocked alerts.
+    when: Perithek draws the status bar.
+    then: The bottom row shows the AGENT badge in the agent color, claude-demo, claude, approval count 2, and unread count 5.
+  - id: TUI-BAR-001.S2
+    given: The host-user presses the guest shortcut to enter the VM console PTY.
+    when: Perithek redraws the status bar.
+    then: The focus badge switches to VM in the dedicated VM color.
+errors:
+  - id: TUI-BAR-001.E1
+    when: Terminal width W is less than 80 columns.
+    response: Perithek keeps the focus badge, offline indicator (if offline), approval count, and unread counter visible. It hides secondary segments (agent, template, shortcut hints) and truncates the sandbox name with an ellipsis.
+links:
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: TRM-RND-001
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: SBX-EVT-001

@@ -1,0 +1,24 @@
+root: docs/specs
+tags:
+  - implements
+  - test
+  - integration
+  - e2e
+  - contract
+defaults:
+  verify:
+    - test
+    - integration
+  verify_mode: any
+  rule_implementation: true
+scan:
+  exclude:
+    - .git
+    - node_modules
+    - vendor
+    - dist
+    - build
+    - public
+    - _site
+    - docs/specs
+    - docs/ui-specs

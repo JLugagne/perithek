@@ -1,0 +1,54 @@
+id: TUI-NAV-001
+domain: tui
+title: Host action menu, modal dispatch, and focus protection
+status: validated
+rev: 2
+validated_hash: e6cfeba3
+glossary_hash: 22cb2c53
+statement: |
+  The host shortcut (default Alt+H) must toggle a compact host action menu at the bottom of the screen above the status bar.
+  Each menu item must open its modal dialog on one key press, and perithek must never steal keyboard focus without explicit host-user input.
+terms:
+  - host action menu
+  - modal dialog
+  - focus mode
+  - status bar
+invariants:
+  - id: TUI-NAV-001.I1
+    text: In focus mode AGENT or VM, the host shortcut records the previous PTY, opens the host action menu, and sets focus mode to MENU.
+  - id: TUI-NAV-001.I2
+    text: 'In focus mode MENU, single keys dispatch directly: a opens Approvals, n opens Network, s opens Secrets, and f opens Folders. Esc or the configured host shortcut closes the menu.'
+  - id: TUI-NAV-001.I3
+    text: Esc inside a nested sub-form or confirmation modal closes that overlay and returns to its parent modal dialog. Exit from the host action menu or an in-session top-level modal dialog returns focus mode to the previous PTY (AGENT or VM). Perithek disables Esc only during active sandbox recreation and its recovery error modal (FLD-REC-001.I5, FLD-REC-001.E2).
+  - id: TUI-NAV-001.I4
+    text: Background events from sbx never open the host action menu, never open a modal dialog, and never steal focus.
+  - id: TUI-NAV-001.I5
+    text: The UI has no sidebar; layout consists solely of the viewport, status bar, on-demand host action menu, and on-demand modal dialogs.
+scenarios:
+  - id: TUI-NAV-001.S1
+    given: Focus mode is AGENT.
+    when: The host-user presses Alt+H and then presses n.
+    then: Perithek opens the Network modal dialog and sets focus mode to DIALOG.
+  - id: TUI-NAV-001.S2
+    given: Focus mode is MENU opened from AGENT.
+    when: The host-user presses Esc.
+    then: Perithek closes the host action menu, returns focus mode to AGENT, and does not forward Esc to the PTY.
+  - id: TUI-NAV-001.S3
+    given: Focus mode is MENU opened from VM.
+    when: The host-user presses Esc.
+    then: Perithek closes the host action menu and returns focus mode to VM.
+  - id: TUI-NAV-001.S4
+    given: Focus mode is AGENT and the host-user types text into the agent.
+    when: A new approval request arrives on the sbx event stream.
+    then: Focus mode remains AGENT and no modal dialog opens.
+errors:
+  - id: TUI-NAV-001.E1
+    when: The host-user presses an unassigned key while focus mode is MENU.
+    response: Perithek ignores the unassigned key and keeps the host action menu open.
+links:
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: relates_to
+    target: FLD-REC-001

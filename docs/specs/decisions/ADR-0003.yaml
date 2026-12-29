@@ -1,0 +1,27 @@
+id: ADR-0003
+kind: adr
+title: Replaceable multi-PTY lifecycle for hot sandbox recreation
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: "87146016"
+context: |
+  Perithek manages a primary agent PTY and a lazy VM console PTY.
+  Folder mount changes require perithek to destroy and recreate the sandbox without an exit of perithek.
+decision: |
+  Design PTY ownership from Stage 1 around a replaceable PTY handle.
+  Teardown wakes the reader thread via a self-pipe and sends SIGTERM with a 1500 ms wait and SIGKILL fallback.
+  Teardown then reaps PIDs with waitpid, joins reader threads, closes master fds, and resets VT state to prevent POSIX fd-reuse races.
+consequences: |
+  Stage 5 hot sandbox recreation reuses the Stage 1 PTY lifecycle with zero rework.
+  PTY teardown enforces strict thread join order and bounded waitpid timeouts to prevent leaks or zombies.
+alternatives:
+  - option: Exit perithek on folder change and require manual restart.
+    reason: Rejected because the host-user expects seamless hot recreation and reattach inside the same terminal window.
+links:
+  - type: implements
+    target: TRM-PTY-001
+  - type: relates_to
+    target: TRM-PTY-002
+  - type: relates_to
+    target: FLD-REC-001

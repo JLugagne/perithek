@@ -1,0 +1,6 @@
+domain: config
+prefix: CFG
+title: Host configuration
+description: Host-side JSON configuration for keyboard shortcuts, terminal bell alerts, default VM console shell, and templates directory selection.
+depends_on:
+  - security

@@ -1,0 +1,65 @@
+# Host Action Menu and Modal Dialogs
+
+## 0. Startup Template Selection Dialog (`FLD-TPL-001`)
+Displayed only when no `./sbxenv.yaml` exists in the project directory at launch (skipped automatically on subsequent launches):
+- **Left list**:
+  - Regular `*.yaml` and `*.yml` files (and symlinks to regular files) in `$XDG_CONFIG_HOME/perithek/templates/` (configurable via `templates_dir`), sorted alphabetically.
+  - `~/.sbxenv.yaml` (when present on host; copy mode only).
+  - `Minimal blank` (standalone creation only).
+- **Right pane**: read-only YAML preview of the highlighted item.
+- **Modes**:
+  - **Override (inherit — default for templates directory files)**: writes `./sbxenv.yaml` atomically with `# perithek-template: <filename>`, `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`, never from template `name`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`; passes `<templates_dir>/<filename> ./sbxenv.yaml` to every `sbx env` command (native deep-merge, skips `~/.sbxenv.yaml`).
+  - **Copy (standalone)**: copies the template (or `~/.sbxenv.yaml`) into `./sbxenv.yaml` with `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`, omitting `# perithek-template:`.
+- **Keys**: `Up`/`Down` or `j`/`k` navigate, `Tab` toggles override/copy (when applicable), `Enter` writes `./sbxenv.yaml` and launches, `Esc` exits cleanly with code `0` and zero disk writes.
+
+## 1. Host Action Menu (`TUI-NAV-001`)
+Compact bottom dock above the status bar opened by the configured `host shortcut` (default `Alt+H`):
+- `[a] Approvals & Notifs` (open approvals + unread badge)
+- `[n] Network` (blocked host count badge)
+- `[s] Secrets` (sandbox secret count badge)
+- `[f] Folders (sbxenv.yaml)` (workspace mount count badge)
+- `[Esc] Close`
+
+## 2. Notifications and Approvals Dialog (`a`, `NET-NTF-001`, `NET-APR-001`)
+- `Tab` switches focus between the pinned approvals list (top) and the notification feed (bottom).
+- **Pinned approvals section (top)**: open requests and offered options from `sbx policy approval ls --no-input --json`, outside ring-buffer eviction.
+  - Keys: `j`/`k` or `Up`/`Down` select, `Left`/`Right` cycle offered grant options when multiple grant options exist, `y` approves with the selected grant option, `x` rejects with the dismiss option (invokes `sbx policy approval respond --no-input <id> --option <option_id>`).
+- **Deduplicated notification feed (bottom)**: fixed 256-entry ring buffer; repeat blocks for any host in the buffer increment `x<N>`, refresh the timestamp, and move the entry to the head; non-host diagnostic notifications render as sanitized single-line messages.
+  - Keys: `j`/`k` or `Up`/`Down` select, `d` acknowledges selected entry, `D` clears all entries, `a` triggers sandbox allow for selected blocked host via `NET-POL-001` (including conflict confirmation; no-op on non-host entries).
+- Opening this dialog resets `unread_count` to `0` and updates `OSC 2`.
+
+## 3. Network Dialog (`n`, `NET-POL-001`)
+- Displays `sbx policy log <sandbox> --no-input --json`, active network rules (`sbx policy ls <sandbox> --no-input --json`, labeled by scope `sandbox` / `global` / `org` / `kit` with a warning if a `global`, `org`, or `kit` deny rule shadows a sandbox allow), and open approval requests.
+- **Keys**: `Tab` cycles sections (`Connections` / `Active Rules` / `Approvals`), `f` cycles connection filters (`All` / `Blocked` / `Allowed`), `j`/`k` or `Up`/`Down` select rows, `a` allows selected host, `b` denies selected host, `m` opens manual host allow/deny entry, `r` prompts to confirm removal of a selected sandbox-scoped local network rule (refusing removal of `global`/`org`/`kit` or non-network rules). When `Approvals` is focused, `Left`/`Right` cycle offered grant options, `y` approves, and `x` dismisses (`NET-APR-001`).
+- Actions (strictly `--sandbox <sandbox>`, zero automatic grants):
+  - Allow host: `sbx policy allow network --no-input --sandbox <sandbox> <host>`.
+  - Deny host: `sbx policy deny network --no-input --sandbox <sandbox> <host>`.
+  - Remove rule: `sbx policy rm network --no-input --force --sandbox <sandbox> --id <rule_id>`.
+  - Conflict flow: if one or more opposite sandbox-scoped local network rules exist (excluding HTTP method/path and filesystem rules), prompt for explicit confirmation before removing all conflicting opposite-decision sandbox-scoped network rules via `sbx policy rm network --no-input --force --sandbox <sandbox> --id <rule_id>` (falling back to `--resource <host>` only if no rule ID is present) and retrying.
+
+## 4. Secrets Dialog (`s`, `CRT-MGT-001`)
+- Lists sandbox-scoped secrets via `sbx secret ls --no-input --sandbox <sandbox> --json` (manages sandbox-scoped service secrets; displays any non-service sandbox entries such as custom or registry credentials as read-only metadata; never displays raw secret values).
+- Distinguishes static secrets (`static (stdin)`) from command secrets (`cmd · refresh <policy> · sbxenv.yaml`).
+- **Keys**: `j`/`k` or `Up`/`Down` select rows, `a` opens the Add form (`Tab` cycles mode and fields, `Enter` submits, `Esc` cancels and wipes buffer), `d` prompts deletion of a selected service secret (no-op on read-only entries).
+- **Add form (two modes)** (prompts for explicit overwrite confirmation before passing `--force` if the service already exists in sandbox scope):
+  - **Command mode (`--command`)**: `service`, `host command` (must pass `SEC-INP-001.I5`, have zero leading whitespace, contain zero shell metacharacters `; | & $ \` < > ( )` or newlines, start with an absolute executable path whose `realpath` is an executable regular file outside all declared and `realpath`-resolved writable host sandbox mounts), and `refresh` policy (`55m` default, `on-demand`, or `^[1-9][0-9]*[smh]$`). Runs `sbx secret set --no-input` and never passes `--show-error`. Displays host-execution security warning. Persists declaration into `./sbxenv.yaml` (clearing any mutually exclusive `ref:` key).
+  - **Static mode (`stdin`)**: `service` and fixed-capacity masked value input (`••••••`). Sends bytes exclusively over `stdin` to `sbx secret set --no-input`, wipes buffer with `std.crypto.secureZero`, and never writes the value into `./sbxenv.yaml` (if overwriting a service that had a local `secrets.<service>` entry in `./sbxenv.yaml`, removes that stale local entry atomically and warns if an inherited template still declares it).
+- **Delete**: requires explicit confirmation, runs `sbx secret rm --no-input <service> --sandbox <sandbox> --force`, removes any related entry from `./sbxenv.yaml`, and warns if an inherited template still declares that secret.
+
+## 5. Folders Dialog and Hot Recreation (`f`, `FLD-STR-001`, `FLD-REC-001`)
+- Displays `workspace` (primary, non-removable and non-toggleable; supports both string and object form such as `workspace.clone`) and `additionalWorkspaces` (parses both mapping form and string shorthand; serializes local entries as YAML mappings `{ path, target?, readOnly? }`; inherited template mounts display as inherited and cannot be removed or toggled from local `./sbxenv.yaml` alone) with `RW` / `RO (:ro)` badges.
+- **Keys**: `j`/`k` or `Up`/`Down` select mount rows, `a` opens the Add form (`Tab` switches fields, `Space` toggles `:ro`, `Enter` submits, `Esc` cancels), `r` toggles `RO`/`RW` on the selected extra local mount, `d` removes the selected extra local mount. Rejects duplicate mounts, primary/inherited mutations, and writable (`RW`) mounts enclosing a declared command secret executable (`FLD-REC-001.E1`).
+- **Add form**:
+  - `Host path` input (validated via `SEC-INP-001.I5` + `realpath` check; persists canonical `realpath`).
+  - **`read only (:ro)` checkbox** (checked by default; no dropdown).
+  - Optional container target path (validated via `SEC-INP-001.I6`).
+- **Destructive confirmation modal** (border `#f87171`; `Enter`/`y` confirms, `Esc`/`n` cancels) lists explicitly:
+  - **Lost**: ephemeral container state, current agent session, any open VM console PTY, and static sandbox-scoped secrets (deleted by `sbx env rm`).
+  - **Preserved**: host files, `# perithek-template` header, other `./sbxenv.yaml` sections, and command secrets declared in `./sbxenv.yaml`.
+- **Hot recreation sequence** (non-dismissible progress modal with `Esc` and shortcuts disabled; runs without exiting `perithek`):
+  1. Close any open VM console PTY.
+  2. Signal reader thread shutdown via self-pipe, terminate (`SIGTERM` + 1500 ms wait + `SIGKILL` fallback), reap (`waitpid`), join the agent reader thread, and close the master fd.
+  3. Run `sbx env rm --no-input --force <env_paths...>` (with `--name <resolved_name>` when overridden on CLI or omitted in merged `sbxenv.yaml`).
+  4. Write `./sbxenv.yaml` atomically (`tmp` + `fsync` + `rename`, `writableEnvFiles: false`); on failure enter the recovery error modal (where `Esc` is disabled and only `Retry` (`r`) — resuming idempotently from the failed step — or `Exit` (`q`) — stopping the event worker, restoring terminal/title, and exiting non-zero — is accepted).
+  5. Launch fresh agent PTY via `sbx env run <env_paths...>` (without `--force` so `sbx` preserves host-command approval, with `--name <resolved_name>` when overridden or omitted in merged `sbxenv.yaml`, and without replaying initial CLI `-- <agent_args...>`).
+  6. Trigger resynchronization (`sbx ls`, `sbx policy approval ls`, `sbx policy log`) with reset per-host log baselines and cleared stale approvals, and return focus to `AGENT`.

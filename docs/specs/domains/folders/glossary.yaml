@@ -1,0 +1,16 @@
+domain: folders
+terms:
+  - term: workspace mount
+    definition: A host directory or file path declared in the local sbxenv file, optionally with a sandbox target path and a read-only flag.
+  - term: local sbxenv file
+    definition: The project-local sbxenv.yaml file on the host that persists declarative sandbox configuration such as name, agent, workspace mounts, and secret bindings.
+  - term: sbxenv template
+    definition: A reusable YAML file inside the configured templates directory that supplies shared sandbox defaults for a project.
+  - term: template header
+    definition: 'The YAML comment line "# perithek-template: <filename>" at the top of a local sbxenv file that links it to one sbxenv template for multi-file deep-merge.'
+  - term: atomic write
+    definition: A file update that writes to a temporary file in the same directory, calls fsync, and renames it onto the target path.
+  - term: sandbox recreation
+    definition: The sequence that closes active PTYs, runs sbx env rm --no-input --force, writes local sbxenv.yaml, and relaunches the agent PTY via sbx env run.
+  - term: recreation confirmation
+    definition: The explicit modal confirmation step that lists all state lost on sandbox recreation before perithek executes sbx env rm.

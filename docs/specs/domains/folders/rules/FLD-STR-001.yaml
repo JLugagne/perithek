@@ -1,0 +1,60 @@
+id: FLD-STR-001
+domain: folders
+title: Local sbxenv file persistence with atomic host writes
+status: validated
+rev: 2
+validated_hash: d281651c
+glossary_hash: 71dddf01
+statement: |
+  Perithek must persist project sandbox settings (schemaVersion, name, agent, workspace, additionalWorkspaces, and command secret declarations) in the local sbxenv file.
+  Every update must use an atomic write on the host, preserve unrelated user fields, and keep the file read-only inside the sandbox.
+terms:
+  - workspace mount
+  - local sbxenv file
+  - template header
+  - atomic write
+  - sandbox recreation
+invariants:
+  - id: FLD-STR-001.I1
+    text: By default, the local sbxenv file path is ./sbxenv.yaml in the project directory.
+  - id: FLD-STR-001.I2
+    text: Perithek parses both mapping entries and string shorthand in additionalWorkspaces from present files or templates. Each local additional workspace mount serializes as a YAML mapping with required key "path", optional key "target", and optional boolean key "readOnly". Ground-truth sbxenv.yaml fixtures verify this format.
+  - id: FLD-STR-001.I3
+    text: Each command secret serializes under "secrets.<service>" with key "command" and optional key "refresh", and clears any mutually exclusive source key such as "ref". Static secret values never enter sbxenv.yaml.
+  - id: FLD-STR-001.I4
+    text: Every atomic write writes full YAML to a temporary file in the same directory, calls fsync, and renames it onto ./sbxenv.yaml.
+  - id: FLD-STR-001.I5
+    text: Updates preserve any template header and any file-declared "name" (never overwritten by a temporary CLI --name override). Updates also preserve object-form "workspace" declarations (such as workspace.clone) and all other user sections (such as kits, env, ports, mcp, args, entrypoint, cmd, and sandboxOptions).
+  - id: FLD-STR-001.I6
+    text: Perithek always keeps sandboxOptions.writableEnvFiles set to false so the sandbox agent cannot tamper with host configuration.
+  - id: FLD-STR-001.I7
+    text: Host mount paths pass SEC-INP-001.I5 validation and a realpath existence check on add, and the canonical realpath-resolved path also passes SEC-INP-001.I5 before persistence. Container target paths pass SEC-INP-001.I6 validation.
+scenarios:
+  - id: FLD-STR-001.S1
+    given: Project directory /work/repo has a local sbxenv file with workspace "." and a kits section.
+    when: The host-user adds /work/docs with read-only enabled and confirms sandbox recreation.
+    then: Perithek writes a mapping with path "/work/docs" and readOnly true into additionalWorkspaces atomically and preserves the kits section intact.
+  - id: FLD-STR-001.S2
+    given: A local sbxenv file already exists in the current directory.
+    when: Perithek starts with perithek claude and no extra folder arguments.
+    then: Perithek loads schemaVersion, name, agent, template header, workspace mounts, and command secret declarations from ./sbxenv.yaml.
+errors:
+  - id: FLD-STR-001.E1
+    when: The host filesystem rejects temporary file creation, write, fsync, or rename.
+    response: Perithek keeps the previous local sbxenv file intact and displays a sanitized error. After sbx env rm in FLD-REC-001, perithek opens the recovery error modal (FLD-REC-001.E2); otherwise perithek aborts the save without sandbox changes.
+  - id: FLD-STR-001.E2
+    when: A stored local sbxenv file contains malformed YAML.
+    response: Perithek prints a diagnostic error to standard error, leaves the file untouched, and exits with a non-zero status code.
+links:
+  - type: depends_on
+    target: SBX-NAM-001
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-MEM-001
+  - type: relates_to
+    target: FLD-REC-001

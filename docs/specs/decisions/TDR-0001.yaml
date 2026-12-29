@@ -1,0 +1,24 @@
+id: TDR-0001
+kind: tdr
+title: Zig toolchain with libghostty-vt and libvaxis
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: 61dc5153
+context: |
+  Perithek requires a native binary with faithful VT emulation and responsive TUI layout inside the host terminal.
+  VT emulation must support truecolor, mouse events, bracketed paste, and synchronized output.
+decision: |
+  Implement perithek in Zig with minimum_zig_version pinned in build.zig.zon to the exact release required by libghostty-vt and libvaxis.
+  Use libghostty-vt for headless in-memory VT emulation per PTY and libvaxis for host TUI display and input.
+consequences: |
+  Perithek gains standards-grade VT compatibility without a custom ANSI parser and delivers low-overhead native performance.
+  The exact Zig release and dependency hashes lock in build.zig.zon at Stage 1 bootstrap.
+alternatives:
+  - option: Write a custom VT100 and xterm parser from scratch.
+    reason: Rejected because terminal emulation edge cases require battle-tested code.
+links:
+  - type: implements
+    target: TRM-RND-001
+  - type: relates_to
+    target: TUI-BAR-001

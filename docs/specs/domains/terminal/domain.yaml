@@ -1,0 +1,8 @@
+domain: terminal
+prefix: TRM
+title: Embedded multi-PTY terminal
+description: CLI startup, main agent PTY, lazy VM console PTY, replaceable PTY lifecycle, headless VT emulation, and faithful TUI display.
+depends_on:
+  - sandbox
+  - config
+  - security

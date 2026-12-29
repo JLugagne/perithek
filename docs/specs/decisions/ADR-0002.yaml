@@ -1,0 +1,28 @@
+id: ADR-0002
+kind: adr
+title: Hexagonal SbxBackend vtable abstraction with direct execution
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: c4665038
+context: |
+  Perithek interacts with the local sbx CLI for lifecycle, network policy, approvals, secrets, and events.
+  Untrusted hostnames, service names, and paths must never reach a command shell.
+  Unit tests must run deterministically without a live sbx daemon.
+decision: |
+  Route every sbx call through an SbxBackend struct with a runtime vtable pointer.
+  Implement the production adapter with direct argv execution (std.process.Child and POSIX PTY exec) and zero shell invocation.
+  Provide a fake SbxBackend backed by real CLI ground-truth fixtures for unit tests.
+consequences: |
+  Application and TUI modules stay free of generic type parameters and decouple from the sbx binary.
+  Every sbx command requires an explicit CLI help check and a recorded ground-truth fixture before implementation.
+alternatives:
+  - option: Call sbx commands through /bin/sh -c strings from UI handlers.
+    reason: Rejected because shell interpolation creates command injection risks and blocks deterministic unit tests.
+  - option: Use comptime generic backend parameters across all application structs.
+    reason: Rejected because comptime generics spread viral type parameters across TUI state and modal handlers.
+links:
+  - type: implements
+    target: SBX-BCK-001
+  - type: relates_to
+    target: SEC-INP-001

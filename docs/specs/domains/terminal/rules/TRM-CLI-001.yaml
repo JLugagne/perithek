@@ -1,0 +1,62 @@
+id: TRM-CLI-001
+domain: terminal
+title: CLI invocation and sandbox attachment in alternate screen
+status: validated
+rev: 2
+validated_hash: e98c9f22
+glossary_hash: e3513d1b
+statement: |
+  Perithek must accept an agent argument (claude or opencode), an optional --name flag, and zero or more host folder arguments.
+  Perithek must also accept optional agent passthrough arguments after "--".
+  Perithek must resolve or initialize local sbxenv.yaml, launch the agent via sbx env run, and attach inside the current terminal alternate screen.
+terms:
+  - agent
+  - agent PTY
+invariants:
+  - id: TRM-CLI-001.I1
+    text: Supported positional agent names are claude and opencode. Flags --help/-h and --version (before "--") print to stdout and exit with code 0 without a TTY. Those flags, init, and completion dispatch before perithek loads the host config file or local sbxenv.yaml.
+  - id: TRM-CLI-001.I2
+    text: Perithek runs in the current host terminal alternate screen. On normal or signal exit (SIGINT, SIGTERM, SIGHUP), perithek restores the original terminal mode and host window title.
+  - id: TRM-CLI-001.I3
+    text: Perithek installs zero files inside the sandbox and does not require tmux on the host or guest.
+  - id: TRM-CLI-001.I4
+    text: Before sandbox launch, perithek validates CLI folder arguments and ensures local sbxenv.yaml exists. Perithek ignores plain "." (or a canonical path equal to the primary workspace with no target or ":ro") without duplication. Extra validated "HOST[:TARGET][:ro]" arguments resolve via realpath into additionalWorkspaces entries, with readOnly true only when ":ro" is present. When extra CLI folders are not already identically declared in merged sbxenv.yaml, perithek checks sandbox absence via sbx ls --no-input --json before file writes. If absent, perithek merges them into local sbxenv.yaml atomically; if sandboxd is unreachable, perithek prints an error to stderr and exits non-zero without writes.
+  - id: TRM-CLI-001.I5
+    text: Name precedence is explicit --name flag, then effective name from merged sbxenv.yaml, then derived <agent>-<workdir_basename> (SBX-NAM-001). Perithek passes --name <resolved_name> to every sbx env command whenever the host-user passes --name or merged sbxenv.yaml omits name.
+  - id: TRM-CLI-001.I6
+    text: Arguments after "--" pass verbatim after "--" to sbx env run so agent flags (such as --resume or --model) work directly. A final "--" with zero arguments after it produces empty agent arguments.
+scenarios:
+  - id: TRM-CLI-001.S1
+    given: The host-user runs perithek claude in a POSIX terminal in a directory with local sbxenv.yaml.
+    when: Perithek starts.
+    then: Perithek enters alternate screen and launches the agent PTY via sbx env run with the resolved env paths.
+  - id: TRM-CLI-001.S2
+    given: The host-user runs perithek opencode --name dev-box . /data:ro -- --model sonnet before sandbox creation.
+    when: Perithek prepares local sbxenv.yaml and starts.
+    then: Perithek persists a mapping with path "/data" and readOnly true in additionalWorkspaces without a duplicate ".". Perithek then launches the agent PTY via sbx env run --name dev-box <env_paths...> -- --model sonnet.
+errors:
+  - id: TRM-CLI-001.E1
+    when: Standard input or standard output is not a TTY for an interactive agent launch.
+    response: Perithek prints an error to standard error and exits with a non-zero status code without terminal escape writes.
+  - id: TRM-CLI-001.E2
+    when: The command argument is absent or unknown, the host-user passes an unknown flag, or --name lacks a value.
+    response: Perithek prints CLI usage to standard error and exits with exit code 2.
+  - id: TRM-CLI-001.E3
+    when: Merged sandbox configuration (local sbxenv.yaml over any inherited template) declares a different agent than the CLI argument. This error also triggers when extra CLI folders differ from a present sandbox.
+    response: Perithek refuses silent mismatch and prints a clear diagnostic to standard error. The message directs folder edits for a present sandbox to the Folders dialog, and perithek exits with a non-zero status code.
+  - id: TRM-CLI-001.E4
+    when: A CLI folder argument has invalid "HOST[:TARGET][:ro]" syntax, fails SEC-INP-001 validation, or names a non-existent host path.
+    response: Perithek prints a validation error to standard error, leaves local sbxenv.yaml untouched, and exits with a non-zero status code.
+links:
+  - type: depends_on
+    target: SBX-NAM-001
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: TRM-PTY-001
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-AUT-001

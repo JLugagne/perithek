@@ -1,0 +1,25 @@
+id: TDR-0004
+kind: tdr
+title: ReleaseSafe build profile and leak-checked unit tests
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: e2edb2f3
+context: |
+  Perithek parses untrusted terminal streams, untrusted hostnames, and sensitive secret values on the host machine.
+decision: |
+  Compile release binaries in Zig ReleaseSafe mode so bounds checks and integer overflow checks remain active.
+  Run all unit tests with std.testing.allocator and wipe every secret buffer with std.crypto.secureZero.
+consequences: |
+  Memory safety bugs and integer overflows trap safely and prevent memory corruption with negligible TUI overhead.
+  Unit tests fail immediately on any unfreed allocation in normal or error paths.
+alternatives:
+  - option: Compile release binaries in ReleaseFast mode.
+    reason: Rejected because ReleaseFast disables bounds and overflow safety checks on untrusted inputs.
+links:
+  - type: implements
+    target: SEC-MEM-001
+  - type: relates_to
+    target: SEC-INP-001
+  - type: relates_to
+    target: SEC-DSP-001

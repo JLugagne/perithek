@@ -1,0 +1,8 @@
+domain: network
+prefix: NET
+title: Notifications, approvals, and network policy
+description: Bounded deduplicated notification feed, pinned approval review and response, network connection log, and sandbox-scoped host allow or deny management.
+depends_on:
+  - sandbox
+  - security
+  - tui

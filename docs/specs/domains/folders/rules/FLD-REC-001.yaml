@@ -1,0 +1,69 @@
+id: FLD-REC-001
+domain: folders
+title: Destructive confirmation and hot sandbox recreation
+status: validated
+rev: 2
+validated_hash: 7e773712
+glossary_hash: fefa3ce5
+statement: |
+  The Folders modal dialog must let the host-user add a workspace mount, remove an extra workspace mount, or toggle its read-only flag.
+  Every mount change must show a recreation confirmation dialog and, on confirmation, recreate the sandbox without an exit of perithek.
+terms:
+  - workspace mount
+  - local sbxenv file
+  - sbxenv template
+  - template header
+  - sandbox recreation
+  - recreation confirmation
+invariants:
+  - id: FLD-REC-001.I1
+    text: The Folders dialog supports mount addition (read-only checkbox checked by default), extra local mount removal, and extra local read-only toggle. Keys j/k or Up/Down select mounts, a opens the Add form (Tab switches fields, Space toggles read-only), r toggles RO/RW, and d removes. Workspace mounts declared only in an inherited sbxenv template display as inherited; the host-user cannot remove or toggle them from local ./sbxenv.yaml alone.
+  - id: FLD-REC-001.I2
+    text: The recreation confirmation dialog warns that sandbox recreation discards ephemeral container state, any active VM console PTY, and the current agent session.
+  - id: FLD-REC-001.I3
+    text: The recreation confirmation dialog warns that sbx env rm deletes static sandbox secrets while command secrets in sbxenv.yaml re-provision.
+  - id: FLD-REC-001.I4
+    text: In the recreation confirmation dialog, Enter or y confirms and Esc or n cancels. On cancel, perithek runs zero backend mutations, leaves the local sbxenv file unchanged, and keeps both PTYs intact.
+  - id: FLD-REC-001.I5
+    text: 'On confirmation, perithek opens a non-dismissible progress modal that disables Esc and shortcuts until recreation finishes or fails. Steps 1 to 3: close any open VM console PTY, detach and reap the agent PTY, then run sbx env rm --no-input --force.'
+  - id: FLD-REC-001.I6
+    text: 'Steps 4 to 6 on confirmation: write ./sbxenv.yaml atomically, launch a new agent PTY via sbx env run, then run resynchronization. Resynchronization resets per-host baselines and clears stale approvals. The relaunch omits --force so sbx preserves host-command approval. It also omits initial CLI ''-- <agent_args...>'' so flags such as --resume do not fail on a fresh sandbox.'
+  - id: FLD-REC-001.I7
+    text: Both sbx env rm --no-input --force and sbx env run pass the resolved template header path before ./sbxenv.yaml when present. Both commands also pass --name <resolved_name> when overridden on the CLI or omitted in merged sbxenv.yaml.
+  - id: FLD-REC-001.I8
+    text: After sandbox recreation finishes, focus mode returns to AGENT and perithek stays open in the same host terminal window.
+scenarios:
+  - id: FLD-REC-001.S1
+    given: Sandbox claude-demo has an active agent PTY, an open VM console PTY, and a local sbxenv file.
+    when: The host-user adds /work/shared as read-only in the Folders dialog and confirms recreation.
+    then: Perithek closes the VM console PTY, reaps the agent PTY, and runs sbx env rm --no-input --force. Perithek writes ./sbxenv.yaml atomically, runs sbx env run, and restores focus to AGENT.
+  - id: FLD-REC-001.S2
+    given: The recreation confirmation dialog is open after a folder removal request.
+    when: The host-user presses Esc to cancel.
+    then: Perithek closes the confirmation dialog, returns to the Folders dialog, and leaves the sandbox, VM console PTY, agent PTY, and local sbxenv file unchanged.
+errors:
+  - id: FLD-REC-001.E1
+    when: The host-user enters an invalid, absent, or duplicate host path or an invalid container target path. This error also triggers on primary or inherited mount mutation, or when a writable mount encloses a declared command secret executable.
+    response: Perithek rejects the change inline in the Folders dialog and does not open the recreation confirmation dialog.
+  - id: FLD-REC-001.E2
+    when: sbx env rm --no-input --force, the atomic ./sbxenv.yaml write after removal, or the replacement sbx env run launch fails during sandbox recreation.
+    response: Perithek tracks the last completed step and opens a sanitized recovery error modal with only Retry (r) or Exit (q) while it disables Esc. Retry resumes idempotently from the failed step without failure on an already-removed sandbox. Exit stops the event worker, restores the host terminal and window title, and exits with a non-zero status code.
+links:
+  - type: depends_on
+    target: FLD-STR-001
+  - type: depends_on
+    target: FLD-TPL-001
+  - type: depends_on
+    target: TRM-PTY-001
+  - type: depends_on
+    target: TRM-PTY-002
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SBX-EVT-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001

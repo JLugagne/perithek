@@ -1,0 +1,19 @@
+domain: security
+terms:
+  - term: host-user
+    definition: The human operator who runs perithek on the host machine.
+    not:
+      - guest-user
+      - agent
+  - term: untrusted data
+    definition: Any byte sequence from the agent, the VM, a hostname, a sandbox name, or a policy log.
+  - term: control character
+    definition: An ASCII byte in the range 0x00 to 0x1F or byte 0x7F, or a C1 control code.
+  - term: ANSI escape sequence
+    definition: A terminal escape sequence such as CSI, OSC, DCS, APC, or PM that alters terminal state or appearance.
+  - term: secret value
+    definition: A credential token or key that perithek sends to sbx over standard input and never stores on disk.
+    not:
+      - config value
+  - term: safe build profile
+    definition: The Zig ReleaseSafe compilation mode that keeps bounds checks and integer overflow checks active.

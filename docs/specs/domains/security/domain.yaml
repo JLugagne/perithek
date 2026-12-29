@@ -1,0 +1,4 @@
+domain: security
+prefix: SEC
+title: Security and input hygiene
+description: Shared security rules for secret memory hygiene, untrusted input validation, display sanitization, and explicit host-user authorization.

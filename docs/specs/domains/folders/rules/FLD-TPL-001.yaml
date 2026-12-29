@@ -1,0 +1,75 @@
+id: FLD-TPL-001
+domain: folders
+title: Template discovery, startup selection dialog, and deep-merge override
+status: validated
+rev: 2
+validated_hash: b44b7aad
+glossary_hash: 2803bfa5
+statement: |
+  When perithek starts in a project directory with no local sbxenv file, perithek must display a startup template selection dialog.
+  The dialog must support override mode (for templates directory files) and copy mode (for templates, ~/.sbxenv.yaml, or minimal blank).
+terms:
+  - local sbxenv file
+  - sbxenv template
+  - template header
+  - atomic write
+invariants:
+  - id: FLD-TPL-001.I1
+    text: When a local sbxenv file exists in the project directory, perithek skips the startup dialog and launches directly.
+  - id: FLD-TPL-001.I2
+    text: Discovery lists regular *.yaml and *.yml files (and symlinks to regular files) in the templates directory whose filenames pass FLD-TPL-001.I8. Results sort by name, followed by ~/.sbxenv.yaml (when present) and minimal blank.
+  - id: FLD-TPL-001.I3
+    text: In the startup dialog, Up/Down or j/k moves selection, Tab toggles override or copy mode, Enter confirms, and Esc cancels.
+  - id: FLD-TPL-001.I4
+    text: Override mode applies only to an sbxenv template from the templates directory; ~/.sbxenv.yaml and minimal blank use standalone copy or creation mode.
+  - id: FLD-TPL-001.I5
+    text: 'In override mode, perithek writes local sbxenv.yaml via an atomic write with "# perithek-template: <filename>", schemaVersion "1", agent, and workspace ".". It sets name from --name or derived <agent>-<workdir_basename> (SBX-NAM-001), never from template name. It sets writableEnvFiles false and includes validated CLI additionalWorkspaces mappings (FLD-STR-001.I2).'
+  - id: FLD-TPL-001.I6
+    text: When a template header is present, every sbx env command receives "<templates_dir>/<filename>" followed by "./sbxenv.yaml" in order.
+  - id: FLD-TPL-001.I7
+    text: In copy or blank mode, perithek writes standalone ./sbxenv.yaml atomically without a template header. It sets schemaVersion "1", agent, workspace ".", and writableEnvFiles false, and sets name from --name or derived <agent>-<workdir_basename> (SBX-NAM-001). It merges validated CLI additionalWorkspaces mappings (FLD-STR-001.I2) and preserves other sections from the copied source.
+  - id: FLD-TPL-001.I8
+    text: Every template header filename must be a bare filename with zero separators, zero ".." segments, zero control characters, and zero initial hyphen.
+  - id: FLD-TPL-001.I9
+    text: Explicit file paths given to sbx env skip ~/.sbxenv.yaml unless the host-user selected ~/.sbxenv.yaml in copy mode.
+scenarios:
+  - id: FLD-TPL-001.S1
+    given: Project directory /work/api has no local sbxenv file and the templates directory contains zig.yaml.
+    when: The host-user starts perithek claude, selects zig.yaml in override mode, and presses Enter.
+    then: 'Perithek writes ./sbxenv.yaml with "# perithek-template: zig.yaml" atomically and runs sbx env run <templates_dir>/zig.yaml ./sbxenv.yaml.'
+  - id: FLD-TPL-001.S2
+    given: Project directory /work/api has no local sbxenv file and ~/.sbxenv.yaml exists.
+    when: The host-user selects ~/.sbxenv.yaml in the startup dialog and presses Enter.
+    then: Perithek copies ~/.sbxenv.yaml into standalone ./sbxenv.yaml with schemaVersion "1", name, agent, and writableEnvFiles false, then runs sbx env run ./sbxenv.yaml.
+  - id: FLD-TPL-001.S3
+    given: 'Project directory /work/api has a local sbxenv file with "# perithek-template: zig.yaml".'
+    when: The host-user runs perithek claude again.
+    then: Perithek skips the startup dialog and runs sbx env run <templates_dir>/zig.yaml ./sbxenv.yaml directly.
+  - id: FLD-TPL-001.S4
+    given: The startup selection dialog is open.
+    when: The host-user presses Esc.
+    then: Perithek writes zero files, starts zero sandboxes, restores the host terminal, and exits with code 0.
+errors:
+  - id: FLD-TPL-001.E1
+    when: A template header names an absent, unreadable, invalid, or malformed template file. This error also triggers when a copy-mode template is unreadable or malformed.
+    response: On startup header failure, perithek prints a clear error and exits with a non-zero code without fallback to ~/.sbxenv.yaml. On copy-mode selection failure, perithek displays a sanitized inline error and writes zero files.
+  - id: FLD-TPL-001.E2
+    when: The templates directory is absent on disk or unconfigured (CFG-HST-001.I3).
+    response: Perithek opens the startup dialog with ~/.sbxenv.yaml (when present), minimal blank, and a hint with the templates directory path or config option.
+links:
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: FLD-STR-001
+  - type: depends_on
+    target: SBX-NAM-001
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: relates_to
+    target: TRM-CLI-001

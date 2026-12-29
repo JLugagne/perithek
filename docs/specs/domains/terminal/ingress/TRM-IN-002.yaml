@@ -1,0 +1,12 @@
+id: TRM-IN-002
+kind: cli
+operation: "perithek init <bash|zsh|fish> [--no-wrappers] | perithek completion <bash|zsh|fish>"
+actor: host-user
+rules:
+  - TRM-CLI-002
+  - SEC-INP-001
+  - SEC-AUT-001
+authorization:
+  - SEC-AUT-001
+errors:
+  - TRM-CLI-002.E1

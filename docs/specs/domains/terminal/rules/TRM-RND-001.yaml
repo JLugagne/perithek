@@ -1,0 +1,48 @@
+id: TRM-RND-001
+domain: terminal
+title: Headless VT emulation and TUI viewport display
+status: validated
+rev: 2
+validated_hash: 75a59858
+glossary_hash: 7f8eba88
+statement: |
+  Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the active PTY viewport through libvaxis.
+  The viewport must support truecolor, mouse events, bracketed paste, synchronized output, and resize geometry that reserves one row for the status bar.
+terms:
+  - agent
+  - agent PTY
+  - VM console PTY
+  - active PTY
+  - VT emulator
+  - viewport
+invariants:
+  - id: TRM-RND-001.I1
+    text: For a host terminal of width W and height H (H >= 2), the viewport and PTY TIOCSWINSZ size are W by H - 1.
+  - id: TRM-RND-001.I2
+    text: Every host SIGWINCH event resizes the agent PTY, any open VM console PTY, and both VT emulators to W by H - 1.
+  - id: TRM-RND-001.I3
+    text: Cell attributes, 24-bit RGB truecolor values, cursor position, and cursor style transfer faithfully from libghostty-vt to libvaxis.
+  - id: TRM-RND-001.I4
+    text: In AGENT or VM mode, bracketed paste forwards to the active PTY. In those modes, viewport mouse events (rows 0 to H - 2) forward when VT mouse mode is on. When VT mouse mode is off in those modes, mouse wheel and Shift+PageUp/Shift+PageDown scroll the active VT viewport and snap back on key input. Clicks on status bar row H - 1 never forward to the PTY.
+  - id: TRM-RND-001.I5
+    text: Synchronized output mode (DEC mode 2026) prevents partial frame flicker during host TUI draws.
+  - id: TRM-RND-001.I6
+    text: Perithek writes terminal capability and state query replies from libghostty-vt (DSR, DA, OSC 10/11) back to the source PTY master fd. This prevents TUI agents from probe stalls.
+scenarios:
+  - id: TRM-RND-001.S1
+    given: The host terminal window has 120 columns and 40 rows.
+    when: Perithek initializes the agent PTY and resizes the host window to 100 columns and 30 rows.
+    then: The agent PTY receives 120x39 then 100x29 via TIOCSWINSZ, while the bottom row displays the status bar.
+  - id: TRM-RND-001.S2
+    given: The agent emits 24-bit truecolor ANSI text inside a DEC 2026 synchronized output block.
+    when: Libghostty-vt processes the stream and libvaxis draws the frame.
+    then: The viewport displays the exact RGB colors in one coherent frame.
+errors:
+  - id: TRM-RND-001.E1
+    when: The host terminal height is less than 2 rows or width is less than 10 columns.
+    response: Perithek pauses PTY draws, displays a minimal size notice, and resumes normal viewport layout when the window grows.
+links:
+  - type: depends_on
+    target: TRM-PTY-001
+  - type: depends_on
+    target: TRM-PTY-002

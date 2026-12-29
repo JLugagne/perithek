@@ -1,0 +1,14 @@
+domain: config
+terms:
+  - term: host config file
+    definition: The JSON file at $XDG_CONFIG_HOME/perithek/config.json or $HOME/.config/perithek/config.json.
+  - term: host shortcut
+    definition: The configurable key combination that opens or closes the host action menu. Its default is Alt+H.
+  - term: guest shortcut
+    definition: The configurable key combination that switches focus between the agent PTY and the VM console PTY. Its default is Alt+G.
+  - term: bell alert
+    definition: An optional ASCII BEL byte (0x07) that perithek emits to the host terminal when a new approval request arrives.
+  - term: VM shell
+    definition: The shell executable that perithek invokes inside the sandbox for the VM console. Its default is bash with fallback to /bin/sh.
+  - term: templates directory
+    definition: The host directory scanned for reusable sbxenv YAML templates. Its default is $XDG_CONFIG_HOME/perithek/templates/ or $HOME/.config/perithek/templates/.

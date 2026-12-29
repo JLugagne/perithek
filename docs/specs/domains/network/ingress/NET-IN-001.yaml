@@ -1,0 +1,26 @@
+id: NET-IN-001
+kind: event
+operation: network-and-approvals-dialog-actions
+actor: host-user
+rules:
+  - NET-NTF-001
+  - NET-APR-001
+  - NET-POL-001
+  - SBX-BCK-001
+  - SEC-INP-001
+  - SEC-DSP-001
+  - SEC-AUT-001
+  - TUI-BAR-001
+  - TUI-OSC-001
+authorization:
+  - SEC-AUT-001
+errors:
+  - NET-NTF-001.E1
+  - NET-APR-001.E1
+  - NET-POL-001.E1
+  - NET-POL-001.E2
+  - SBX-BCK-001.E1
+  - SBX-BCK-001.E2
+  - SEC-INP-001.E1
+  - SEC-DSP-001.E1
+  - TUI-OSC-001.E1

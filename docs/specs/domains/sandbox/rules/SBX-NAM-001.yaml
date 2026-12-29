@@ -1,0 +1,44 @@
+id: SBX-NAM-001
+domain: sandbox
+title: Sandbox name resolution and syntax enforcement
+status: validated
+rev: 2
+validated_hash: d13b4b82
+glossary_hash: 4dcf43fe
+statement: |
+  Perithek must determine the sandbox name from the --name CLI flag, from local sbxenv.yaml, or from the agent and directory basename.
+  Every explicit, configured, or derived sandbox name must match the sbx name syntax and pass untrusted input validation.
+terms:
+  - sandbox
+  - sandbox name
+invariants:
+  - id: SBX-NAM-001.I1
+    text: When the host-user provides --name, perithek uses that exact value as the sandbox name without silent modification.
+  - id: SBX-NAM-001.I2
+    text: When a local sbxenv file exists and the host-user omits --name, perithek uses the merged name from local sbxenv.yaml or its inherited template. Otherwise it joins "<agent>-<workdir_basename>", lowercases ASCII letters, and replaces disallowed characters with hyphens.
+  - id: SBX-NAM-001.I3
+    text: Normalization collapses repeated hyphens or periods, trims initial and final hyphens per dot segment, drops empty segments, and truncates to 63 characters.
+  - id: SBX-NAM-001.I4
+    text: After truncation, normalization strips all final hyphens and periods so the derived name satisfies SBX-NAM-001.I5.
+  - id: SBX-NAM-001.I5
+    text: A valid sandbox name has length 2 to 63, uses only lowercase ASCII letters, digits, hyphens, and periods, and never equals default. Every dot-separated segment must start and end with an ASCII letter or digit, with zero empty ".." segments.
+scenarios:
+  - id: SBX-NAM-001.S1
+    given: The host-user runs perithek claude in /work/My__App! without --name.
+    when: Perithek derives the sandbox name.
+    then: Perithek produces claude-my-app as a valid sandbox name.
+  - id: SBX-NAM-001.S2
+    given: The host-user runs perithek opencode --name api-dev.
+    when: Perithek resolves the sandbox name.
+    then: Perithek uses api-dev as the sandbox name.
+  - id: SBX-NAM-001.S3
+    given: The current directory basename has 80 characters.
+    when: Perithek derives the sandbox name without --name.
+    then: Perithek truncates the result to at most 63 characters and trims any final hyphen or period.
+errors:
+  - id: SBX-NAM-001.E1
+    when: The explicit --name or derived sandbox name equals default, fails syntax validation, or has length outside 2 to 63.
+    response: Perithek prints a clear validation error to standard error and exits with a non-zero status code.
+links:
+  - type: depends_on
+    target: SEC-INP-001

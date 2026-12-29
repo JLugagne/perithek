@@ -1,0 +1,62 @@
+id: NET-POL-001
+domain: network
+title: Network connection log and sandbox-scoped host policy management
+status: validated
+rev: 2
+validated_hash: dec96cb1
+glossary_hash: 598bbe11
+statement: |
+  The Network modal dialog must display the connection log from sbx policy log <sandbox> --json alongside each active sandbox network rule and open approval request.
+  The host-user must be able to allow or deny a host for the active sandbox only, with zero automatic network grants.
+terms:
+  - connection log
+  - sandbox network rule
+  - approval request
+invariants:
+  - id: NET-POL-001.I1
+    text: Every host allow action calls sbx policy allow network --no-input --sandbox <sandbox> <host> and never modifies global policy.
+  - id: NET-POL-001.I2
+    text: Every host deny action calls sbx policy deny network --no-input --sandbox <sandbox> <host> and never modifies global policy.
+  - id: NET-POL-001.I3
+    text: Every host parameter passes strict SEC-INP-001 validation before invocation so flag injection and comma-separated multi-host injection are impossible.
+  - id: NET-POL-001.I4
+    text: When an opposite sandbox network rule blocks allow or deny, perithek must prompt the host-user to confirm rule removal. The Network dialog displays rule scope (sandbox, global, org, kit) and warns when a global, org, or kit deny shadows a sandbox allow.
+  - id: NET-POL-001.I5
+    text: On confirmation, perithek filters sbx policy ls <sandbox> --no-input --json to sandbox-scoped local network rules for the target host with the opposite decision. This filter skips HTTP method/path rules and filesystem rules. Perithek validates each rule ID with SEC-INP-001.I7 and removes each opposite rule via sbx policy rm network --no-input --force --sandbox <sandbox> --id <rule_id>. If no rule ID exists, perithek uses --resource <host>, then retries the requested allow or deny command.
+  - id: NET-POL-001.I6
+    text: Perithek never grants network access automatically under any condition.
+  - id: NET-POL-001.I7
+    text: Entry into the Network dialog and every policy mutation refresh active rules via sbx policy ls <sandbox> --no-input --json alongside connection logs and approvals.
+  - id: NET-POL-001.I8
+    text: In the Network dialog, Tab cycles sections (Connections, Active Rules, Approvals), f cycles connection filters (All, Blocked, Allowed), and j/k or Up/Down selects rows. Key a allows the selected host, b denies the selected host, and m opens manual allow or deny entry. Key r confirms removal of a sandbox-scoped local network rule and refuses global, org, kit, or non-network rules. On confirmation, perithek validates rule_id (SEC-INP-001.I7) and runs sbx policy rm network --no-input --force --sandbox <sandbox> --id <rule_id>.
+scenarios:
+  - id: NET-POL-001.S1
+    given: The Network dialog shows blocked host registry.npmjs.org in the connection log for sandbox claude-demo.
+    when: The host-user selects registry.npmjs.org and triggers the allow action.
+    then: Perithek invokes sbx policy allow network --no-input --sandbox claude-demo registry.npmjs.org and refreshes the policy view.
+  - id: NET-POL-001.S2
+    given: The Network dialog is open for sandbox claude-demo.
+    when: The host-user selects a host and triggers the block action.
+    then: Perithek invokes sbx policy deny network --no-input --sandbox claude-demo <host> and refreshes the policy view.
+  - id: NET-POL-001.S3
+    given: Sandbox claude-demo has an opposite sandbox deny rule (rule ID rule-42) for api.example.com.
+    when: The host-user requests allow for api.example.com and confirms removal of the opposite rule.
+    then: Perithek runs sbx policy rm network --no-input --force --sandbox claude-demo --id rule-42, then runs sbx policy allow network --no-input --sandbox claude-demo api.example.com.
+errors:
+  - id: NET-POL-001.E1
+    when: The host-user enters a hostname with an initial hyphen or invalid characters.
+    response: Perithek rejects the input inline in the Network dialog and does not invoke SbxBackend.
+  - id: NET-POL-001.E2
+    when: sbx policy allow or deny returns a conflict error because an opposite rule exists in the sandbox scope.
+    response: Perithek displays the sanitized conflict message and prompts the host-user to confirm removal of the opposite sandbox network rule.
+links:
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: NET-APR-001

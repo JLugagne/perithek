@@ -1,0 +1,26 @@
+id: ADR-0004
+kind: adr
+title: Event-driven state synchronization with reconnect resynchronization
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: 48a3886e
+context: |
+  The status bar, OSC 2 window title, notification feed, and approval counters must stay accurate in real time.
+  Frequent periodic poll loops waste CPU and add latency to approval alerts.
+decision: |
+  Consume sbx events --no-input --json continuously on a dedicated worker thread with a 256-entry bounded queue.
+  Run full resynchronization via sbx ls --no-input --json, sbx policy approval ls --no-input --json, and sbx policy log <sandbox> --no-input --json on startup and reconnect.
+consequences: |
+  Alerts appear with low latency and zero idle poll overhead.
+  Reconnect resynchronization prevents state drift after daemon restarts or bounded queue drops.
+alternatives:
+  - option: Poll sbx policy log and sbx policy approval ls on a fixed timer.
+    reason: Rejected because periodic poll loops spawn constant child processes and delay approval notifications.
+links:
+  - type: implements
+    target: SBX-EVT-001
+  - type: relates_to
+    target: TUI-OSC-001
+  - type: relates_to
+    target: NET-NTF-001

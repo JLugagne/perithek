@@ -1,0 +1,57 @@
+id: TRM-PTY-002
+domain: terminal
+title: Lazy VM console PTY with shell fallback and context preservation
+status: validated
+rev: 2
+validated_hash: c00c4f5d
+glossary_hash: 657f9e97
+statement: |
+  Perithek must start the VM console PTY lazily only when the host-user presses the guest shortcut for the first time.
+  The VM console PTY must execute sbx env exec -it with fallback to /bin/sh on exit code 127, and preserve both PTY contexts.
+terms:
+  - agent
+  - VM console PTY
+  - agent PTY
+  - active PTY
+  - VT emulator
+invariants:
+  - id: TRM-PTY-002.I1
+    text: Perithek spawns zero VM console PTY processes before the host-user presses the guest shortcut.
+  - id: TRM-PTY-002.I2
+    text: The VM console PTY executes sbx env exec -it with ordered environment file paths, "--", and the configured VM shell. Perithek passes --name <resolved_name> when overridden on the CLI or omitted in merged sbxenv.yaml.
+  - id: TRM-PTY-002.I3
+    text: The VM console PTY owns an independent VT emulator so switches between AGENT and VM preserve scrollback and screen contents.
+  - id: TRM-PTY-002.I4
+    text: If the VM shell differs from /bin/sh and exits with code 127 before host-user input reaches the PTY, perithek retries once with /bin/sh. Exit code 125 skips the /bin/sh retry, returns focus to AGENT, and records a sanitized diagnostic in the notification feed.
+  - id: TRM-PTY-002.I5
+    text: When the VM console shell exits, perithek reaps the child, joins its reader thread, and releases the VM console PTY handle. If focus mode is VM, focus returns to AGENT. In MENU or DIALOG, perithek keeps the overlay open and updates its return target to AGENT.
+  - id: TRM-PTY-002.I6
+    text: While the VM console PTY is the active PTY, the agent PTY reader thread continues to read output into its VT emulator without deadlock.
+scenarios:
+  - id: TRM-PTY-002.S1
+    given: The host-user views the agent PTY and no VM console PTY exists yet.
+    when: The host-user presses the guest shortcut (default Alt+G).
+    then: Perithek spawns sbx env exec -it <env_paths...> -- bash in a new VM console PTY and sets focus to VM.
+  - id: TRM-PTY-002.S2
+    given: The VM console PTY is active.
+    when: The host-user presses the guest shortcut again or exits the shell.
+    then: Perithek restores focus to the agent PTY with the agent screen intact.
+  - id: TRM-PTY-002.S3
+    given: The sandbox image does not contain bash.
+    when: The host-user presses the guest shortcut and sbx env exec exits with code 127.
+    then: Perithek retries automatically with sbx env exec -it <env_paths...> -- /bin/sh.
+errors:
+  - id: TRM-PTY-002.E1
+    when: Both the configured VM shell and /bin/sh fail through sbx env exec, or sbx env exec exits with status 125.
+    response: Perithek returns focus to the agent PTY and records a sanitized error entry in the notification feed.
+links:
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: TRM-PTY-001
+  - type: relates_to
+    target: TRM-RND-001

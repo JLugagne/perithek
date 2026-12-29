@@ -1,0 +1,26 @@
+id: TDR-0002
+kind: tdr
+title: POSIX pseudo-terminals with OS threads and bounded queues
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: 8afa6d91
+context: |
+  Perithek targets POSIX hosts (Linux and macOS).
+  Perithek must multiplex PTY I/O, host terminal input, and the sbx event stream without UI stalls.
+decision: |
+  Allocate PTYs with POSIX openpty or forkpty.
+  Use dedicated OS threads (std.Thread), poll or kqueue, and fixed-capacity bounded queues with no async runtime.
+consequences: |
+  Concurrency stays simple, portable across Linux and macOS, and bounded in memory under bursty output.
+  Shutdown and PTY replacement wake blocked poll or kqueue loops strictly via a self-pipe, and close the master fd only after the reader thread joins.
+alternatives:
+  - option: Adopt an external event-loop or async coroutine runtime.
+    reason: Rejected because an async runtime adds complexity and dependency risk for a small fixed thread set.
+links:
+  - type: implements
+    target: TRM-PTY-001
+  - type: relates_to
+    target: TRM-PTY-002
+  - type: relates_to
+    target: SBX-EVT-001

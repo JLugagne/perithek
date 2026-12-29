@@ -1,0 +1,50 @@
+id: TRM-CLI-002
+domain: terminal
+title: Shell init wrappers and tab completion generation
+status: validated
+rev: 2
+validated_hash: 775be4dd
+glossary_hash: 048c94b1
+statement: |
+  Perithek must provide the subcommands perithek init <shell> and perithek completion <shell> for bash, zsh, and fish.
+  Perithek init must print a static shell init script with shell wrapper functions for claude and opencode plus tab completion.
+  Perithek completion must print tab completion only.
+terms:
+  - agent
+  - shell init script
+  - shell wrapper
+invariants:
+  - id: TRM-CLI-002.I1
+    text: Supported shell arguments are strictly the literal values bash, zsh, and fish.
+  - id: TRM-CLI-002.I2
+    text: Perithek init <shell> emits tab completion and one shell wrapper function for each supported agent (claude and opencode). Each wrapper forwards arguments after "--" with shell-native array syntax ("$@" in bash/zsh, $argv in fish) when present, or invokes "perithek <agent>" alone. Direct "command <agent>" bypasses perithek, and "perithek <agent> ..." accepts perithek flags such as --name.
+  - id: TRM-CLI-002.I3
+    text: Perithek init <shell> supports the --no-wrappers flag to omit agent shell wrapper functions and emit tab completion only.
+  - id: TRM-CLI-002.I4
+    text: Perithek completion <shell> emits shell tab completion for perithek subcommands, flags, and directory paths without agent shell wrapper functions.
+  - id: TRM-CLI-002.I5
+    text: Both subcommands run without a TTY, invoke zero sbx commands, touch zero disk files, and emit static templates with zero interpolation.
+scenarios:
+  - id: TRM-CLI-002.S1
+    given: The host-user adds eval "$(perithek init bash)" to .bashrc.
+    when: Bash evaluates perithek init bash in a non-TTY subshell.
+    then: Perithek exits with code 0 and defines claude and opencode shell wrapper functions plus bash tab completion.
+  - id: TRM-CLI-002.S2
+    given: The host-user runs perithek completion zsh in a terminal or pipe.
+    when: Zsh reads the output.
+    then: Perithek prints the zsh completion script only, defines zero shell wrapper functions, and exits with code 0.
+  - id: TRM-CLI-002.S3
+    given: The host-user runs perithek init fish.
+    when: Fish pipes the output to source.
+    then: Perithek prints valid fish wrapper functions and fish completions and exits with code 0.
+errors:
+  - id: TRM-CLI-002.E1
+    when: The shell argument is absent or not bash, zsh, or fish, or the host-user passes an unsupported flag or extra argument.
+    response: Perithek prints valid usage and shell choices to standard error, emits nothing to standard output, and exits with exit code 2.
+links:
+  - type: depends_on
+    target: TRM-CLI-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-AUT-001

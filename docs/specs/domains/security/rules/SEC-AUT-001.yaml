@@ -1,0 +1,28 @@
+id: SEC-AUT-001
+domain: security
+title: Explicit host-user authorization for mutations and network access
+status: validated
+rev: 2
+validated_hash: 7b8c107e
+glossary_hash: 07d6d393
+statement: |
+  Perithek executes every host-side action only on behalf of the local host-user in the interactive terminal session.
+  Perithek must never grant network access automatically, must never approve requests automatically, and must never open a modal dialog without explicit host-user input.
+terms:
+  - host-user
+invariants:
+  - id: SEC-AUT-001.I1
+    text: Every network allow rule, network deny rule, approval response, secret mutation, and sandbox recreation originates from an explicit host-user key action.
+  - id: SEC-AUT-001.I2
+    text: Daemon events and agent PTY output never trigger automatic network allow commands or automatic approval responses.
+  - id: SEC-AUT-001.I3
+    text: Every CLI invocation runs with the permissions of the local host-user process without privilege elevation.
+scenarios:
+  - id: SEC-AUT-001.S1
+    given: The sbx event stream reports a blocked connection and a new approval request.
+    when: Perithek processes the event.
+    then: Perithek updates counters and the notification feed only, and sends zero policy mutations to sbx.
+errors:
+  - id: SEC-AUT-001.E1
+    when: An approval request arrives while the host-user types in the active PTY.
+    response: Perithek keeps focus on the active PTY and requires the host-user to open the dialog explicitly before any response.

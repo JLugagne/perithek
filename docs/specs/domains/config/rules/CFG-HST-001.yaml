@@ -1,0 +1,50 @@
+id: CFG-HST-001
+domain: config
+title: Host JSON configuration load, defaults, and validation
+status: validated
+rev: 2
+validated_hash: cc93b1d3
+glossary_hash: 5b8a1288
+statement: |
+  Perithek must read optional host configuration from the host config file in JSON format with std.json.
+  When the host config file is absent, perithek must apply built-in defaults for shortcuts, bell alert, VM shell, and templates directory.
+terms:
+  - host config file
+  - host shortcut
+  - guest shortcut
+  - bell alert
+  - VM shell
+  - templates directory
+invariants:
+  - id: CFG-HST-001.I1
+    text: Perithek resolves the host config file as $XDG_CONFIG_HOME/perithek/config.json, or $HOME/.config/perithek/config.json when XDG_CONFIG_HOME is empty. If both XDG_CONFIG_HOME and HOME are empty, perithek uses built-in defaults.
+  - id: CFG-HST-001.I2
+    text: JSON keys are strictly snake_case ("host_shortcut", "guest_shortcut", "bell_alert", "vm_shell", "templates_dir"), and perithek rejects unknown keys. Built-in defaults are "Alt+H", "Alt+G", false, "bash", and the default templates directory from CFG-HST-001.I3.
+  - id: CFG-HST-001.I3
+    text: The default templates directory is $XDG_CONFIG_HOME/perithek/templates/, or $HOME/.config/perithek/templates/ when XDG_CONFIG_HOME is empty. If both variables are empty, no default templates directory exists.
+  - id: CFG-HST-001.I4
+    text: Shortcut parse logic is case-insensitive on modifiers and key names. Valid chords are "Alt+<key>" (printable non-space ASCII, Space, Tab, Enter, F1..F12), "Ctrl+<key>" (ASCII letter except I and M, Space, F1..F12), and "Shift+(Tab|F1..F12)". Bare Shift+<printable> is forbidden so normal uppercase input is never intercepted.
+  - id: CFG-HST-001.I5
+    text: The configured host shortcut and guest shortcut must be valid and distinct after canonical normalization.
+  - id: CFG-HST-001.I6
+    text: The configured vm_shell must be a single executable name or path with zero whitespace that passes SEC-INP-001.I5. The configured templates_dir must pass SEC-INP-001.I5.
+  - id: CFG-HST-001.I7
+    text: The host config file never stores secret values. Non-interactive CLI subcommands (init, completion, --help/-h, --version) dispatch before perithek reads the host config file.
+scenarios:
+  - id: CFG-HST-001.S1
+    given: No host config file exists at the XDG config path.
+    when: Perithek starts.
+    then: Perithek loads all default values without error.
+  - id: CFG-HST-001.S2
+    given: A host config file sets host shortcut Ctrl+Space, guest shortcut Alt+V, bell alert true, VM shell /bin/zsh, and templates directory /opt/tpl.
+    when: Perithek starts.
+    then: Perithek applies all five configured values.
+errors:
+  - id: CFG-HST-001.E1
+    when: The host config file is unreadable (other than absent) or has malformed JSON, unknown keys, or wrong value types. This error also triggers on invalid shortcut syntax, identical shortcuts, or an invalid vm_shell or templates_dir.
+    response: Perithek prints a concise error to standard error and exits with a non-zero status code before terminal initialization.
+links:
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-MEM-001

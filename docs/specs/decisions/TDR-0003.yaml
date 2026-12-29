@@ -1,0 +1,36 @@
+id: TDR-0003
+kind: tdr
+title: XDG host JSON configuration, sbxenv templates, and local sbxenv.yaml persistence
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: 3285b711
+context: |
+  Perithek needs user-global host preferences, reusable sbxenv templates, and project-local sandbox configuration.
+  Docker sbxenv.yaml has no YAML extends keyword, but sbx env supports ordered multi-file deep-merge on the command line.
+decision: |
+  Store user-global preferences in $XDG_CONFIG_HOME/perithek/config.json parsed with strict std.json decode that rejects unknown keys.
+  Discover reusable templates in $XDG_CONFIG_HOME/perithek/templates/ (configurable via templates_dir).
+  Parse and serialize local ./sbxenv.yaml with a pinned YAML library (such as libyaml or a Zig YAML AST package locked in build.zig.zon).
+  Extract and re-emit top-level "# perithek-template:" headers.
+  Parse both mapping entries and string shorthand in additionalWorkspaces and serialize local entries as YAML mappings (path, optional target, optional readOnly).
+  Preserve object-form workspace entries (such as workspace.clone) and all user sections (kits, env, ports, mcp, args, entrypoint, cmd, sandboxOptions).
+  Verify round-trips against ground-truth fixtures.
+  Parsers that drop comments, such as libyaml, do not retain arbitrary inline comments.
+  Persist project updates atomically in local ./sbxenv.yaml with writableEnvFiles set to false and zero raw secret values.
+  When no ./sbxenv.yaml exists, offer override mode via "# perithek-template: <filename>" plus standalone copy mode.
+consequences: |
+  Project configuration stays portable and compatible with sbx env, while reusable templates propagate updates cleanly.
+  The YAML comment header avoids unknown schema keys, and copy mode covers teams that need one standalone file.
+alternatives:
+  - option: Add a custom extends YAML key inside sbxenv.yaml.
+    reason: Rejected because sbxenv.yaml has no extends key and sbx env rejects or ignores unknown keys.
+  - option: Store folder lists in a private XDG state JSON file.
+    reason: Rejected because all project updates must persist directly in local ./sbxenv.yaml.
+links:
+  - type: implements
+    target: CFG-HST-001
+  - type: implements
+    target: FLD-STR-001
+  - type: implements
+    target: FLD-TPL-001

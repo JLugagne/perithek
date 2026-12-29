@@ -1,0 +1,27 @@
+id: ADR-0001
+kind: adr
+title: Native host wrapper without sandbox instrumentation
+status: accepted
+date: "2026-12-29"
+rev: 2
+validated_hash: 0551cd55
+context: |
+  The host-user runs code agents inside Docker Sandboxes from a host terminal emulator such as Alacritty.
+  The host-user needs a status bar, an on-demand VM shell, window title alerts, and modal dialogs.
+  The solution must require zero extra windows, zero tmux dependency, and zero guest installation.
+decision: |
+  Build perithek as a native host binary that wraps sbx inside the current terminal alternate screen.
+  Install zero files, agents, or helper binaries inside the sandbox guest environment.
+consequences: |
+  Perithek works with any sbx sandbox image out of the box and preserves host-guest isolation.
+  Perithek handles terminal emulation, multi-PTY multiplex logic, and resize geometry directly on the host.
+alternatives:
+  - option: Wrap sbx inside tmux panes and status lines.
+    reason: Rejected because perithek must not require tmux and must avoid nested multiplexer key conflicts.
+  - option: Install a helper daemon inside the sandbox guest.
+    reason: Rejected because guest instrumentation breaks zero-install isolation and widens the attack surface.
+links:
+  - type: implements
+    target: TRM-CLI-001
+  - type: relates_to
+    target: TUI-NAV-001

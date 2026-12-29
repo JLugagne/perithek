@@ -1,0 +1,55 @@
+id: SBX-BCK-001
+domain: sandbox
+title: SbxBackend abstraction, direct execution, and ground-truth fixtures
+status: validated
+rev: 2
+validated_hash: d783404f
+glossary_hash: a7330e25
+statement: |
+  Every interaction with sbx must pass through the SbxBackend vtable interface.
+  The CLI adapter must invoke sbx directly via std.process.Child or POSIX PTY exec with zero shell wrappers.
+  Unit tests must verify parsers against ground-truth fixtures.
+terms:
+  - SbxBackend
+  - sandbox
+  - ground-truth fixture
+invariants:
+  - id: SBX-BCK-001.I1
+    text: Application logic and TUI modules depend only on SbxBackend and never invoke std.process.Child directly.
+  - id: SBX-BCK-001.I2
+    text: A fake SbxBackend implementation supports deterministic unit tests without a live sbx daemon.
+  - id: SBX-BCK-001.I3
+    text: Non-interactive subcommands always pass --no-input and pass every argument as a separate argv entry.
+  - id: SBX-BCK-001.I4
+    text: Non-interactive subcommands are sbx ls --json, sbx env rm --force, sbx events --json, sbx policy commands, and sbx secret commands.
+  - id: SBX-BCK-001.I5
+    text: Interactive PTY subcommands omit --no-input and are strictly sbx env run (without --force so sbx preserves host-command approval prompts) and sbx env exec -it.
+  - id: SBX-BCK-001.I6
+    text: Policy commands are sbx policy log <sandbox> --json, policy ls <sandbox> --json, policy allow network, policy deny network, and policy rm network --force.
+  - id: SBX-BCK-001.I7
+    text: Approval and secret commands are sbx policy approval ls --json, respond, and sbx secret ls --json, set (with --force on confirmed overwrite), rm --force.
+  - id: SBX-BCK-001.I8
+    text: Every sbx JSON parser, CLI invocation contract, and sbxenv.yaml round-trip serializer has at least one unit test driven by a ground-truth fixture. This coverage spans sbx secret set --no-input with piped stdin.
+scenarios:
+  - id: SBX-BCK-001.S1
+    given: A unit test configures the fake SbxBackend with recorded fixture responses.
+    when: The test exercises network log load, approval response, and secret list operations.
+    then: All operations succeed deterministically with zero external process launches.
+  - id: SBX-BCK-001.S2
+    given: The CLI SbxBackend invokes sbx policy allow network --no-input --sandbox my-sbx api.example.com.
+    when: The child process finishes with exit code 0.
+    then: SbxBackend returns success without shell interpolation.
+errors:
+  - id: SBX-BCK-001.E1
+    when: The sbx executable is absent from PATH or returns a non-zero exit code.
+    response: SbxBackend returns a structured backend error with sanitized standard error output.
+  - id: SBX-BCK-001.E2
+    when: An sbx JSON response contains malformed JSON or omits required fields.
+    response: SbxBackend returns a parse error without a crash or memory leak.
+links:
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-MEM-001

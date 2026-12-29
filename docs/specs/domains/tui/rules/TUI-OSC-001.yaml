@@ -1,0 +1,48 @@
+id: TUI-OSC-001
+domain: tui
+title: Host window title OSC 2 updates and optional approval bell
+status: validated
+rev: 2
+validated_hash: a4f50458
+glossary_hash: 9f6cba67
+statement: |
+  Perithek must update the host terminal window title via OSC 2 with total open alerts, agent name, and sandbox name.
+  When host configuration sets bell alert to true, perithek must emit ASCII BEL only when a new approval request arrives.
+terms:
+  - window title
+  - unread counter
+invariants:
+  - id: TUI-OSC-001.I1
+    text: Total window alert count equals open_approvals plus unread_count.
+  - id: TUI-OSC-001.I2
+    text: When total alert count is positive, OSC 2 is "[!<total>] perithek · <agent> (<sandbox>)"; when zero, it is "perithek · <agent> (<sandbox>)".
+  - id: TUI-OSC-001.I3
+    text: Perithek emits OSC 2 only when the computed window title changes.
+  - id: TUI-OSC-001.I4
+    text: Entry into the Notifications and Approvals dialog resets the unread counter to zero and updates the OSC 2 window title immediately. Startup resynchronization entries and alerts that arrive while the dialog is open do not increment unread_count. Reconnect resynchronization counts only new block deltas above observed baselines.
+  - id: TUI-OSC-001.I5
+    text: Perithek emits ASCII BEL (0x07) only when config bell alert is true and a previously unseen open approval ID arrives after initial startup resynchronization. Blocked-connection alerts never emit BEL.
+  - id: TUI-OSC-001.I6
+    text: Every label inside OSC 2 passes SEC-DSP-001 sanitization so untrusted text cannot terminate or hijack the OSC 2 sequence.
+  - id: TUI-OSC-001.I7
+    text: On normal or signal exit, perithek restores or clears the host terminal window title so stale perithek alert counts do not persist.
+scenarios:
+  - id: TUI-OSC-001.S1
+    given: Sandbox my-box runs opencode with bell alert set to true, zero unread alerts, and zero open approvals.
+    when: Two new approval requests arrive from sbx events.
+    then: Perithek updates the OSC 2 window title to "[!2] perithek · opencode (my-box)" and emits ASCII BEL.
+  - id: TUI-OSC-001.S2
+    given: The unread counter is 3 and open approvals is 1 (total 4).
+    when: The host-user opens the Notifications and Approvals dialog via Alt+H then a.
+    then: Perithek resets the unread counter to 0 and updates the OSC 2 window title to "[!1] perithek · opencode (my-box)".
+errors:
+  - id: TUI-OSC-001.E1
+    when: The host terminal output stream returns a transient EAGAIN on OSC 2 write.
+    response: Perithek marks the title state dirty, retries on the next render cycle, and keeps the counter update.
+links:
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SBX-EVT-001

@@ -1,0 +1,9 @@
+domain: tui
+prefix: TUI
+title: Navigation, status bar, and window title
+description: Host action menu, key dispatch, focus protection, bottom status bar indicators, and host window title updates through OSC 2.
+depends_on:
+  - terminal
+  - sandbox
+  - config
+  - security

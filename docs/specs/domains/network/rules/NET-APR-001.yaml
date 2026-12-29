@@ -1,0 +1,53 @@
+id: NET-APR-001
+domain: network
+title: Approval inspection and explicit host-user response
+status: validated
+rev: 2
+validated_hash: 26366fe1
+glossary_hash: fcce746e
+statement: |
+  The Notifications and Approvals dialog and the Network dialog must display open approval requests from sbx policy approval ls --json with offered options.
+  Direct keyboard actions must let the host-user approve or reject a selected approval request through SbxBackend.
+terms:
+  - approval request
+invariants:
+  - id: NET-APR-001.I1
+    text: Perithek fetches open approval requests via sbx policy approval ls --no-input --json and filters them to the active sandbox.
+  - id: NET-APR-001.I2
+    text: Perithek reads valid option IDs and labels exclusively from sbx policy approval ls --no-input --json. Perithek never parses plain-text inspect output.
+  - id: NET-APR-001.I3
+    text: In the pinned approvals list, Tab switches dialog sections and j/k or Up/Down selects an approval request. Left/Right cycles offered grant options when more than one exists, y sends the selected grant option, and x sends the dismiss option. If an approval offers no grant or dismiss option, y or x displays a sanitized inline notice without a backend call.
+  - id: NET-APR-001.I4
+    text: Every approve or reject action invokes sbx policy approval respond --no-input <approval_id> --option <option_id> through SbxBackend with zero shell wrappers.
+  - id: NET-APR-001.I5
+    text: After a successful response, perithek removes the answered approval from the pinned list and updates the status bar and OSC 2 title.
+  - id: NET-APR-001.I6
+    text: Every approval ID and option ID passes SEC-INP-001.I7 validation before invocation.
+scenarios:
+  - id: NET-APR-001.S1
+    given: One open approval request with ID apr-123 appears pinned in the Notifications and Approvals dialog.
+    when: The host-user selects apr-123 and presses y.
+    then: Perithek invokes sbx policy approval respond --no-input apr-123 --option <allow_option_id> and removes apr-123 from the open list.
+  - id: NET-APR-001.S2
+    given: One open approval request with ID apr-123 appears pinned in the dialog.
+    when: The host-user selects apr-123 and presses x.
+    then: Perithek invokes sbx policy approval respond --no-input apr-123 --option <dismiss_option_id> and updates counters.
+errors:
+  - id: NET-APR-001.E1
+    when: sbx policy approval respond fails because the approval expired or was answered elsewhere.
+    response: Perithek displays a sanitized inline status error in the dialog and refreshes the approval list.
+links:
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: TUI-BAR-001
+  - type: depends_on
+    target: TUI-OSC-001
+  - type: relates_to
+    target: NET-NTF-001

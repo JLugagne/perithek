@@ -1,0 +1,35 @@
+id: SEC-DSP-001
+domain: security
+title: Untrusted display and OSC 2 output sanitization
+status: validated
+rev: 2
+validated_hash: e4909470
+glossary_hash: 7d165660
+statement: |
+  Perithek must sanitize all untrusted data before display in the status bar, host action menu, modal dialogs, or host window title.
+  The sanitizer must strip every ANSI escape sequence, control character, and Unicode bidirectional override or isolate character.
+  Sanitization prevents untrusted data from spoofed UI elements or injected terminal commands.
+terms:
+  - untrusted data
+  - control character
+  - ANSI escape sequence
+invariants:
+  - id: SEC-DSP-001.I1
+    text: Output in the status bar, host action menu, or modal dialogs contains zero ANSI escape sequences and zero control characters (C0, DEL, C1). It also contains zero Unicode bidirectional override or isolate characters (U+202A..U+202E, U+2066..U+2069).
+  - id: SEC-DSP-001.I2
+    text: Output inside an OSC 2 window title contains zero ESC bytes, zero BEL bytes, zero ST sequences, and zero control characters. It also contains zero Unicode bidirectional override or isolate characters.
+  - id: SEC-DSP-001.I3
+    text: Sanitization applies only to host UI text and window titles, and does not alter raw VT streams rendered inside the VT emulator.
+scenarios:
+  - id: SEC-DSP-001.S1
+    given: A policy log entry contains a hostname with an embedded CSI color sequence and a BEL byte.
+    when: Perithek prepares the entry for the network dialog and the OSC 2 window title.
+    then: Perithek removes the CSI sequence and the BEL byte and displays only printable characters.
+  - id: SEC-DSP-001.S2
+    given: A sandbox name contains a newline or carriage return byte from an untrusted source.
+    when: Perithek formats the status bar and window title.
+    then: Perithek removes the newline and carriage return bytes before output.
+errors:
+  - id: SEC-DSP-001.E1
+    when: Untrusted bytes contain invalid UTF-8 sequences.
+    response: Perithek replaces invalid UTF-8 byte sequences with the Unicode replacement character after control-character removal.

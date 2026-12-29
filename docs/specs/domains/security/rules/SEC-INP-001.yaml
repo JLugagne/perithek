@@ -1,0 +1,47 @@
+id: SEC-INP-001
+domain: security
+title: Untrusted input validation and flag-injection prevention
+status: validated
+rev: 2
+validated_hash: 30d3f993
+glossary_hash: 878f1bc6
+statement: |
+  Perithek must treat hostnames, service names, sandbox names, paths, agent output, and policy logs as untrusted data.
+  Perithek must validate every argument strictly before any backend call and reject any value with an initial hyphen.
+  Perithek must never invoke a command shell to execute sbx or any external binary.
+terms:
+  - host-user
+  - untrusted data
+  - control character
+invariants:
+  - id: SEC-INP-001.I1
+    text: Perithek rejects any empty hostname, service name, or sandbox name, and any value with an initial hyphen, a control character, or whitespace.
+  - id: SEC-INP-001.I2
+    text: Every external command uses direct argv execution (std.process.Child or POSIX exec in a PTY) with zero shell wrappers.
+  - id: SEC-INP-001.I3
+    text: Hostname validation allows non-empty domain labels, sbx wildcard patterns (*.example.com, **.example.com, **, ?, non-empty [...] except empty [!]), IPv4 addresses, and optional :port suffixes (1..65535). It also allows bracketed IPv6 addresses with port ([addr]:port) and IPv4 (/0..32) or IPv6 (/0..128) CIDR prefixes without :port suffixes. It rejects empty values, commas, bare IPv6 addresses, bare *, backslashes, empty labels, whitespace, control characters, and initial hyphens.
+  - id: SEC-INP-001.I4
+    text: Service name validation requires a non-empty string of lowercase ASCII letters, digits, hyphens, and underscores, with zero initial hyphen.
+  - id: SEC-INP-001.I5
+    text: Host path and executable validation rejects empty strings, NUL bytes, control characters, and an initial hyphen. CLI folder mount arguments also reject colons (:) in host paths so "HOST[:TARGET][:ro]" syntax stays unambiguous.
+  - id: SEC-INP-001.I6
+    text: Container target path validation requires an initial slash and rejects NUL bytes, control characters, colons (:), and ".." path segments.
+  - id: SEC-INP-001.I7
+    text: Opaque daemon identifiers (approval IDs, option IDs, and policy rule IDs) must be non-empty printable ASCII without whitespace. Validation rejects any initial hyphen and any control character.
+scenarios:
+  - id: SEC-INP-001.S1
+    given: A hostname value equals api.example.com.
+    when: Perithek validates the hostname for a sandbox network rule.
+    then: Validation succeeds and Perithek passes the argument directly in argv.
+  - id: SEC-INP-001.S2
+    given: A host-user or untrusted event supplies a hostname equal to --all or -f.
+    when: Perithek validates the hostname.
+    then: Validation fails and Perithek does not invoke sbx.
+  - id: SEC-INP-001.S3
+    given: A host-user enters a container target path equal to /workspace/../etc.
+    when: Perithek validates the container target path.
+    then: Validation fails because ".." segments are forbidden.
+errors:
+  - id: SEC-INP-001.E1
+    when: A hostname, service name, sandbox name, host path, executable, target path, or daemon identifier fails validation.
+    response: Perithek rejects the input with a validation error and aborts the backend operation.

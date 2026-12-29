@@ -1,0 +1,49 @@
+id: NET-NTF-001
+domain: network
+title: Bounded deduplicated notification feed and pinned approvals
+status: validated
+rev: 2
+validated_hash: 1d8f1e2f
+glossary_hash: 134762c5
+statement: |
+  Perithek must store sandbox notifications and blocked-connection alerts in a 256-entry ring buffer with host deduplication.
+  The Notifications and Approvals modal dialog must pin open approval requests at the top above the notification feed.
+terms:
+  - notification feed
+  - approval request
+  - deduplication count
+invariants:
+  - id: NET-NTF-001.I1
+    text: The notification feed uses a fixed capacity of 256 entries so memory usage stays constant under alert floods.
+  - id: NET-NTF-001.I2
+    text: A blocked-connection alert for a host already in the ring buffer increments its deduplication count, updates its timestamp, and moves it to the head.
+  - id: NET-NTF-001.I3
+    text: When the 256-entry ring buffer is full and a new distinct host arrives, perithek evicts the oldest tail entry.
+  - id: NET-NTF-001.I4
+    text: Deduplicated blocked-connection entries display as "<host> blocked x<N>". Non-host diagnostic notifications display as sanitized single-line messages without a host allow target, and open approval requests stay pinned at the top outside ring eviction.
+  - id: NET-NTF-001.I5
+    text: Tab switches focus between pinned approvals and the notification feed. In the feed, j/k or Up/Down moves selection, d acknowledges the selected entry, and D clears all entries. Key a invokes sandbox allow via NET-POL-001 (with conflict confirmation) for a blocked host, and does nothing on non-host entries.
+scenarios:
+  - id: NET-NTF-001.S1
+    given: The notification feed contains host alpha.example.com followed by host beta.example.com.
+    when: Another blocked-connection event arrives for alpha.example.com.
+    then: Perithek increments alpha.example.com deduplication count to 2 and moves alpha.example.com to the head of the feed.
+  - id: NET-NTF-001.S2
+    given: One open approval request and 300 distinct blocked hosts arrive.
+    when: The host-user opens the Notifications and Approvals dialog.
+    then: The open approval request stays pinned at the top and the feed holds the most recent 256 distinct entries.
+errors:
+  - id: NET-NTF-001.E1
+    when: A blocked-connection event contains an empty or control-character-only host string.
+    response: Perithek sanitizes the host string through SEC-DSP-001 and stores "<unknown>" if the result is empty.
+links:
+  - type: depends_on
+    target: SBX-EVT-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: TUI-NAV-001
+  - type: depends_on
+    target: NET-APR-001
+  - type: depends_on
+    target: NET-POL-001

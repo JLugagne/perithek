@@ -1,0 +1,14 @@
+domain: sandbox
+terms:
+  - term: sandbox
+    definition: An isolated Docker Sandbox environment managed by the local sbx daemon on the host.
+  - term: sandbox name
+    definition: An identifier of 2 to 63 lowercase ASCII letters, digits, hyphens, or periods. Every dot-separated segment starts and ends with an ASCII letter or digit, and default is forbidden.
+  - term: SbxBackend
+    definition: The interface that encapsulates every command and event stream call to sbx. It has a CLI implementation and a fake test implementation.
+  - term: event stream
+    definition: The line-delimited JSON output of sbx events --no-input --json that reports daemon events in real time.
+  - term: resynchronization
+    definition: A full state refresh from sbx ls, sbx policy log, and sbx policy approval ls on startup, reconnect, queue overflow, or sandbox recreation.
+  - term: ground-truth fixture
+    definition: A recorded output file from a real sbx command invocation that unit tests use as input data.

@@ -1,0 +1,38 @@
+id: SEC-MEM-001
+domain: security
+title: Secret zeroization and safe build profile
+status: validated
+rev: 2
+validated_hash: 88ae139f
+glossary_hash: 8c16566c
+statement: |
+  Perithek must never store, log, or pass a secret value in process arguments, log files, or config files.
+  Perithek must transfer every secret value to sbx only through standard input.
+  Perithek must clear every secret buffer with std.crypto.secureZero on scope exit.
+  Production binaries must compile with the safe build profile and unit tests must run with std.testing.allocator.
+terms:
+  - host-user
+  - secret value
+  - safe build profile
+invariants:
+  - id: SEC-MEM-001.I1
+    text: Every byte buffer that holds a secret value uses a fixed capacity so heap reallocation never leaves unzeroed copies. Each buffer calls std.crypto.secureZero before release or reuse.
+  - id: SEC-MEM-001.I2
+    text: No process argument vector, diagnostic log line, host config file, or local sbxenv file contains a secret value.
+  - id: SEC-MEM-001.I3
+    text: Release builds use ReleaseSafe so bounds checks and integer overflow checks remain active.
+  - id: SEC-MEM-001.I4
+    text: Unit tests use std.testing.allocator and fail on any memory leak.
+scenarios:
+  - id: SEC-MEM-001.S1
+    given: The host-user enters a secret value in the secrets modal dialog.
+    when: Perithek submits the secret value to sbx secret set through standard input.
+    then: Perithek closes standard input after the write and wipes the secret buffer with std.crypto.secureZero.
+  - id: SEC-MEM-001.S2
+    given: The host-user enters a secret value in the secrets modal dialog.
+    when: The host-user cancels the dialog before submission.
+    then: Perithek wipes the secret buffer with std.crypto.secureZero immediately.
+errors:
+  - id: SEC-MEM-001.E1
+    when: The write to the child standard input pipe fails during secret submission.
+    response: Perithek still wipes the secret buffer with std.crypto.secureZero and reports a sanitized failure message.

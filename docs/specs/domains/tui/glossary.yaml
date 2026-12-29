@@ -1,0 +1,14 @@
+domain: tui
+terms:
+  - term: host action menu
+    definition: The compact bottom menu that opens on the host shortcut and maps single keys to modal dialogs.
+  - term: modal dialog
+    definition: An on-demand interactive overlay opened only by explicit host-user action from the host action menu.
+  - term: focus mode
+    definition: The current keyboard destination state. Values are AGENT, VM, MENU, and DIALOG.
+  - term: status bar
+    definition: The single bottom row of the TUI that displays the sandbox name, active focus badge, agent name, and live counters.
+  - term: window title
+    definition: The host terminal window title updated through an OSC 2 escape sequence with sanitized counters and labels.
+  - term: unread counter
+    definition: The count of new blocked-connection events or diagnostic notifications that the host-user has not viewed yet.
