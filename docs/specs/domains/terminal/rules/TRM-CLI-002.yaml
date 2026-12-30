@@ -2,8 +2,8 @@ id: TRM-CLI-002
 domain: terminal
 title: Shell init wrappers and tab completion generation
 status: validated
-rev: 2
-validated_hash: 775be4dd
+rev: 3
+validated_hash: e60fc533
 glossary_hash: 048c94b1
 statement: |
   Perithek must provide the subcommands perithek init <shell> and perithek completion <shell> for bash, zsh, and fish.
@@ -17,7 +17,7 @@ invariants:
   - id: TRM-CLI-002.I1
     text: Supported shell arguments are strictly the literal values bash, zsh, and fish.
   - id: TRM-CLI-002.I2
-    text: Perithek init <shell> emits tab completion and one shell wrapper function for each supported agent (claude and opencode). Each wrapper forwards arguments after "--" with shell-native array syntax ("$@" in bash/zsh, $argv in fish) when present, or invokes "perithek <agent>" alone. Direct "command <agent>" bypasses perithek, and "perithek <agent> ..." accepts perithek flags such as --name.
+    text: Perithek init <shell> emits tab completion and one shell wrapper function for each supported agent (claude and opencode). Each wrapper forwards arguments after "--" with shell-native array syntax ("$@" in bash/zsh, $argv in fish) when present, or invokes "perithek run <agent>" alone. Direct "command <agent>" bypasses perithek, and "perithek run [agent] ..." accepts perithek flags such as --name.
   - id: TRM-CLI-002.I3
     text: Perithek init <shell> supports the --no-wrappers flag to omit agent shell wrapper functions and emit tab completion only.
   - id: TRM-CLI-002.I4

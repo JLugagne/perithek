@@ -2,19 +2,19 @@ id: TRM-CLI-001
 domain: terminal
 title: CLI invocation and sandbox attachment in alternate screen
 status: validated
-rev: 3
-validated_hash: e37983f6
+rev: 4
+validated_hash: 6672de0c
 glossary_hash: e3513d1b
 statement: |
-  Perithek must accept an agent argument (claude or opencode), an optional --name flag, and zero or more host folder arguments.
+  Perithek must provide the subcommand perithek run with an optional agent argument (claude or opencode), an optional --name flag, and zero or more host folder arguments.
   Perithek must also accept optional agent passthrough arguments after "--".
-  Perithek must resolve or initialize local sbxenv.yaml, launch the agent via sbx env run, and attach inside the current terminal alternate screen.
+  Perithek must resolve or initialize local sbxenv.yaml, launch the resolved agent via sbx env run, and attach inside the current terminal alternate screen.
 terms:
   - agent
   - agent PTY
 invariants:
   - id: TRM-CLI-001.I1
-    text: Supported positional agent names are claude and opencode. Flags --help/-h and --version (before "--") print to stdout and exit with code 0 without a TTY. Those flags, init, and completion dispatch before perithek loads the host config file or local sbxenv.yaml.
+    text: Interactive launch uses subcommand perithek run with optional agent claude or opencode. Flags --help/-h and --version (before "--") print to stdout and exit with code 0 without a TTY. Those flags, init, and completion dispatch before perithek loads the host config file or local sbxenv.yaml.
   - id: TRM-CLI-001.I2
     text: Perithek runs in the current host terminal alternate screen. On normal or signal exit (SIGINT, SIGTERM, SIGHUP), perithek restores the original terminal mode and host window title.
   - id: TRM-CLI-001.I3
@@ -26,30 +26,30 @@ invariants:
   - id: TRM-CLI-001.I6
     text: Arguments after "--" pass verbatim after "--" to sbx env run so agent flags (such as --resume or --model) work directly. A final "--" with zero arguments after it produces empty agent arguments.
   - id: TRM-CLI-001.I7
-    text: Perithek always launches the agent named on the CLI. When merged sbxenv.yaml omits agent or declares a different agent, perithek writes a temporary overlay YAML file with schemaVersion 1 and the CLI agent. Perithek appends that overlay file last to the sbx env path list, leaves local sbxenv.yaml unchanged, and removes the temporary file on exit.
+    text: When perithek run omits the agent argument, perithek uses the valid agent (claude or opencode) from merged sbxenv.yaml, or selects it in the startup template dialog when local sbxenv.yaml is absent. When perithek run names an explicit CLI agent and merged sbxenv.yaml omits agent or declares a different agent, perithek writes a temporary overlay YAML file with schemaVersion "1" and the CLI agent, appends it last to the sbx env path list without edits to local sbxenv.yaml, and deletes it on exit.
 scenarios:
   - id: TRM-CLI-001.S1
-    given: The host-user runs perithek claude in a POSIX terminal in a directory with local sbxenv.yaml.
+    given: The host-user runs perithek run in a POSIX terminal in a directory with local sbxenv.yaml that declares agent claude.
     when: Perithek starts.
-    then: Perithek enters alternate screen and launches the agent PTY via sbx env run with the resolved env paths.
+    then: Perithek enters alternate screen and launches the claude agent PTY via sbx env run with the resolved env paths.
   - id: TRM-CLI-001.S2
-    given: The host-user runs perithek opencode --name dev-box . /data:ro -- --model sonnet before sandbox creation.
+    given: The host-user runs perithek run opencode --name dev-box . /data:ro -- --model sonnet before sandbox creation.
     when: Perithek prepares local sbxenv.yaml and starts.
     then: Perithek persists a mapping with path "/data" and readOnly true in additionalWorkspaces without a duplicate ".". Perithek then launches the agent PTY via sbx env run --name dev-box <env_paths...> -- --model sonnet.
   - id: TRM-CLI-001.S3
     given: Local sbxenv.yaml declares agent claude and omits name.
-    when: The host-user runs perithek opencode in that directory.
+    when: The host-user runs perithek run opencode in that directory.
     then: Perithek leaves local sbxenv.yaml unchanged, creates a temporary overlay YAML file with agent opencode, and launches sbx env run with that overlay file last.
 errors:
   - id: TRM-CLI-001.E1
     when: Standard input or standard output is not a TTY for an interactive agent launch.
     response: Perithek prints an error to standard error and exits with a non-zero status code without terminal escape writes.
   - id: TRM-CLI-001.E2
-    when: The command argument is absent or unknown, the host-user passes an unknown flag, or --name lacks a value.
+    when: The subcommand is absent or unknown, the host-user passes an unknown flag, or --name lacks a value.
     response: Perithek prints CLI usage to standard error and exits with exit code 2.
   - id: TRM-CLI-001.E3
-    when: Extra CLI folders differ from a present sandbox.
-    response: Perithek refuses silent folder mismatch and prints a clear diagnostic to standard error. The message directs folder edits for a present sandbox to the Folders dialog, and perithek exits with a non-zero status code.
+    when: Extra CLI folders differ from a present sandbox, or perithek run omits the agent argument while existing merged sbxenv.yaml omits or declares an unsupported agent.
+    response: Perithek prints a clear diagnostic to standard error and exits with a non-zero status code. For folder edits on a present sandbox, the message directs the host-user to the Folders dialog; for a missing agent, it instructs the host-user to pass claude or opencode or set agent in sbxenv.yaml.
   - id: TRM-CLI-001.E4
     when: A CLI folder argument has invalid "HOST[:TARGET][:ro]" syntax, fails SEC-INP-001 validation, or names a non-existent host path.
     response: Perithek prints a validation error to standard error, leaves local sbxenv.yaml untouched, and exits with a non-zero status code.

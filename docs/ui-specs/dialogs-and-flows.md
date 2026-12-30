@@ -10,7 +10,7 @@ Displayed only when no `./sbxenv.yaml` exists in the project directory at launch
 - **Modes**:
   - **Override (inherit — default for templates directory files)**: writes `./sbxenv.yaml` atomically with `# perithek-template: <filename>`, `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`, never from template `name`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`; passes `<templates_dir>/<filename> ./sbxenv.yaml` to every `sbx env` command (native deep-merge, skips `~/.sbxenv.yaml`).
   - **Copy (standalone)**: copies the template (or `~/.sbxenv.yaml`) into `./sbxenv.yaml` with `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`, omitting `# perithek-template:`.
-- **Keys**: `Up`/`Down` or `j`/`k` navigate, `Tab` toggles override/copy (when applicable), `Enter` writes `./sbxenv.yaml` and launches, `Esc` exits cleanly with code `0` and zero disk writes.
+- **Keys**: `Up`/`Down` or `j`/`k` navigate, `Tab` toggles override/copy (when applicable), `a` toggles the agent (`claude` / `opencode`) when `perithek run` omitted an agent and the highlighted source omits `agent:`, `Enter` writes `./sbxenv.yaml` and launches, `Esc` exits cleanly with code `0` and zero disk writes.
 
 ## 1. Host Action Menu (`TUI-NAV-001`)
 Compact bottom dock above the status bar opened by the configured `host shortcut` (default `Alt+H`):
