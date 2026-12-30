@@ -2,6 +2,13 @@ const std = @import("std");
 const security = @import("security");
 const sandbox = @import("sandbox");
 const pty = @import("pty.zig");
+const vt = @import("vt.zig");
+const viewport = @import("viewport.zig");
+
+pub const wheel_scroll_lines: isize = 3;
+
+pub const MouseResult = enum { ignored, forwarded, scrolled };
+pub const ScrollKey = enum { page_up, page_down };
 
 pub const PtyKind = enum { agent, vm };
 pub const Focus = enum { agent, vm, menu, dialog };
@@ -156,8 +163,8 @@ pub const Manager = struct {
     /// @implements(TRM-PTY-001.I4#60493f4d)
     pub fn replaceAgent(self: *Manager) Error!void {
         if (self.agent) |old| {
-            old.resetVt();
             _ = old.terminate();
+            old.resetVt();
             old.deinit();
             self.agent = null;
         }
@@ -207,10 +214,12 @@ pub const Manager = struct {
         switch (self.focus) {
             .agent => {
                 const handle = self.agent orelse return error.NoActivePty;
+                handle.snapScrollOnInput();
                 try handle.write(bytes);
             },
             .vm => {
                 const handle = self.vm orelse return error.NoActivePty;
+                handle.snapScrollOnInput();
                 try handle.write(bytes);
                 self.vm_input_received = true;
             },
@@ -218,11 +227,92 @@ pub const Manager = struct {
         }
     }
 
+    /// Forward a bracketed paste to the active AGENT or VM PTY.
+    /// @implements(TRM-RND-001.I4#e092c347)
+    pub fn sendPaste(self: *Manager, bytes: []const u8) Error!void {
+        const handle = self.activeHandle() orelse return error.NoActivePty;
+        try handle.writePaste(bytes);
+    }
+
+    /// Route a viewport mouse event: VT mouse mode forwards to the active
+    /// PTY, otherwise wheel events scroll local scrollback. The status bar
+    /// row H - 1 is never forwarded.
+    /// @implements(TRM-RND-001.I4#e092c347)
+    pub fn handleMouse(self: *Manager, event: vt.MouseEvent) Error!MouseResult {
+        const handle = self.activeHandle() orelse return .ignored;
+        if (self.options.rows == 0) return .ignored;
+        const status_row = self.options.rows - 1;
+        if (event.row >= status_row) return .ignored;
+
+        if (handle.pointer().mouseReportingEnabled()) {
+            const encoded = handle.pointer().encodeMouse(self.allocator, event) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidArgument,
+            };
+            defer self.allocator.free(encoded);
+            if (encoded.len == 0) return .ignored;
+            try handle.write(encoded);
+            return .forwarded;
+        }
+
+        switch (event.button) {
+            .wheel_up => {
+                handle.pointer().scrollViewport(-wheel_scroll_lines);
+                return .scrolled;
+            },
+            .wheel_down => {
+                handle.pointer().scrollViewport(wheel_scroll_lines);
+                return .scrolled;
+            },
+            else => return .ignored,
+        }
+    }
+
+    /// Consume Shift+PageUp/PageDown for local scrollback when VT mouse mode
+    /// is off in AGENT or VM focus.
+    /// @implements(TRM-RND-001.I4#e092c347)
+    pub fn handleScrollShortcut(self: *Manager, key: ScrollKey, shift: bool) bool {
+        if (!shift) return false;
+        const handle = self.activeHandle() orelse return false;
+        if (handle.pointer().mouseReportingEnabled()) return false;
+        handle.pointer().scrollPage(key == .page_up);
+        return true;
+    }
+
+    /// Resize host terminal dimensions, propagating W x (H - 1) to both PTYs
+    /// and their dedicated VT emulators.
+    /// @implements(TRM-RND-001.I1#a2d45028)
+    /// @implements(TRM-RND-001.I2#8453ee48)
     pub fn resize(self: *Manager, rows: u16, cols: u16) Error!void {
         self.options.rows = rows;
         self.options.cols = cols;
-        if (self.agent) |handle| try handle.resize(rows, cols);
-        if (self.vm) |handle| try handle.resize(rows, cols);
+        const layout = viewport.computeLayout(cols, rows);
+        if (layout.paused) return;
+        if (self.agent) |handle| try handle.resize(layout.rows, layout.cols);
+        if (self.vm) |handle| try handle.resize(layout.rows, layout.cols);
+    }
+
+    fn activeHandle(self: *Manager) ?*pty.PtyHandle {
+        return switch (self.focus) {
+            .agent => self.agent,
+            .vm => self.vm,
+            .menu, .dialog => null,
+        };
+    }
+
+    pub fn agentVt(self: *Manager) ?*vt.VtState {
+        if (self.agent) |handle| return handle.pointer();
+        return null;
+    }
+
+    pub fn vmVt(self: *Manager) ?*vt.VtState {
+        if (self.vm) |handle| return handle.pointer();
+        return null;
+    }
+
+    pub fn activeVt(self: *Manager) ?*vt.VtState {
+        const handle = self.activeHandle() orelse return null;
+        return handle.pointer();
     }
 
     pub fn tick(self: *Manager) ?Event {
@@ -414,11 +504,12 @@ pub const Manager = struct {
     }
 
     fn spawnPty(self: *Manager, kind: PtyKind, argv: []const []const u8) Error!*pty.PtyHandle {
+        const dims = hostViewportSize(self.options.rows, self.options.cols);
         const request = SpawnRequest{
             .kind = kind,
             .argv = argv,
-            .rows = self.options.rows,
-            .cols = self.options.cols,
+            .rows = dims.rows,
+            .cols = dims.cols,
             .agent_generation = self.agent_generation,
         };
         if (self.options.spawner.spawnFn) |spawn_fn| {
@@ -426,8 +517,8 @@ pub const Manager = struct {
         }
         return pty.PtyHandle.spawn(self.allocator, .{
             .argv = argv,
-            .rows = self.options.rows,
-            .cols = self.options.cols,
+            .rows = dims.rows,
+            .cols = dims.cols,
         });
     }
 
@@ -502,6 +593,17 @@ pub const Manager = struct {
         _ = std.c.write(fd, "\n", 1);
     }
 };
+
+/// Effective PTY viewport size for a host terminal, reserving the status bar.
+/// @implements(TRM-RND-001.I1#a2d45028)
+fn hostViewportSize(rows: u16, cols: u16) pty.Size {
+    const layout = viewport.computeLayout(cols, rows);
+    if (!layout.paused) return .{ .rows = layout.rows, .cols = layout.cols };
+    return .{
+        .rows = @max(@as(u16, 1), layout.rows),
+        .cols = @max(@as(u16, 1), layout.cols),
+    };
+}
 
 const CommandMode = enum { run, exec_it };
 
@@ -635,7 +737,12 @@ const FakeSpawner = struct {
             self.vm_exit_count += 1;
             break :blk if (index < self.vm_exits.len) self.vm_exits[index] else null;
         };
-        const handle = try pty.PtyHandle.initFake(allocator, exit_to_use);
+        const handle = try pty.PtyHandle.initFakeWithSize(
+            allocator,
+            exit_to_use,
+            request.rows,
+            request.cols,
+        );
         rec.handle = handle;
         self.spawn_count += 1;
         return handle;
@@ -1420,4 +1527,136 @@ test "TRM-PTY-002.S1 guest shortcut preserves active overlay focus when spawning
         manager.exitOverlay();
         try std.testing.expectEqual(Focus.agent, manager.currentFocus());
     }
+}
+
+test "TRM-RND-001.S1 host 120x40 spawns PTY at 120x39 and resizes to 100x29 via TIOCSWINSZ" {
+    // @integration(TRM-RND-001.S1#b9f2dbaa)
+    // @test(TRM-RND-001.I1#a2d45028)
+    // @test(TRM-RND-001.I2#8453ee48)
+    const allocator = std.testing.allocator;
+    const RealPtySpawner = struct {
+        fn spawn(_: ?*anyopaque, alloc: std.mem.Allocator, request: SpawnRequest) Error!*pty.PtyHandle {
+            return pty.PtyHandle.spawn(alloc, .{
+                .argv = &.{"/bin/cat"},
+                .rows = request.rows,
+                .cols = request.cols,
+            });
+        }
+    };
+
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = null, .spawnFn = RealPtySpawner.spawn },
+    });
+    defer manager.deinit();
+
+    try manager.startAgent();
+    const agent_handle = manager.agentHandle().?;
+    try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, agent_handle.size());
+    try std.testing.expectEqual(@as(u16, 120), manager.agentVt().?.cols());
+    try std.testing.expectEqual(@as(u16, 39), manager.agentVt().?.rows());
+
+    try manager.guestShortcut();
+    const vm_handle = manager.vmHandle().?;
+    try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, vm_handle.size());
+
+    try manager.resize(30, 100);
+    try std.testing.expectEqual(pty.Size{ .rows = 29, .cols = 100 }, agent_handle.size());
+    try std.testing.expectEqual(pty.Size{ .rows = 29, .cols = 100 }, vm_handle.size());
+    try std.testing.expectEqual(@as(u16, 100), manager.agentVt().?.cols());
+    try std.testing.expectEqual(@as(u16, 29), manager.agentVt().?.rows());
+    try std.testing.expectEqual(@as(u16, 100), manager.vmVt().?.cols());
+    try std.testing.expectEqual(@as(u16, 29), manager.vmVt().?.rows());
+    try std.testing.expectEqual(@as(u16, 29), viewport.computeLayout(100, 30).statusRow());
+}
+
+test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isolation and snap-back" {
+    // @test(TRM-RND-001.I4#e092c347)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 24,
+        .cols = 80,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+
+    for (0..2) |focus_index| {
+        if (focus_index == 1) try manager.guestShortcut();
+        const handle = if (focus_index == 0) manager.agentHandle().? else manager.vmHandle().?;
+        var buf: [256]u8 = undefined;
+
+        handle.pushOutput("\x1b[?2004h");
+        try manager.sendPaste("paste-me\nline2");
+        try std.testing.expectEqualStrings(
+            "\x1b[200~paste-me\nline2\x1b[201~",
+            handle.lastWritten(&buf),
+        );
+
+        handle.pushOutput("\x1b[?1000h\x1b[?1006h");
+        const before_mouse = handle.writeCount();
+        const forwarded = try manager.handleMouse(.{
+            .col = 4,
+            .row = 3,
+            .button = .left,
+            .action = .press,
+        });
+        try std.testing.expectEqual(MouseResult.forwarded, forwarded);
+        try std.testing.expectEqual(before_mouse + 1, handle.writeCount());
+        try std.testing.expectEqualStrings("\x1b[<0;5;4M", handle.lastWritten(&buf));
+
+        const status_bar = try manager.handleMouse(.{
+            .col = 4,
+            .row = 23,
+            .button = .left,
+            .action = .press,
+        });
+        try std.testing.expectEqual(MouseResult.ignored, status_bar);
+        try std.testing.expectEqual(before_mouse + 1, handle.writeCount());
+
+        handle.pushOutput("\x1b[?1000l");
+        var scroll_payload: std.ArrayList(u8) = .empty;
+        defer scroll_payload.deinit(allocator);
+        for (0..60) |i| {
+            try scroll_payload.print(allocator, "line-{d}\r\n", .{i});
+        }
+        handle.pushOutput(scroll_payload.items);
+
+        const wheel = try manager.handleMouse(.{
+            .col = 1,
+            .row = 1,
+            .button = .wheel_up,
+            .action = .press,
+        });
+        try std.testing.expectEqual(MouseResult.scrolled, wheel);
+        try std.testing.expect(handle.pointer().isScrolledBack());
+        try std.testing.expect(manager.handleScrollShortcut(.page_down, true));
+
+        handle.pushOutput("\x1b[?1000h");
+        try std.testing.expect(!manager.handleScrollShortcut(.page_up, true));
+        handle.pushOutput("\x1b[?1000l");
+
+        handle.pointer().scrollPage(true);
+        try std.testing.expect(handle.pointer().isScrolledBack());
+        const before_key = handle.writeCount();
+        try manager.sendInput("k");
+        try std.testing.expectEqual(before_key + 1, handle.writeCount());
+        try std.testing.expect(!handle.pointer().isScrolledBack());
+        handle.pushOutput("\x1b[?2004l");
+    }
+
+    try manager.enterOverlay(.menu);
+    try std.testing.expectError(error.NoActivePty, manager.sendPaste("overlay"));
+    try std.testing.expectEqual(MouseResult.ignored, try manager.handleMouse(.{
+        .col = 1,
+        .row = 1,
+        .button = .left,
+        .action = .press,
+    }));
+    try std.testing.expect(!manager.handleScrollShortcut(.page_up, true));
+    manager.exitOverlay();
 }

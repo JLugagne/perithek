@@ -8,10 +8,14 @@ pub const domain_name = "terminal";
 
 pub const pty = @import("pty.zig");
 pub const manager = @import("manager.zig");
+pub const vt = @import("vt.zig");
+pub const viewport = @import("viewport.zig");
 
 test {
     _ = pty;
     _ = manager;
+    _ = vt;
+    _ = viewport;
 }
 
 test "terminal: module bootstrap smoke test" {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const vt = @import("vt.zig");
 
 extern "c" fn openpty(
     amaster: *c_int,
@@ -225,9 +226,13 @@ const Impl = union(enum) {
 pub const PtyHandle = struct {
     allocator: std.mem.Allocator,
     impl: Impl,
-    vt: VtEmulator = .{},
+    legacy_vt: VtEmulator = .{},
+    vt_state: *vt.VtState,
     output: OutputQueue = .{},
     closed: bool = false,
+    reply_buf: [1024]u8 = undefined,
+    reply_len: usize = 0,
+    vt_error: ?vt.Error = null,
 
     pub fn spawn(allocator: std.mem.Allocator, options: SpawnOptions) Error!*PtyHandle {
         return spawnWithFaults(allocator, options, .{});
@@ -305,7 +310,14 @@ pub const PtyHandle = struct {
             if (wake_pipe[1] >= 0) _ = std.c.close(wake_pipe[1]);
         };
 
-        const handle = try allocator.create(PtyHandle);
+        const vt_state = vt.VtState.init(allocator, options.cols, options.rows) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
+        const handle = allocator.create(PtyHandle) catch |err| {
+            vt_state.deinit();
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.OutOfMemory;
+        };
         handle.* = .{
             .allocator = allocator,
             .impl = .{ .posix = .{
@@ -315,10 +327,13 @@ pub const PtyHandle = struct {
                 .rows = options.rows,
                 .cols = options.cols,
             } },
+            .vt_state = vt_state,
         };
+        vt_state.setReplySink(handle, replySink);
         master_open = false;
 
         const thread = std.Thread.spawn(.{}, readerLoop, .{handle}) catch |err| {
+            vt_state.deinit();
             _ = std.c.close(master);
             _ = std.c.close(wake_pipe[0]);
             _ = std.c.close(wake_pipe[1]);
@@ -336,16 +351,30 @@ pub const PtyHandle = struct {
     }
 
     pub fn initFake(allocator: std.mem.Allocator, exit_on_reap: ?ExitInfo) Error!*PtyHandle {
-        const handle = try allocator.create(PtyHandle);
+        return initFakeWithSize(allocator, exit_on_reap, 24, 80);
+    }
+
+    pub fn initFakeWithSize(allocator: std.mem.Allocator, exit_on_reap: ?ExitInfo, rows: u16, cols: u16) Error!*PtyHandle {
+        const vt_state = vt.VtState.init(allocator, cols, rows) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
+        const handle = allocator.create(PtyHandle) catch |err| {
+            vt_state.deinit();
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.OutOfMemory;
+        };
         handle.* = .{
             .allocator = allocator,
-            .impl = .{ .fake = .{ .exit_on_reap = exit_on_reap } },
+            .impl = .{ .fake = .{ .exit_on_reap = exit_on_reap, .rows = rows, .cols = cols } },
+            .vt_state = vt_state,
         };
+        vt_state.setReplySink(handle, replySink);
         return handle;
     }
 
     pub fn deinit(self: *PtyHandle) void {
         if (!self.closed) _ = self.terminate();
+        self.vt_state.deinit();
         self.allocator.destroy(self);
     }
 
@@ -383,6 +412,7 @@ pub const PtyHandle = struct {
     }
 
     pub fn resize(self: *PtyHandle, rows: u16, cols: u16) Error!void {
+        if (rows == 0 or cols == 0) return error.InvalidArgument;
         switch (self.impl) {
             .posix => |*real| {
                 if (self.closed or real.master_fd < 0) return error.NotRunning;
@@ -401,6 +431,10 @@ pub const PtyHandle = struct {
                 state.cols = cols;
             },
         }
+        self.vt_state.resize(cols, rows) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
     }
 
     pub fn size(self: *const PtyHandle) Size {
@@ -570,21 +604,60 @@ pub const PtyHandle = struct {
     }
 
     pub fn resetVt(self: *PtyHandle) void {
-        self.vt.reset();
+        self.legacy_vt.reset();
+        self.vt_state.reset();
+        self.reply_len = 0;
+        self.vt_error = null;
     }
 
     pub fn pushOutput(self: *PtyHandle, bytes: []const u8) void {
-        self.vt.feed(bytes);
+        self.legacy_vt.feed(bytes);
+        self.vt_state.feed(bytes) catch |err| {
+            self.vt_error = err;
+        };
         self.output.pushSlice(bytes);
     }
 
+    pub fn pointer(self: *PtyHandle) *vt.VtState {
+        return self.vt_state;
+    }
+
+    pub fn replyBytes(self: *const PtyHandle) []const u8 {
+        return self.reply_buf[0..self.reply_len];
+    }
+
+    pub fn clearReplies(self: *PtyHandle) void {
+        self.reply_len = 0;
+    }
+
+    pub fn lastVtError(self: *const PtyHandle) ?vt.Error {
+        return self.vt_error;
+    }
+
+    /// Encode and write pasted text to the PTY honoring DEC mode 2004.
+    /// @implements(TRM-RND-001.I4#e092c347)
+    pub fn writePaste(self: *PtyHandle, text: []const u8) Error!void {
+        const encoded = self.vt_state.encodePaste(self.allocator, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
+        defer self.allocator.free(encoded);
+        try self.write(encoded);
+    }
+
+    /// Snap the local scrollback viewport back to the active area on input.
+    /// @implements(TRM-RND-001.I4#e092c347)
+    pub fn snapScrollOnInput(self: *PtyHandle) void {
+        if (self.vt_state.isScrolledBack()) self.vt_state.scrollToBottom();
+    }
+
     pub fn screen(self: *PtyHandle, dest: []u8) []const u8 {
-        return self.vt.snapshot(dest);
+        return self.legacy_vt.snapshot(dest);
     }
 
     /// Copies the most recent VT bytes into dest and returns the written slice.
     pub fn screenTail(self: *PtyHandle, dest: []u8) []const u8 {
-        return self.vt.snapshotTail(dest);
+        return self.legacy_vt.snapshotTail(dest);
     }
 
     pub fn drainOutput(self: *PtyHandle, dest: []u8) usize {
@@ -638,6 +711,46 @@ pub const PtyHandle = struct {
         }
     }
 };
+
+/// @implements(TRM-RND-001.I6#04709488)
+fn replySink(ctx: ?*anyopaque, bytes: []const u8) void {
+    const handle: *PtyHandle = @ptrCast(@alignCast(ctx.?));
+    const remaining = handle.reply_buf.len - handle.reply_len;
+    const n = @min(remaining, bytes.len);
+    @memcpy(handle.reply_buf[handle.reply_len..][0..n], bytes[0..n]);
+    handle.reply_len += n;
+    switch (handle.impl) {
+        .posix => |*real| {
+            if (handle.closed or real.master_fd < 0) return;
+            writeReplyFd(real.master_fd, bytes);
+        },
+        .fake => {},
+    }
+}
+
+fn writeReplyFd(fd: c_int, bytes: []const u8) void {
+    const deadline = monotonicMs() + 100;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const rc = std.c.write(fd, bytes[offset..].ptr, bytes.len - offset);
+        if (rc > 0) {
+            offset += @intCast(rc);
+            continue;
+        }
+        if (rc < 0) {
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => {
+                    if (monotonicMs() >= deadline) return;
+                    sleepMs(1);
+                    continue;
+                },
+                else => return,
+            }
+        }
+        return;
+    }
+}
 
 /// @implements(TRM-PTY-002#c00c4f5d)
 /// @implements(TRM-PTY-002.I6#c6d3c4be)
@@ -1113,4 +1226,46 @@ fn expectFdCloexec(fd: c_int) !void {
     const flags = std.c.fcntl(fd, std.c.F.GETFD);
     try std.testing.expect(flags >= 0);
     try std.testing.expect((flags & std.c.FD_CLOEXEC) != 0);
+}
+
+test "TRM-RND-001.I6 VT replies are written back to the source PTY master fd" {
+    // @test(TRM-RND-001.I6#04709488)
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{"/bin/cat"} });
+    defer handle.deinit();
+
+    handle.pushOutput("\x1b[6n");
+    try std.testing.expect(std.mem.indexOf(u8, handle.replyBytes(), "\x1b[1;1R") != null);
+    // Complete the canonical-mode line so /bin/cat reads and echoes the reply.
+    try handle.write("\n");
+
+    var screen_buf: [2048]u8 = undefined;
+    var elapsed: u64 = 0;
+    var echoed = false;
+    while (elapsed < 3000) : (elapsed += 10) {
+        const snap = handle.screen(&screen_buf);
+        if (std.mem.indexOf(u8, snap, "\x1b[1;1R") != null) {
+            echoed = true;
+            break;
+        }
+        sleepMs(10);
+    }
+    try std.testing.expect(echoed);
+}
+
+test "TRM-PTY-001.I4 resetVt clears ghostty state cleanly without leaks" {
+    // @test(TRM-PTY-001.I4#60493f4d)
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.initFake(allocator, null);
+    defer handle.deinit();
+
+    handle.pushOutput("\x1b[38;2;1;2;3m\x1b[?1000h\x1b[?2004h\x1b[?2026hSTALE");
+    try std.testing.expect(handle.pointer().mouseReportingEnabled());
+    handle.resetVt();
+    try std.testing.expect(!handle.pointer().mouseReportingEnabled());
+    try std.testing.expect(!handle.pointer().bracketedPasteEnabled());
+    try std.testing.expect(!handle.pointer().synchronizedOutputHeld());
+    const text = try handle.pointer().rowText(allocator, 0);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("", text);
 }

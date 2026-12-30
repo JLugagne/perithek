@@ -52,12 +52,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const ghostty_vt_mod = ghostty_dep.module("ghostty-vt");
+    const uucode_mod = ghostty_dep.module("uucode");
 
+    // Build libvaxis against Ghostty's singleton uucode module so both
+    // dependencies share one uucode instance instead of colliding module roots.
     const vaxis_dep = b.dependency("vaxis", .{
         .target = target,
         .optimize = optimize,
+        .external_uucode = true,
     });
     const vaxis_mod = vaxis_dep.module("vaxis");
+    vaxis_mod.addImport("uucode", uucode_mod);
 
     // -------------------------------------------------------------------------
     // Domain modules (Zig enforces acyclic hexagonal boundaries at compile time)
@@ -198,11 +203,14 @@ pub fn build(b: *std.Build) void {
             .optimize = .safe,
         });
         const rel_ghostty_vt = rel_ghostty_dep.module("ghostty-vt");
+        const rel_uucode = rel_ghostty_dep.module("uucode");
         const rel_vaxis_dep = b.dependency("vaxis", .{
             .target = target,
             .optimize = .safe,
+            .external_uucode = true,
         });
         const rel_vaxis = rel_vaxis_dep.module("vaxis");
+        rel_vaxis.addImport("uucode", rel_uucode);
 
         const rel_security = b.createModule(.{ .root_source_file = b.path("src/security/mod.zig"), .target = target, .optimize = .safe });
         const rel_config = b.createModule(.{ .root_source_file = b.path("src/config/mod.zig"), .target = target, .optimize = .safe, .imports = &.{.{ .name = "security", .module = rel_security }} });
