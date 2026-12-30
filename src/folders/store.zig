@@ -349,7 +349,8 @@ fn canonicalizeOneMount(
     };
 }
 
-fn canonicalizeRequestMounts(
+/// Canonicalizes and validates CLI `additionalWorkspaces` mappings for atomic persistence.
+pub fn canonicalizeRequestMounts(
     allocator: std.mem.Allocator,
     io: std.Io,
     mounts: []const terminal.cli.WorkspaceMount,
@@ -369,7 +370,8 @@ fn canonicalizeRequestMounts(
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
 
-fn atomicWrite(
+/// Writes `bytes` atomically (`tmp` + fsync + rename) honoring test fault hooks.
+pub fn atomicWrite(
     io: std.Io,
     allocator: std.mem.Allocator,
     target_path: []const u8,

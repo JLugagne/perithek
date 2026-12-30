@@ -6,6 +6,8 @@ pub const terminal = @import("terminal");
 pub const tui = @import("tui");
 pub const yaml_codec = @import("yaml_codec.zig");
 pub const store = @import("store.zig");
+pub const templates = @import("templates.zig");
+pub const template_dialog = @import("template_dialog.zig");
 
 /// Folders domain module (FLD-STR-001, FLD-TPL-001, FLD-REC-001).
 pub const domain_name = "folders";
@@ -18,4 +20,6 @@ test "folders: module bootstrap smoke test" {
 test {
     _ = yaml_codec;
     _ = store;
+    _ = templates;
+    _ = template_dialog;
 }

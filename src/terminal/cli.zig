@@ -1308,6 +1308,57 @@ pub const SessionRunner = struct {
     };
 };
 
+/// Outcome returned by the interactive startup template selection dialog.
+pub const TemplatePickerOutcome = enum {
+    selected,
+    cancelled,
+};
+
+/// Typed error set for the startup template picker port.
+pub const TemplatePickerError = error{
+    OutOfMemory,
+    Failed,
+};
+
+/// Inputs passed to the startup template picker after CLI folders are validated.
+pub const TemplatePickerRequest = struct {
+    io: std.Io,
+    streams: Streams,
+    templates_dir: ?[]const u8 = null,
+    home: []const u8 = "",
+    agents: []const []const u8 = &.{},
+    cli_agent: ?[]const u8 = null,
+    cli_name: ?[]const u8 = null,
+    workdir_basename: []const u8 = "",
+    local_path: []const u8 = "./sbxenv.yaml",
+    resolved_mounts: []const WorkspaceMount = &.{},
+    env_map: ?*std.process.Environ.Map = null,
+};
+
+/// Runtime vtable seam allowing the composition root to inject the startup picker.
+pub const TemplatePicker = struct {
+    ctx: ?*anyopaque = null,
+    vtable: *const VTable,
+
+    /// Vtable entries implemented by the startup template picker adapter.
+    pub const VTable = struct {
+        pick: *const fn (
+            ctx: ?*anyopaque,
+            allocator: std.mem.Allocator,
+            request: TemplatePickerRequest,
+        ) TemplatePickerError!TemplatePickerOutcome,
+    };
+
+    /// Invoke the picker adapter with the given allocation scope and request.
+    pub fn pick(
+        self: TemplatePicker,
+        allocator: std.mem.Allocator,
+        request: TemplatePickerRequest,
+    ) TemplatePickerError!TemplatePickerOutcome {
+        return self.vtable.pick(self.ctx, allocator, request);
+    }
+};
+
 /// Runtime dependencies and I/O configuration for `runCli`.
 pub const RunContext = struct {
     io: std.Io,
@@ -1326,6 +1377,7 @@ pub const RunContext = struct {
     loop_budget: ?usize = null,
     poll_timeout_ms: i32 = 20,
     session_runner: ?SessionRunner = null,
+    template_picker: ?TemplatePicker = null,
 };
 
 const TermDims = struct { rows: u16, cols: u16 };
@@ -1587,6 +1639,78 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
 
             const temp_dir = resolveOverlayTempDir(ctx.temp_dir, ctx.env_map);
 
+            // Startup template selection: skipped whenever local sbxenv.yaml exists.
+            var preflight_snapshot = store.readMerged(ctx.io, allocator, ctx.local_path, cfg.templates_dir) catch {
+                writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to read local/merged sbxenv.yaml configuration\n");
+                return 1;
+            };
+            defer preflight_snapshot.deinit(allocator);
+            if (!preflight_snapshot.local_exists) {
+                if (ctx.template_picker) |picker| {
+                    const specs_buf = allocator.alloc(FolderSpec, command.folders.len) catch {
+                        writeFdBestEffort(ctx.streams.stderr_fd, "perithek: out of memory preparing folder arguments\n");
+                        return 1;
+                    };
+                    defer if (specs_buf.len > 0) allocator.free(specs_buf);
+                    for (command.folders, 0..) |raw_folder, i| {
+                        specs_buf[i] = parseFolderSpec(raw_folder) catch {
+                            writeFdBestEffort(ctx.streams.stderr_fd, "perithek: invalid folder mount syntax or SEC-INP-001 validation failed\n");
+                            return 1;
+                        };
+                    }
+                    var preflight_mounts = resolveFolderMounts(
+                        allocator,
+                        ctx.io,
+                        ctx.base_dir,
+                        specs_buf,
+                        cwd_real,
+                        preflight_snapshot.primary_workspace,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            writeFdBestEffort(ctx.streams.stderr_fd, "perithek: out of memory resolving folders\n");
+                            return 1;
+                        },
+                        else => {
+                            writeFdBestEffort(ctx.streams.stderr_fd, "perithek: folder path validation or realpath check failed\n");
+                            return 1;
+                        },
+                    };
+                    defer preflight_mounts.deinit(allocator);
+                    const outcome = picker.vtable.pick(picker.ctx, allocator, .{
+                        .io = ctx.io,
+                        .streams = ctx.streams,
+                        .templates_dir = cfg.templates_dir,
+                        .home = ctx.env.home,
+                        .agents = cfg.agents,
+                        .cli_agent = command.agent,
+                        .cli_name = command.cli_name,
+                        .workdir_basename = workdir_basename,
+                        .local_path = ctx.local_path,
+                        .resolved_mounts = preflight_mounts.mounts,
+                        .env_map = ctx.env_map,
+                    }) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            writeFdBestEffort(ctx.streams.stderr_fd, "perithek: out of memory during template selection\n");
+                            return 1;
+                        },
+                        error.Failed => {
+                            writeFdBestEffort(ctx.streams.stderr_fd, "perithek: startup template selection failed\n");
+                            return 1;
+                        },
+                    };
+                    if (outcome == .cancelled) return 0;
+                    var reloaded = store.readMerged(ctx.io, allocator, ctx.local_path, cfg.templates_dir) catch {
+                        writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to read selected local/merged sbxenv.yaml configuration\n");
+                        return 1;
+                    };
+                    defer reloaded.deinit(allocator);
+                    if (!reloaded.local_exists) {
+                        writeFdBestEffort(ctx.streams.stderr_fd, "perithek: template selection did not create local sbxenv.yaml\n");
+                        return 1;
+                    }
+                }
+            }
+
             var plan = prepareEnvironment(allocator, .{
                 .io = ctx.io,
                 .base_dir = ctx.base_dir,
@@ -1625,10 +1749,18 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
     }
 }
 
-/// Process entry adapter used by `src/main.zig` with an optional TUI session runner hook.
+/// Optional production adapters injected by the composition root at process entry.
+pub const InitHooks = struct {
+    env_store: ?EnvStore = null,
+    template_picker: ?TemplatePicker = null,
+    session_runner: ?SessionRunner = null,
+};
+
+/// Process entry adapter used by `src/main.zig` with full runtime hooks.
 /// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
-pub fn runFromInitWithRunner(init: std.process.Init, version: []const u8, session_runner: ?SessionRunner) u8 {
+/// @implements(FLD-TPL-001.I1#80896148)
+pub fn runFromInitWithHooks(init: std.process.Init, version: []const u8, hooks: InitHooks) u8 {
     const arena = init.arena.allocator();
     const raw_args = std.process.Args.toSlice(init.minimal.args, arena) catch return 1;
     const args = arena.alloc([]const u8, raw_args.len) catch return 1;
@@ -1641,15 +1773,24 @@ pub fn runFromInitWithRunner(init: std.process.Init, version: []const u8, sessio
         },
         .version = version,
         .env_map = init.environ_map,
-        .session_runner = session_runner,
+        .env_store = hooks.env_store,
+        .template_picker = hooks.template_picker,
+        .session_runner = hooks.session_runner,
     }, args);
+}
+
+/// Process entry adapter used by `src/main.zig` with an optional TUI session runner hook.
+/// @implements(TRM-IN-001#f26bec6d)
+/// @implements(TRM-IN-002#9157cd1b)
+pub fn runFromInitWithRunner(init: std.process.Init, version: []const u8, session_runner: ?SessionRunner) u8 {
+    return runFromInitWithHooks(init, version, .{ .session_runner = session_runner });
 }
 
 /// Process entry adapter used by `src/main.zig`.
 /// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn runFromInit(init: std.process.Init, version: []const u8) u8 {
-    return runFromInitWithRunner(init, version, null);
+    return runFromInitWithHooks(init, version, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -3689,6 +3830,27 @@ const TestSpawner = struct {
     }
 };
 
+const TemplatePickerStub = struct {
+    calls: usize = 0,
+    outcome: TemplatePickerOutcome = .cancelled,
+
+    fn pick(
+        ctx: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: TemplatePickerRequest,
+    ) TemplatePickerError!TemplatePickerOutcome {
+        const self: *TemplatePickerStub = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        return self.outcome;
+    }
+
+    fn picker(self: *TemplatePickerStub) TemplatePicker {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    const vtable = TemplatePicker.VTable{ .pick = pick };
+};
+
 const SignalSender = struct {
     signal: std.posix.SIG,
     wait_flag: *const std.atomic.Value(bool),
@@ -3791,6 +3953,95 @@ test "TRM-IN-001 TRM-CLI-001.S1 enters alternate screen, launches sbx env run wi
     try std.testing.expect(std.mem.indexOf(u8, out, "perithek") != null);
     const clear_pos = std.mem.lastIndexOf(u8, out, TerminalSession.title_clear_sequence).?;
     try std.testing.expect(clear_pos > enter_pos);
+}
+
+test "FLD-TPL-001.I1 S3 runCli skips template picker when local sbxenv.yaml exists and launches direct" {
+    // @test(FLD-TPL-001.I1#80896148)
+    // @integration(FLD-TPL-001.S3#1d77d7f8)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "# perithek-template: zig.yaml\n",
+    });
+
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
+    store.setEnvPaths(&.{ "/cfg/templates/zig.yaml", "./sbxenv.yaml" });
+    var picker = TemplatePickerStub{ .outcome = .selected };
+
+    var host = try HostPty.open();
+    defer host.deinit();
+    const before = try host.termiosNow();
+    var err_pipe = try PipePair.init();
+    defer err_pipe.deinit();
+
+    var spawner = TestSpawner{ .mode = .printf };
+    const argv = [_][]const u8{ "perithek", "run", "--name", "s3-box" };
+    const code = runCli(allocator, .{
+        .io = std.testing.io,
+        .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
+        .base_dir = tmp.dir,
+        .env_store = store.asStore(),
+        .template_picker = picker.picker(),
+        .spawner = spawner.spawner(),
+        .loop_budget = 4000,
+        .poll_timeout_ms = 10,
+    }, &argv);
+
+    if (code != 0) dumpPipeNonblocking(err_pipe.fds[0], "S3");
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqual(@as(usize, 0), picker.calls);
+    try std.testing.expectEqual(@as(usize, 1), spawner.spawn_count);
+    try expectChildAlreadyReaped(spawner.last_pid);
+    try expectSameTermios(before, try host.termiosNow());
+
+    var spawner_slices: [24][]const u8 = undefined;
+    for (spawner.argv[0..spawner.argc], 0..) |*item, i| spawner_slices[i] = item.slice();
+    const expected_spawn = [_][]const u8{
+        "sbx", "env", "run", "--name", "s3-box", "/cfg/templates/zig.yaml", "./sbxenv.yaml",
+    };
+    try expectArgvEquals(spawner_slices[0..spawner.argc], &expected_spawn);
+}
+
+test "FLD-TPL-001.S4 runCli picker cancel exits 0 with zero writes, zero spawns and restored terminal" {
+    // @integration(FLD-TPL-001.S4#04ab428f)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = FakeEnvStore{ .local_exists = false };
+    var picker = TemplatePickerStub{ .outcome = .cancelled };
+
+    var host = try HostPty.open();
+    defer host.deinit();
+    const before = try host.termiosNow();
+    var err_pipe = try PipePair.init();
+    defer err_pipe.deinit();
+    var spawner = TestSpawner{};
+
+    const code = runCli(allocator, .{
+        .io = std.testing.io,
+        .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
+        .base_dir = tmp.dir,
+        .env_store = store.asStore(),
+        .template_picker = picker.picker(),
+        .spawner = spawner.spawner(),
+    }, &.{ "perithek", "run" });
+
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqual(@as(usize, 1), picker.calls);
+    try std.testing.expectEqual(@as(usize, 1), store.read_calls);
+    try std.testing.expectEqual(@as(usize, 0), store.write_calls);
+    try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
+    try expectSameTermios(before, try host.termiosNow());
+    var master_buf: [1024]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
+    var err_buf: [2048]u8 = undefined;
+    const err_text = try err_pipe.readAll(&err_buf);
+    try std.testing.expectEqual(@as(usize, 0), err_text.len);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "sbxenv.yaml", .{}));
 }
 
 test "TRM-CLI-001.I2 runCli handles SIGINT/SIGTERM/SIGHUP with teardown, roundtrip I/O, and 128+sig exit" {

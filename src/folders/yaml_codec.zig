@@ -299,6 +299,36 @@ pub const Document = struct {
         try mappingSetOwned(allocator, map, "schemaVersion", try newPlainScalar(allocator, "1"));
     }
 
+    /// Unconditionally sets `schemaVersion` to the given scalar value.
+    pub fn setSchemaVersion(self: *Document, allocator: std.mem.Allocator, value: []const u8) Error!void {
+        const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
+        try mappingSetOwned(allocator, map, "schemaVersion", try newPlainScalar(allocator, value));
+    }
+
+    /// Unconditionally replaces the `agent` scalar with a string value.
+    pub fn setAgent(self: *Document, allocator: std.mem.Allocator, value: []const u8) Error!void {
+        const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
+        try mappingSetOwned(allocator, map, "agent", try newStringScalar(allocator, value));
+    }
+
+    /// Unconditionally replaces the `name` scalar with a string value.
+    pub fn setName(self: *Document, allocator: std.mem.Allocator, value: []const u8) Error!void {
+        const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
+        try mappingSetOwned(allocator, map, "name", try newStringScalar(allocator, value));
+    }
+
+    /// Unconditionally replaces the primary `workspace` with a string scalar.
+    pub fn setWorkspace(self: *Document, allocator: std.mem.Allocator, value: []const u8) Error!void {
+        const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
+        try mappingSetOwned(allocator, map, "workspace", try newStringScalar(allocator, value));
+    }
+
+    /// Removes any `# perithek-template:` header from this document.
+    pub fn clearTemplate(self: *Document, allocator: std.mem.Allocator) void {
+        if (self.template) |old| allocator.free(old);
+        self.template = null;
+    }
+
     /// Sets default `workspace` only when absent.
     pub fn setWorkspaceIfMissing(self: *Document, allocator: std.mem.Allocator, path: []const u8) Error!void {
         const map = asMappingMut(&self.root) orelse return error.MalformedYaml;

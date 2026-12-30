@@ -15,5 +15,9 @@ pub const secrets = @import("secrets");
 /// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn main(init: std.process.Init) u8 {
-    return terminal.cli.runFromInitWithRunner(init, build_options.version, tui.session.runner());
+    return terminal.cli.runFromInitWithHooks(init, build_options.version, .{
+        .env_store = folders.store.envStore(),
+        .template_picker = folders.template_dialog.picker(),
+        .session_runner = tui.session.runner(),
+    });
 }
