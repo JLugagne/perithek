@@ -38,6 +38,7 @@ pub const OfflineCause = enum {
     spawn_failed,
     command_failed,
 
+    /// Returns static sanitized label for this offline cause.
     pub fn label(self: OfflineCause) []const u8 {
         return switch (self) {
             .stream_disconnected => "sbx event stream disconnected",
@@ -187,55 +188,210 @@ fn cloneNetworkLogDeep(allocator: Allocator, items: []const backend.NetworkLogEn
     return out;
 }
 
-/// Staged full-resync result fetched from SbxBackend outside any lock.
+// Immutable ref-counted snapshot boxes. Pointer swaps and `acquire` (refcount fetchAdd) run
+// inside short spin-lock critical sections with ZERO heap allocation and ZERO deallocation.
+// `release` may free memory on the final reference and MUST be called OUTSIDE all spin locks.
+
+const ApprovalsBox = struct {
+    rc: std.atomic.Value(u32) = .init(1),
+    allocator: Allocator,
+    items: []backend.ApprovalRequest,
+
+    /// Atomically adds one reference; performs no allocation and safe under spin lock.
+    pub fn acquire(self: *ApprovalsBox) void {
+        _ = self.rc.fetchAdd(1, .monotonic);
+    }
+
+    /// Atomically drops one reference; frees contents on final drop (call ONLY outside locks).
+    pub fn release(self: *ApprovalsBox) void {
+        if (self.rc.fetchSub(1, .acq_rel) == 1) {
+            backend.freeItems(backend.ApprovalRequest, self.allocator, self.items);
+            self.allocator.destroy(self);
+        }
+    }
+
+    /// Wraps owned `items` into a box (rc = 1); consumes `items` on both success and OOM.
+    pub fn fromOwnedSlice(allocator: Allocator, items: []backend.ApprovalRequest) error{OutOfMemory}!*ApprovalsBox {
+        const box = allocator.create(ApprovalsBox) catch |err| {
+            backend.freeItems(backend.ApprovalRequest, allocator, items);
+            return err;
+        };
+        box.* = .{ .allocator = allocator, .items = items };
+        return box;
+    }
+
+    /// Deep-clones immutable `items` into caller-owned slice on `allocator`.
+    pub fn cloneItems(self: *const ApprovalsBox, allocator: Allocator) Error![]backend.ApprovalRequest {
+        return cloneApprovalsDeep(allocator, self.items);
+    }
+
+    /// Deep-clones into a brand-new ref-counted box on `allocator`.
+    pub fn deepCloneBox(self: *const ApprovalsBox, allocator: Allocator) Error!*ApprovalsBox {
+        const cloned = try cloneApprovalsDeep(allocator, self.items);
+        return fromOwnedSlice(allocator, cloned);
+    }
+};
+
+const NetworkLogBox = struct {
+    rc: std.atomic.Value(u32) = .init(1),
+    allocator: Allocator,
+    items: []backend.NetworkLogEntry,
+
+    /// Atomically adds one reference; performs no allocation and safe under spin lock.
+    pub fn acquire(self: *NetworkLogBox) void {
+        _ = self.rc.fetchAdd(1, .monotonic);
+    }
+
+    /// Atomically drops one reference; frees contents on final drop (call ONLY outside locks).
+    pub fn release(self: *NetworkLogBox) void {
+        if (self.rc.fetchSub(1, .acq_rel) == 1) {
+            backend.freeItems(backend.NetworkLogEntry, self.allocator, self.items);
+            self.allocator.destroy(self);
+        }
+    }
+
+    /// Wraps owned `items` into a box (rc = 1); consumes `items` on both success and OOM.
+    pub fn fromOwnedSlice(allocator: Allocator, items: []backend.NetworkLogEntry) error{OutOfMemory}!*NetworkLogBox {
+        const box = allocator.create(NetworkLogBox) catch |err| {
+            backend.freeItems(backend.NetworkLogEntry, allocator, items);
+            return err;
+        };
+        box.* = .{ .allocator = allocator, .items = items };
+        return box;
+    }
+
+    /// Deep-clones immutable `items` into caller-owned slice on `allocator`.
+    pub fn cloneItems(self: *const NetworkLogBox, allocator: Allocator) Error![]backend.NetworkLogEntry {
+        return cloneNetworkLogDeep(allocator, self.items);
+    }
+
+    /// Deep-clones into a brand-new ref-counted box on `allocator`.
+    pub fn deepCloneBox(self: *const NetworkLogBox, allocator: Allocator) Error!*NetworkLogBox {
+        const cloned = try cloneNetworkLogDeep(allocator, self.items);
+        return fromOwnedSlice(allocator, cloned);
+    }
+};
+
+/// Copy-on-write baseline map box: once published, keys and hash buckets never mutate;
+/// values change only via atomic RMW. Cloners holding a reference read `map` outside locks.
+const BaselinesBox = struct {
+    rc: std.atomic.Value(u32) = .init(1),
+    allocator: Allocator,
+    map: std.StringHashMapUnmanaged(u64) = .empty,
+
+    /// Atomically adds one reference; performs no allocation and safe under spin lock.
+    pub fn acquire(self: *BaselinesBox) void {
+        _ = self.rc.fetchAdd(1, .monotonic);
+    }
+
+    /// Atomically drops one reference; frees map on final drop (call ONLY outside locks).
+    pub fn release(self: *BaselinesBox) void {
+        if (self.rc.fetchSub(1, .acq_rel) == 1) {
+            freeBaselines(self.allocator, &self.map);
+            self.allocator.destroy(self);
+        }
+    }
+
+    /// Creates an empty baseline map box with rc = 1 on `allocator`.
+    pub fn createEmpty(allocator: Allocator) error{OutOfMemory}!*BaselinesBox {
+        return fromOwnedMap(allocator, .empty);
+    }
+
+    /// Wraps owned `map` (rc = 1) on success; on OOM returns error leaving `map` ownership with caller.
+    pub fn fromOwnedMap(allocator: Allocator, map: std.StringHashMapUnmanaged(u64)) error{OutOfMemory}!*BaselinesBox {
+        const box = try allocator.create(BaselinesBox);
+        box.* = .{ .allocator = allocator, .map = map };
+        return box;
+    }
+
+    /// Builds a staged copy of `self.map` (values read atomically) plus `+1` for `host` (if non-empty).
+    /// Performs all allocations on `allocator` outside any lock. Caller owns returned rc = 1 reference.
+    pub fn stagedWithHost(self: *const BaselinesBox, allocator: Allocator, host: ?[]const u8) error{OutOfMemory}!*BaselinesBox {
+        const box = try createEmpty(allocator);
+        errdefer box.release();
+
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            const count = @atomicLoad(u64, entry.value_ptr, .monotonic);
+            {
+                const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(key_copy);
+                try box.map.put(allocator, key_copy, count);
+            }
+        }
+
+        if (host) |h| {
+            if (h.len > 0) {
+                if (box.map.getPtr(h)) |existing| {
+                    existing.* +|= 1;
+                } else {
+                    {
+                        const key_copy = try allocator.dupe(u8, h);
+                        errdefer allocator.free(key_copy);
+                        try box.map.put(allocator, key_copy, 1);
+                    }
+                }
+            }
+        }
+        return box;
+    }
+
+    /// Deep-clones the baseline map into a brand-new box on `allocator` (no host increment).
+    pub fn deepCloneBox(self: *const BaselinesBox, allocator: Allocator) error{OutOfMemory}!*BaselinesBox {
+        return self.stagedWithHost(allocator, null);
+    }
+};
+
+/// Staged full-resync result fetched from SbxBackend outside any lock. Boxes hold one reference each.
 pub const Snapshot = struct {
     found_in_ls: bool = false,
     status: []u8 = &.{},
-    approvals: []backend.ApprovalRequest = &.{},
-    network_log: []backend.NetworkLogEntry = &.{},
-    baselines: std.StringHashMapUnmanaged(u64) = .empty,
+    approvals_box: ?*ApprovalsBox = null,
+    network_log_box: ?*NetworkLogBox = null,
+    baselines_box: ?*BaselinesBox = null,
 
+    /// Releases owned boxes and status slice. Caller must NOT hold a spin lock.
     pub fn deinit(self: *Snapshot, allocator: Allocator) void {
         if (self.status.len > 0) allocator.free(self.status);
-        backend.freeItems(backend.ApprovalRequest, allocator, self.approvals);
-        backend.freeItems(backend.NetworkLogEntry, allocator, self.network_log);
-        freeBaselines(allocator, &self.baselines);
+        if (self.approvals_box) |b| b.release();
+        if (self.network_log_box) |b| b.release();
+        if (self.baselines_box) |b| b.release();
         self.* = .{};
     }
 
+    /// Deep-clones this snapshot into caller-allocator-owned boxes outside any lock.
     pub fn clone(self: *const Snapshot, allocator: Allocator) Error!Snapshot {
         var out: Snapshot = .{ .found_in_ls = self.found_in_ls };
         errdefer out.deinit(allocator);
         if (self.status.len > 0) out.status = try dupeOwned(allocator, self.status);
-        out.approvals = try cloneApprovalsDeep(allocator, self.approvals);
-        out.network_log = try cloneNetworkLogDeep(allocator, self.network_log);
-
-        var it = self.baselines.iterator();
-        while (it.next()) |entry| {
-            const key = try dupeOwned(allocator, entry.key_ptr.*);
-            errdefer allocator.free(key);
-            try out.baselines.put(allocator, key, entry.value_ptr.*);
-        }
+        if (self.approvals_box) |b| out.approvals_box = try b.deepCloneBox(allocator);
+        if (self.network_log_box) |b| out.network_log_box = try b.deepCloneBox(allocator);
+        if (self.baselines_box) |b| out.baselines_box = try b.deepCloneBox(allocator);
         return out;
     }
 
+    /// Returns the staged baseline count for `host` (0 when absent).
     pub fn baselineFor(self: *const Snapshot, host: []const u8) u64 {
-        return self.baselines.get(host) orelse 0;
+        if (self.baselines_box) |b| {
+            if (b.map.getPtr(host)) |p| return @atomicLoad(u64, p, .monotonic);
+        }
+        return 0;
     }
 };
 
-/// Previous owned slices swapped out under lock and freed after unlocking.
+/// Previous owned slices/box references swapped out under lock and released AFTER unlocking.
 pub const Retired = struct {
     status: []u8 = &.{},
-    approvals: []backend.ApprovalRequest = &.{},
-    network_log: []backend.NetworkLogEntry = &.{},
-    baselines: std.StringHashMapUnmanaged(u64) = .empty,
+    approvals_box: ?*ApprovalsBox = null,
+    network_log_box: ?*NetworkLogBox = null,
+    baselines_box: ?*BaselinesBox = null,
 
+    /// Frees/releases retired state. Caller MUST NOT hold a spin lock (performs deallocations).
     pub fn deinit(self: *Retired, allocator: Allocator) void {
         if (self.status.len > 0) allocator.free(self.status);
-        backend.freeItems(backend.ApprovalRequest, allocator, self.approvals);
-        backend.freeItems(backend.NetworkLogEntry, allocator, self.network_log);
-        freeBaselines(allocator, &self.baselines);
+        if (self.approvals_box) |b| b.release();
+        if (self.network_log_box) |b| b.release();
+        if (self.baselines_box) |b| b.release();
         self.* = .{};
     }
 };
@@ -327,31 +483,38 @@ pub fn fetchSnapshot(allocator: Allocator, sx: backend.SbxBackend, sandbox_name:
         .ok => |items| items,
         .err => |be| return failFromBackend(allocator, be, failure_cause),
     };
-    snap.approvals = try filterActiveApprovals(allocator, ap_items, sandbox_name);
+    const filtered_approvals = try filterActiveApprovals(allocator, ap_items, sandbox_name);
+    snap.approvals_box = try ApprovalsBox.fromOwnedSlice(allocator, filtered_approvals);
 
-    snap.network_log = switch (sx.loadNetworkLog(allocator, sandbox_name)) {
+    const log_items = switch (sx.loadNetworkLog(allocator, sandbox_name)) {
         .ok => |items| items,
         .err => |be| return failFromBackend(allocator, be, failure_cause),
     };
+    snap.network_log_box = try NetworkLogBox.fromOwnedSlice(allocator, log_items);
 
-    for (snap.network_log) |*entry| {
+    var bmap: std.StringHashMapUnmanaged(u64) = .empty;
+    errdefer freeBaselines(allocator, &bmap);
+    for (snap.network_log_box.?.items) |*entry| {
         if (entry.decision != .deny) continue;
         const amount: u64 = if (entry.count == 0) 1 else entry.count;
-        if (snap.baselines.getPtr(entry.host)) |existing| {
+        if (bmap.getPtr(entry.host)) |existing| {
             existing.* +|= amount;
         } else {
             const key = try dupeOwned(allocator, entry.host);
             errdefer allocator.free(key);
-            try snap.baselines.put(allocator, key, amount);
+            try bmap.put(allocator, key, amount);
         }
     }
+    snap.baselines_box = try BaselinesBox.fromOwnedMap(allocator, bmap);
+    bmap = .empty; // ownership moved into snap.baselines_box
 
     return snap;
 }
 
-/// Owned sync state. Externally synchronized (no internal mutex); `applySnapshot`
-/// performs zero allocations so callers can hold a short spin/mutex lock only for
-/// pointer swaps and apply scalar deltas, then free `Retired` after unlocking.
+/// Owned sync state. Externally synchronized (no internal mutex); `applySnapshot`,
+/// `applyApprovalsOnly` and `resetForRecreation` perform zero allocations and zero frees so
+/// callers can hold a short spin lock only for pointer swaps and scalar updates, then call
+/// `Retired.deinit` after unlocking.
 /// @implements(SBX-EVT-001.I3#ff056c8d)
 /// @implements(SBX-EVT-001.E2#0f84bba9)
 pub const ResyncState = struct {
@@ -359,9 +522,13 @@ pub const ResyncState = struct {
     active_sandbox: []u8,
     found_in_ls: bool = false,
     status: []u8 = &.{},
-    approvals: []backend.ApprovalRequest = &.{},
-    network_log: []backend.NetworkLogEntry = &.{},
-    baselines: std.StringHashMapUnmanaged(u64) = .empty,
+    approvals_box: *ApprovalsBox,
+    network_log_box: *NetworkLogBox,
+    baselines_box: *BaselinesBox,
+    empty_approvals_box: *ApprovalsBox,
+    empty_network_log_box: *NetworkLogBox,
+    empty_baselines_box: *BaselinesBox,
+    baselines_version: u64 = 0,
     unread_count: u64 = 0,
     malformed_count: u64 = 0,
     offline: bool = false,
@@ -371,55 +538,101 @@ pub const ResyncState = struct {
     resync_generation: u64 = 0,
     approval_epoch: u64 = 0,
 
+    /// Initializes empty boxed state for `sandbox_name`. Caller calls `deinit` outside locks.
     pub fn init(allocator: Allocator, sandbox_name: []const u8) error{ OutOfMemory, InvalidSandboxName }!ResyncState {
         if (sandbox_name.len == 0 or sandbox_name.len > max_sandbox_name_len) return error.InvalidSandboxName;
-        return .{ .allocator = allocator, .active_sandbox = try allocator.dupe(u8, sandbox_name) };
+        const active = try allocator.dupe(u8, sandbox_name);
+        errdefer allocator.free(active);
+
+        const empty_ap = try ApprovalsBox.fromOwnedSlice(allocator, &.{});
+        errdefer empty_ap.release();
+        const empty_nl = try NetworkLogBox.fromOwnedSlice(allocator, &.{});
+        errdefer empty_nl.release();
+        const empty_bl = try BaselinesBox.createEmpty(allocator);
+        errdefer empty_bl.release();
+
+        // Acquire second reference for each state slot; `empty_*` fields keep the first reference.
+        // Infallible from here on so error cleanup above stays exact.
+        empty_ap.acquire();
+        empty_nl.acquire();
+        empty_bl.acquire();
+
+        return .{
+            .allocator = allocator,
+            .active_sandbox = active,
+            .approvals_box = empty_ap,
+            .network_log_box = empty_nl,
+            .baselines_box = empty_bl,
+            .empty_approvals_box = empty_ap,
+            .empty_network_log_box = empty_nl,
+            .empty_baselines_box = empty_bl,
+        };
     }
 
+    /// Releases all owned boxes, status and sandbox name. Caller must NOT hold a spin lock.
     pub fn deinit(self: *ResyncState) void {
         if (self.active_sandbox.len > 0) self.allocator.free(self.active_sandbox);
-        var snap: Snapshot = .{
-            .status = self.status,
-            .approvals = self.approvals,
-            .network_log = self.network_log,
-            .baselines = self.baselines,
-        };
-        snap.deinit(self.allocator);
+        if (self.status.len > 0) self.allocator.free(self.status);
+        self.approvals_box.release();
+        self.network_log_box.release();
+        self.baselines_box.release();
+        self.empty_approvals_box.release();
+        self.empty_network_log_box.release();
+        self.empty_baselines_box.release();
         self.active_sandbox = &.{};
         self.status = &.{};
-        self.approvals = &.{};
-        self.network_log = &.{};
     }
 
+    /// Returns the active sandbox name slice (owned by state, never swapped after init).
     pub fn activeSandbox(self: *const ResyncState) []const u8 {
         return self.active_sandbox;
     }
 
     /// Commits a staged full snapshot. `snap` is reset to empty on return.
-    /// Performs zero allocations; caller frees returned `Retired` outside its lock.
+    /// Performs zero allocations and zero frees; caller releases returned `Retired` outside its lock.
     pub fn applySnapshot(self: *ResyncState, reason: ResyncReason, snap: *Snapshot) Retired {
-        var retired: Retired = .{
-            .status = self.status,
-            .approvals = self.approvals,
-            .network_log = self.network_log,
-            .baselines = self.baselines,
-        };
+        const old_ap = self.approvals_box;
+        const old_nl = self.network_log_box;
+        const old_bl = self.baselines_box;
 
         var positive_delta: u64 = 0;
         if (reason == .reconnect or reason == .overflow) {
-            var it = snap.baselines.iterator();
-            while (it.next()) |entry| {
-                const old_count = retired.baselines.get(entry.key_ptr.*) orelse 0;
-                const new_count = entry.value_ptr.*;
-                if (new_count > old_count) positive_delta +|= (new_count - old_count);
+            if (snap.baselines_box) |new_b| {
+                var it = new_b.map.iterator();
+                while (it.next()) |entry| {
+                    const old_count: u64 = if (old_bl.map.getPtr(entry.key_ptr.*)) |p| @atomicLoad(u64, p, .monotonic) else 0;
+                    const new_count = @atomicLoad(u64, entry.value_ptr, .monotonic);
+                    if (new_count > old_count) positive_delta +|= (new_count - old_count);
+                }
             }
         }
 
+        const new_ap = if (snap.approvals_box) |b| b else blk: {
+            self.empty_approvals_box.acquire();
+            break :blk self.empty_approvals_box;
+        };
+        const new_nl = if (snap.network_log_box) |b| b else blk: {
+            self.empty_network_log_box.acquire();
+            break :blk self.empty_network_log_box;
+        };
+        const new_bl = if (snap.baselines_box) |b| b else blk: {
+            self.empty_baselines_box.acquire();
+            break :blk self.empty_baselines_box;
+        };
+
+        const retired: Retired = .{
+            .status = self.status,
+            .approvals_box = old_ap,
+            .network_log_box = old_nl,
+            .baselines_box = old_bl,
+        };
+
         self.found_in_ls = snap.found_in_ls;
         self.status = snap.status;
-        self.approvals = snap.approvals;
-        self.network_log = snap.network_log;
-        self.baselines = snap.baselines;
+        self.approvals_box = new_ap;
+        self.network_log_box = new_nl;
+        self.baselines_box = new_bl;
+        self.baselines_version +%= 1;
         snap.* = .{};
 
         if ((reason == .reconnect or reason == .overflow) and !self.dialog_open) {
@@ -433,21 +646,31 @@ pub const ResyncState = struct {
         return retired;
     }
 
-    /// Replaces only the open approvals list (event-driven approval refresh).
-    pub fn applyApprovalsOnly(self: *ResyncState, new_approvals: []backend.ApprovalRequest) Retired {
-        const retired: Retired = .{ .approvals = self.approvals };
-        self.approvals = new_approvals;
-        self.approval_epoch +|= 1;
-        return retired;
+    /// Wraps owned `filtered_items` into a ref-counted box OUTSIDE any lock (consumes items on success and OOM).
+    pub fn stageApprovalsBox(self: *const ResyncState, filtered_items: []backend.ApprovalRequest) Error!*ApprovalsBox {
+        return ApprovalsBox.fromOwnedSlice(self.allocator, filtered_items);
     }
 
-    /// Clears stale approvals and resets per-host baselines on sandbox recreation.
-    pub fn resetForRecreation(self: *ResyncState) Retired {
-        const retired: Retired = .{ .approvals = self.approvals, .baselines = self.baselines };
-        self.approvals = &.{};
-        self.baselines = .empty;
+    /// Swaps pre-staged `new_box` (takes ownership of caller's 1 ref) for current approvals box.
+    /// Performs zero allocations and zero frees; caller releases returned `Retired` outside lock.
+    pub fn applyApprovalsOnly(self: *ResyncState, new_box: *ApprovalsBox) Retired {
+        const old_ap = self.approvals_box;
+        self.approvals_box = new_box;
         self.approval_epoch +|= 1;
-        return retired;
+        return .{ .approvals_box = old_ap };
+    }
+
+    /// Clears stale approvals and resets per-host baselines on sandbox recreation (zero alloc/free under lock).
+    pub fn resetForRecreation(self: *ResyncState) Retired {
+        const old_ap = self.approvals_box;
+        const old_bl = self.baselines_box;
+        self.empty_approvals_box.acquire();
+        self.empty_baselines_box.acquire();
+        self.approvals_box = self.empty_approvals_box;
+        self.baselines_box = self.empty_baselines_box;
+        self.baselines_version +%= 1;
+        self.approval_epoch +|= 1;
+        return .{ .approvals_box = old_ap, .baselines_box = old_bl };
     }
 
     /// Marks daemon offline while keeping all last known state (`SBX-EVT-001.E2`).
@@ -461,17 +684,18 @@ pub const ResyncState = struct {
         self.malformed_count +|= 1;
     }
 
-    /// Advances per-host blocked baseline and (unless dialog is open) unread_count.
+    /// Standalone (externally synchronized) live-block update. Caller must NOT hold a spin lock:
+    /// stages a new baseline map outside lock and releases the old box after swapping.
     pub fn applyLiveBlocked(self: *ResyncState, host: ?[]const u8) error{OutOfMemory}!void {
         if (host) |h| {
             if (h.len > 0) {
-                if (self.baselines.getPtr(h)) |existing| {
-                    existing.* +|= 1;
-                } else {
-                    const key = try self.allocator.dupe(u8, h);
-                    errdefer self.allocator.free(key);
-                    try self.baselines.put(self.allocator, key, 1);
-                }
+                const new_box = try self.baselines_box.stagedWithHost(self.allocator, h);
+                const old_box = self.baselines_box;
+                self.baselines_box = new_box;
+                self.baselines_version +%= 1;
+                old_box.release();
+                if (!self.dialog_open) self.unread_count +|= 1;
+                return;
             }
         }
         if (!self.dialog_open) self.unread_count +|= 1;
@@ -483,12 +707,15 @@ pub const ResyncState = struct {
         if (open) self.unread_count = 0;
     }
 
+    /// Resets unread counter to zero.
     pub fn clearUnread(self: *ResyncState) void {
         self.unread_count = 0;
     }
 
+    /// Returns current baseline count for `host` via atomic load.
     pub fn baselineForHost(self: *const ResyncState, host: []const u8) u64 {
-        return self.baselines.get(host) orelse 0;
+        if (self.baselines_box.map.getPtr(host)) |p| return @atomicLoad(u64, p, .monotonic);
+        return 0;
     }
 
     /// Copies sanitized sandbox status into caller buffer; never returns shared pointers.
@@ -498,14 +725,16 @@ pub const ResyncState = struct {
         return dest[0..n];
     }
 
+    /// Returns a scalar-only snapshot of current sync counters and offline indicator.
     pub fn summary(self: *const ResyncState) Summary {
-        const total = @as(u64, @intCast(@min(self.approvals.len, std.math.maxInt(u64)))) +| self.unread_count;
+        const ap_len = self.approvals_box.items.len;
+        const total = @as(u64, @intCast(@min(ap_len, std.math.maxInt(u64)))) +| self.unread_count;
         return .{
             .offline = self.offline,
             .offline_label = offlineBadgeLabel(self.offline),
             .offline_detail = if (self.offline_cause) |cause| cause.label() else "",
             .unread_count = self.unread_count,
-            .open_approvals = self.approvals.len,
+            .open_approvals = ap_len,
             .total_alerts = total,
             .malformed_count = self.malformed_count,
             .resync_generation = self.resync_generation,
@@ -515,12 +744,14 @@ pub const ResyncState = struct {
         };
     }
 
+    /// Deep-clones current approvals into `allocator` (caller owns result; call outside locks).
     pub fn cloneApprovals(self: *const ResyncState, allocator: Allocator) Error![]backend.ApprovalRequest {
-        return cloneApprovalsDeep(allocator, self.approvals);
+        return self.approvals_box.cloneItems(allocator);
     }
 
+    /// Deep-clones current network log into `allocator` (caller owns result; call outside locks).
     pub fn cloneNetworkLog(self: *const ResyncState, allocator: Allocator) Error![]backend.NetworkLogEntry {
-        return cloneNetworkLogDeep(allocator, self.network_log);
+        return self.network_log_box.cloneItems(allocator);
     }
 };
 
@@ -728,8 +959,8 @@ test "SBX-EVT-001.I3 startup resync sets baselines and filters approvals without
     try std.testing.expectEqualStrings("", s.offline_label);
     try std.testing.expectEqual(@as(u64, 0), s.unread_count);
     try std.testing.expectEqual(@as(usize, 1), s.open_approvals); // only apr-123 for claude-demo
-    try std.testing.expectEqualStrings("apr-123", state.approvals[0].id);
-    try std.testing.expectEqual(@as(usize, 3), state.approvals[0].options.len);
+    try std.testing.expectEqualStrings("apr-123", state.approvals_box.items[0].id);
+    try std.testing.expectEqual(@as(usize, 3), state.approvals_box.items[0].options.len);
     var status_buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("running", state.copyStatus(&status_buf));
     try std.testing.expectEqual(@as(u64, 3), state.baselineForHost("registry.npmjs.org"));
@@ -827,7 +1058,7 @@ test "SBX-EVT-001.I3 live blocked advances baselines and reconnect/overflow coun
     try std.testing.expectEqual(@as(u64, 2), state.baselineForHost("fresh.example.com"));
     try std.testing.expectEqual(@as(u64, 0), state.baselineForHost("a.example.com"));
     try std.testing.expectEqual(@as(usize, 1), after_rec.open_approvals);
-    try std.testing.expectEqualStrings("apr-9", state.approvals[0].id);
+    try std.testing.expectEqualStrings("apr-9", state.approvals_box.items[0].id);
     try std.testing.expectEqual(@as(u64, 0), fake.allow_calls + fake.deny_calls + fake.approval_responses);
 }
 
@@ -854,8 +1085,8 @@ test "SBX-EVT-001.I3 partial resync failure consumes BackendError and leaves pri
     fake.fixtures.policy_log_json = "{broken";
     try std.testing.expectError(error.InvalidResponse, fetchSnapshot(allocator, rec.asBackend(), "claude-demo", &cause));
     try std.testing.expectEqual(@as(usize, 1), state.summary().open_approvals);
-    try std.testing.expectEqual(@as(usize, 1), state.network_log.len);
-    try std.testing.expectEqualStrings("a.example.com", state.network_log[0].host);
+    try std.testing.expectEqual(@as(usize, 1), state.network_log_box.items.len);
+    try std.testing.expectEqualStrings("a.example.com", state.network_log_box.items[0].host);
 
     // Sandbox missing from ls yields found_in_ls=false without error when all three commands succeed.
     var state2 = try ResyncState.init(allocator, "missing-sb");
@@ -984,6 +1215,34 @@ test "SBX-EVT-001.I4 bounded exponential backoff helper is bounded and overflow-
     try std.testing.expectEqual(@as(u64, 1000), nextBackoffMs(800, 100, 1000));
     try std.testing.expectEqual(@as(u64, 1000), nextBackoffMs(1000, 100, 1000));
     try std.testing.expectEqual(@as(u64, 1000), nextBackoffMs(std.math.maxInt(u64) - 1, 100, 1000));
+}
+
+test "SBX-EVT-001.I4 nextBackoffMs property stays bounded, non-decreasing up to cap, and overflow-safe" {
+    // @test(SBX-EVT-001.I4#c463c104)
+    const testutil = @import("testutil");
+    const Runner = struct {
+        fn check(_: Allocator, rng: std.Random, _: u32) !void {
+            const initial = rng.intRangeAtMost(u64, 0, 10_000);
+            const max_ms = rng.intRangeAtMost(u64, 0, 20_000);
+            const choice = rng.uintLessThan(u8, 4);
+            const current: u64 = switch (choice) {
+                0 => 0,
+                1 => std.math.maxInt(u64) - rng.uintLessThan(u64, 4),
+                2 => rng.intRangeAtMost(u64, 0, 50_000),
+                else => rng.int(u64),
+            };
+            const cap = @max(max_ms, @max(initial, 1));
+            const out = nextBackoffMs(current, initial, max_ms);
+            try std.testing.expect(out >= 1);
+            try std.testing.expect(out <= cap);
+            if (current == 0) {
+                try std.testing.expectEqual(@max(initial, 1), out);
+            } else {
+                try std.testing.expect(out >= @min(current, cap));
+            }
+        }
+    };
+    try testutil.forAll(testutil.default_seed, Runner.check);
 }
 
 test "SBX-EVT-001.I3 filterActiveApprovals keeps active sandbox only and preserves exact-size ownership" {

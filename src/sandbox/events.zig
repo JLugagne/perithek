@@ -14,9 +14,11 @@ const linux = std.os.linux;
 /// Maximum event line length in bytes (64 KiB, `SBX-EVT-001.I1`).
 pub const max_line_bytes: usize = 64 * 1024;
 
-/// Maximum bounded reconnect backoff defaults (`SBX-EVT-001.I4`, `TDR-0002` bounds).
+/// Initial bounded reconnect backoff in milliseconds (`SBX-EVT-001.I4`).
 pub const default_initial_backoff_ms: u64 = 100;
+/// Maximum bounded reconnect backoff in milliseconds (`SBX-EVT-001.I4`).
 pub const default_max_backoff_ms: u64 = 5000;
+/// Default SIGTERM grace period before SIGKILL fallback in milliseconds (`TDR-0002`).
 pub const default_terminate_timeout_ms: u64 = 1500;
 
 /// Event types grounded in captured `testdata/sbx/json/events.json`. Any other
@@ -53,6 +55,7 @@ pub const LineFramer = struct {
     len: usize = 0,
     discarding: bool = false,
 
+    /// Feeds one byte; returns `.line` on newline, `.oversized` once an oversized line drains, else null.
     pub fn feedByte(self: *LineFramer, b: u8) ?LineResult {
         if (self.discarding) {
             if (b == '\n') {
@@ -75,6 +78,13 @@ pub const LineFramer = struct {
         self.buf[self.len] = b;
         self.len += 1;
         return null;
+    }
+
+    /// Clears buffered partial bytes and discard state without emitting a result.
+    /// Call at the start of each new stream session so stale bytes never leak across reconnects.
+    pub fn reset(self: *LineFramer) void {
+        self.len = 0;
+        self.discarding = false;
     }
 
     /// Flushes any trailing unterminated line at EOF. Returns null when empty/clean.
@@ -185,12 +195,27 @@ const sys = struct {
         return out;
     }
 
-    fn setNonblock(fd: posix.fd_t) bool {
+    fn getStatusFlags(fd: posix.fd_t) ?usize {
         if (comptime builtin.link_libc) {
-            const bits = nonblockFlagBits(std.c.O);
-            return std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @intCast(bits))) >= 0;
+            const rc = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+            if (rc < 0 or std.c.errno(rc) != .SUCCESS) return null;
+            return @intCast(rc);
         } else {
-            return linux.errno(linux.fcntl(fd, linux.F.SETFL, nonblockFlagBits(linux.O))) == .SUCCESS;
+            const rc = linux.fcntl(fd, linux.F.GETFL, 0);
+            if (linux.errno(rc) != .SUCCESS) return null;
+            return rc;
+        }
+    }
+
+    fn setNonblock(fd: posix.fd_t) bool {
+        const existing = getStatusFlags(fd) orelse return false; // F_GETFL first; propagate failure
+        const bits = nonblockFlagBits(if (comptime builtin.link_libc) std.c.O else linux.O);
+        const merged = existing | bits;
+        if (comptime builtin.link_libc) {
+            const rc = std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @intCast(merged)));
+            return rc >= 0 and std.c.errno(rc) == .SUCCESS;
+        } else {
+            return linux.errno(linux.fcntl(fd, linux.F.SETFL, merged)) == .SUCCESS;
         }
     }
 
@@ -495,7 +520,66 @@ const Hub = struct {
         try self.ingestOwnedEvent(owned);
     }
 
+    /// Advances blocked baselines and unread_count with ZERO heap allocation/free and ZERO I/O
+    /// while `Hub.lock` is held. New host keys stage a CoW baseline box OUTSIDE `Hub.lock` and
+    /// commit via pointer swap + version check (retrying if another writer changed baselines).
+    /// @implements(SBX-EVT-001.I3#ff056c8d)
+    fn applyLiveBlockedAlloc(self: *Hub, host: ?[]const u8) error{OutOfMemory}!void {
+        const h_opt: ?[]const u8 = if (host) |h| (if (h.len > 0) h else null) else null;
+        const h = h_opt orelse {
+            self.lock.acquire();
+            if (!self.state.dialog_open) self.state.unread_count +|= 1;
+            self.lock.release();
+            return;
+        };
+
+        // Fast path: existing baseline host updates value via atomic RMW (no map insert / alloc).
+        self.lock.acquire();
+        if (self.state.baselines_box.map.getPtr(h)) |existing| {
+            _ = @atomicRmw(u64, existing, .Add, 1, .monotonic);
+            self.state.baselines_version +%= 1;
+            if (!self.state.dialog_open) self.state.unread_count +|= 1;
+            self.lock.release();
+            return;
+        }
+        self.lock.release();
+
+        // Slow path (new host key): all allocations happen OUTSIDE Hub.lock.
+        while (true) {
+            self.lock.acquire();
+            const old_box = self.state.baselines_box;
+            old_box.acquire(); // atomic refcount fetchAdd only — no allocation under lock
+            const start_ver = self.state.baselines_version;
+            self.lock.release();
+
+            const staged = old_box.stagedWithHost(self.allocator, h) catch |err| {
+                old_box.release(); // outside lock (may free)
+                return err;
+            };
+
+            var committed = false;
+            self.lock.acquire();
+            if (self.state.baselines_box == old_box and self.state.baselines_version == start_ver) {
+                self.state.baselines_box = staged; // state slot adopts staged's initial ref
+                self.state.baselines_version +%= 1;
+                if (!self.state.dialog_open) self.state.unread_count +|= 1;
+                committed = true;
+            }
+            self.lock.release();
+
+            // Drop all retired/temp references strictly OUTSIDE Hub.lock.
+            if (committed) {
+                old_box.release(); // our snapshot ref
+                old_box.release(); // replaced state-slot ref (state slot now points to `staged`)
+                return;
+            }
+            old_box.release(); // discard only our temp snapshot ref; state still owns its slot ref
+            staged.release(); // discard uncommitted staged box
+        }
+    }
+
     /// Takes ownership of `ev` on all paths (enqueues, or frees after inspection).
+    /// Zero heap allocations and zero frees occur while `Hub.lock` is held.
     fn ingestOwnedEvent(self: *Hub, ev: backend.Event) error{OutOfMemory}!void {
         const owned = ev;
         var moved_to_queue = false;
@@ -514,14 +598,11 @@ const Hub = struct {
         const is_blocked = std.mem.eql(u8, owned.event_type, "network.blocked");
         const is_approval_opened = std.mem.eql(u8, owned.event_type, "approval.opened");
 
+        // Baseline + unread update commits atomically under short lock sections with zero alloc/free.
+        if (is_blocked) try self.applyLiveBlockedAlloc(owned.host);
+
         self.lock.acquire();
-        if (is_blocked) {
-            self.state.applyLiveBlocked(owned.host) catch |err| {
-                self.lock.release();
-                return err;
-            };
-        }
-        const push_res = self.queue.push(owned);
+        const push_res = self.queue.push(owned); // fixed 256-entry ring push never allocates
         moved_to_queue = true;
         if (is_approval_opened) self.approvals_dirty = true;
         self.lock.release();
@@ -597,18 +678,27 @@ const Hub = struct {
         return dirty;
     }
 
+    /// Deep-clones approvals OUTSIDE `Hub.lock` from a retained immutable ref-counted snapshot.
+    /// Under lock only an atomic refcount fetchAdd runs (zero heap alloc, zero free, zero I/O).
     fn cloneApprovals(self: *Hub, allocator: Allocator) resync.Error![]backend.ApprovalRequest {
         self.lock.acquire();
-        const out = self.state.cloneApprovals(allocator);
+        const box = self.state.approvals_box;
+        box.acquire();
         self.lock.release();
-        return out;
+
+        defer box.release(); // runs outside lock; frees only on last reference
+        return box.cloneItems(allocator);
     }
 
+    /// Deep-clones network log OUTSIDE `Hub.lock` from a retained immutable ref-counted snapshot.
     fn cloneNetworkLog(self: *Hub, allocator: Allocator) resync.Error![]backend.NetworkLogEntry {
         self.lock.acquire();
-        const out = self.state.cloneNetworkLog(allocator);
+        const box = self.state.network_log_box;
+        box.acquire();
         self.lock.release();
-        return out;
+
+        defer box.release(); // runs outside lock; frees only on last reference
+        return box.cloneItems(allocator);
     }
 };
 
@@ -644,7 +734,8 @@ pub const Error = error{
     ThreadSpawnFailed,
 };
 
-pub const TerminationSignals = struct {
+/// Test-only signal delivery counters for asserting SIGTERM/SIGKILL teardown behavior.
+const TerminationSignals = struct {
     sigterm: u64 = 0,
     sigkill: u64 = 0,
 };
@@ -685,6 +776,11 @@ pub const EventWorker = struct {
     current_backoff_ms: std.atomic.Value(u64) = .init(0),
     max_backoff_seen: std.atomic.Value(u64) = .init(0),
     worker_thread_id: std.atomic.Value(u64) = .init(0),
+    stream_attached: std.atomic.Value(bool) = .init(false),
+    // Worker-thread-only fields driving post-connect / post-reconnect resync inside sessions.
+    connect_resync_reason: resync.ResyncReason = .startup,
+    last_session_attached: bool = false,
+    last_session_loop_ms: u64 = 0,
 
     /// Allocates worker state, creates `FD_CLOEXEC|O_NONBLOCK` self-pipe fds, and
     /// spawns the dedicated OS thread. Caller owns returned pointer via `deinit`.
@@ -731,6 +827,9 @@ pub const EventWorker = struct {
         };
         w.hub.wake_ctx = w;
         w.hub.wake_fn = EventWorker.wakeCallback;
+        // Start OFFLINE until the stream child attaches AND startup resync succeeds (E2).
+        // Thread not yet spawned -> single-threaded access, no lock needed.
+        w.hub.state.markOffline(.stream_disconnected);
 
         w.thread = std.Thread.spawn(.{}, workerMainEntry, .{w}) catch {
             w.hub.deinit();
@@ -796,18 +895,22 @@ pub const EventWorker = struct {
         event.deinit(self.allocator);
     }
 
+    /// Copies sanitized sandbox status into caller-provided buffer and returns that slice.
     pub fn copySandboxStatus(self: *EventWorker, dest: []u8) []const u8 {
         return self.hub.copyStatus(dest);
     }
 
+    /// Deep-clones open approvals into `allocator` without holding the internal spin lock.
     pub fn cloneApprovals(self: *EventWorker, allocator: Allocator) resync.Error![]backend.ApprovalRequest {
         return self.hub.cloneApprovals(allocator);
     }
 
+    /// Deep-clones blocked network log into `allocator` without holding the internal spin lock.
     pub fn cloneNetworkLog(self: *EventWorker, allocator: Allocator) resync.Error![]backend.NetworkLogEntry {
         return self.hub.cloneNetworkLog(allocator);
     }
 
+    /// Returns current blocked baseline count for `host` (0 when absent).
     pub fn baselineForHost(self: *EventWorker, host: []const u8) u64 {
         return self.hub.baselineForHost(host);
     }
@@ -864,9 +967,15 @@ pub const EventWorker = struct {
         defer snap.deinit(self.allocator);
 
         self.hub.lock.acquire();
+        const attached_now = self.stream_attached.load(.acquire);
+        const prev_cause = self.hub.state.offline_cause;
         var retired = self.hub.state.applySnapshot(reason, &snap);
+        if (!attached_now) {
+            // SBX-EVT-001.E2: never clear OFFLINE from side-band backend resync while stream is down.
+            self.hub.state.markOffline(prev_cause orelse .stream_disconnected);
+        }
         self.hub.lock.release();
-        retired.deinit(self.allocator);
+        retired.deinit(self.allocator); // outside lock
     }
 
     fn runResyncCycleSafe(self: *EventWorker, reason: resync.ResyncReason) bool {
@@ -888,10 +997,12 @@ pub const EventWorker = struct {
             .ok => |items| {
                 // filterActiveApprovals consumes `items` on both success and OOM.
                 const filtered = resync.filterActiveApprovals(self.allocator, items, sandbox) catch return false;
+                // Stage box allocation OUTSIDE lock; stageApprovalsBox consumes `filtered` on OOM too.
+                const new_box = self.hub.state.stageApprovalsBox(filtered) catch return false;
                 self.hub.lock.acquire();
-                var retired = self.hub.state.applyApprovalsOnly(filtered);
+                var retired = self.hub.state.applyApprovalsOnly(new_box);
                 self.hub.lock.release();
-                retired.deinit(self.allocator);
+                retired.deinit(self.allocator); // outside lock
                 return true;
             },
         }
@@ -899,8 +1010,13 @@ pub const EventWorker = struct {
 
     fn serviceRequestedReasons(self: *EventWorker) void {
         if (self.stop_requested.load(.acquire)) return;
-        const bits = self.hub.external_reasons.swap(0, .acq_rel);
+        var bits = self.hub.external_reasons.load(.acquire);
+        if (!self.stream_attached.load(.acquire)) {
+            // Defer .startup/.reconnect full resync until AFTER stream attach; leave their bits pending.
+            bits &= ~(resync.bitForReason(.startup) | resync.bitForReason(.reconnect));
+        }
         if (bits == 0) return;
+        _ = self.hub.external_reasons.fetchAnd(~bits, .acq_rel); // claim coalesced bits atomically
         const reasons = [_]resync.ResyncReason{ .startup, .reconnect, .overflow, .recreation };
         for (reasons) |r| {
             if ((bits & resync.bitForReason(r)) == 0) continue;
@@ -929,8 +1045,11 @@ pub const EventWorker = struct {
         }
     }
 
-    /// Bounded exponential backoff sleep via self-pipe poll (never blocks stop or resync).
+    /// Bounded backoff sleep via self-pipe poll. Drains stale wake bytes up front and NEVER returns
+    /// early on non-stop wakeups: continues waiting until `deadline` unless `stop_requested` becomes
+    /// true (`SBX-EVT-001.I4`). Stale approval.opened/overflow bytes cannot collapse backoff.
     fn sleepInterruptible(self: *EventWorker, ms: u64) void {
+        sys.drainPipe(self.wake_fds[0]);
         const deadline = sys.monotonicMs() +| ms;
         while (!self.stop_requested.load(.acquire)) {
             const now = sys.monotonicMs();
@@ -939,9 +1058,8 @@ pub const EventWorker = struct {
             const timeout: i32 = @intCast(@min(remaining, @as(u64, std.math.maxInt(i32))));
             var pfd = [_]posix.pollfd{.{ .fd = self.wake_fds[0], .events = posix.POLL.IN, .revents = 0 }};
             const ready = posix.poll(&pfd, timeout) catch return;
-            if (ready == 0) return;
-            sys.drainPipe(self.wake_fds[0]);
-            return;
+            if (ready > 0) sys.drainPipe(self.wake_fds[0]);
+            // Loop re-checks deadline and stop_requested; non-stop wakeups never end the sleep early.
         }
     }
 
@@ -972,16 +1090,22 @@ pub const EventWorker = struct {
     }
 
     fn runStreamSession(self: *EventWorker) u64 {
-        const start_ms = sys.monotonicMs();
         switch (self.stream_mode) {
             .posix_child => self.runPosixSession(),
             .backend_vtable => self.runBackendSession(),
         }
-        const end_ms = sys.monotonicMs();
-        return if (end_ms >= start_ms) end_ms - start_ms else 0;
+        return self.last_session_loop_ms;
     }
 
+    /// Runs one `sbx events --no-input --json` child session on the worker thread.
+    /// Resets `LineFramer` per session, spawns/attaches child FIRST, then runs `.startup` or
+    /// `.reconnect` full resync (`SBX-EVT-001.I3`/`S2`) BEFORE entering the idle poll loop.
     fn runPosixSession(self: *EventWorker) void {
+        self.last_session_attached = false;
+        self.last_session_loop_ms = 0;
+        // Fresh framing state per stream session: never leak partial bytes or discarding across reconnects.
+        self.hub.framer.reset();
+
         _ = self.spawn_attempts.fetchAdd(1, .acq_rel);
         var argv = [_][]const u8{ self.program, "events", "--no-input", "--json" };
         security.input.validateDirectArgv(argv[0], argv[1..]) catch {
@@ -1000,37 +1124,43 @@ pub const EventWorker = struct {
             return;
         };
         const pid = child.id orelse {
+            if (child.stdout) |f| sys.closeFd(f.handle);
+            if (child.stderr) |f| sys.closeFd(f.handle);
             self.hub.markOffline(.spawn_failed);
             return;
         };
         self.child_pid_current.store(pid, .release);
-        _ = self.streams_connected.fetchAdd(1, .acq_rel);
 
-        var stdout_fd: posix.fd_t = if (child.stdout) |f| f.handle else -1;
+        const stdout_fd: posix.fd_t = if (child.stdout) |f| f.handle else -1;
         var stderr_fd: posix.fd_t = if (child.stderr) |f| f.handle else -1;
         _ = &child;
 
-        var cleaned = false;
         defer {
-            if (!cleaned) {
-                self.terminateAndReapChild(pid);
-                sys.closeFd(stdout_fd);
-                sys.closeFd(stderr_fd);
-                self.child_pid_current.store(0, .release);
-            }
+            self.stream_attached.store(false, .release);
+            self.terminateAndReapChild(pid);
+            sys.closeFd(stdout_fd);
+            sys.closeFd(stderr_fd);
+            self.child_pid_current.store(0, .release);
         }
 
-        if (stdout_fd >= 0) {
-            _ = sys.setNonblock(stdout_fd);
-            _ = sys.setCloexec(stdout_fd);
+        if (stdout_fd < 0 or !sys.setNonblock(stdout_fd) or !sys.setCloexec(stdout_fd)) {
+            self.hub.markOffline(.stream_disconnected);
+            return;
         }
-        if (stderr_fd >= 0) {
-            _ = sys.setNonblock(stderr_fd);
-            _ = sys.setCloexec(stderr_fd);
+        if (stderr_fd >= 0 and (!sys.setNonblock(stderr_fd) or !sys.setCloexec(stderr_fd))) {
+            self.hub.markOffline(.stream_disconnected);
+            return;
         }
 
+        // Stream child is spawned and attached -> mark attached and run post-connect resync NOW.
+        self.stream_attached.store(true, .release);
+        _ = self.streams_connected.fetchAdd(1, .acq_rel);
+        self.last_session_attached = true;
+        _ = self.runResyncCycleSafe(self.connect_resync_reason);
+
+        const loop_start_ms = sys.monotonicMs();
         var buf: [8192]u8 = undefined;
-        var stream_open = stdout_fd >= 0;
+        var stream_open = true;
 
         while (!self.stop_requested.load(.acquire) and stream_open) {
             self.serviceSessionWork();
@@ -1050,12 +1180,24 @@ pub const EventWorker = struct {
                 sys.drainPipe(self.wake_fds[0]);
             }
 
-            if (stderr_fd >= 0 and (poll_fds[1].revents & wake_events) != 0) {
+            const stderr_events = posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL;
+            if (stderr_fd >= 0 and (poll_fds[1].revents & stderr_events) != 0) {
+                var close_stderr = false;
                 while (true) {
-                    const maybe_n = sys.readNonblocking(stderr_fd, &buf) catch break;
-                    if (maybe_n) |n| {
-                        if (n == 0) break;
-                    } else break; // EAGAIN
+                    const maybe_n = sys.readNonblocking(stderr_fd, &buf) catch {
+                        close_stderr = true; // error.IoFailed: close fd so poll never spins on error
+                        break;
+                    };
+                    const n = maybe_n orelse break; // EAGAIN
+                    if (n == 0) {
+                        close_stderr = true; // EOF: close fd and set -1 so poll ignores closed stderr
+                        break;
+                    }
+                }
+                if (close_stderr or (poll_fds[1].revents & posix.POLL.NVAL) != 0) {
+                    sys.closeFd(stderr_fd);
+                    stderr_fd = -1;
+                    poll_fds[1].fd = -1;
                 }
             }
 
@@ -1077,18 +1219,18 @@ pub const EventWorker = struct {
                 }
             }
         }
-
-        self.terminateAndReapChild(pid);
-        sys.closeFd(stdout_fd);
-        sys.closeFd(stderr_fd);
-        stdout_fd = -1;
-        stderr_fd = -1;
-        cleaned = true;
-        self.child_pid_current.store(0, .release);
+        self.last_session_loop_ms = sys.monotonicMs() -| loop_start_ms;
     }
 
     fn runBackendSession(self: *EventWorker) void {
+        self.last_session_attached = true;
+        self.stream_attached.store(true, .release);
+        defer self.stream_attached.store(false, .release);
         _ = self.streams_connected.fetchAdd(1, .acq_rel);
+
+        const loop_start_ms = sys.monotonicMs();
+        _ = self.runResyncCycleSafe(self.connect_resync_reason);
+
         const outcome = self.backend.streamEvents(self.allocator, .{
             .ctx = self,
             .on_event = EventWorker.backendEventCallback,
@@ -1102,11 +1244,14 @@ pub const EventWorker = struct {
                     self.serviceSessionWork();
                     if (self.stop_requested.load(.acquire)) break;
                     var pfd = [_]posix.pollfd{.{ .fd = self.wake_fds[0], .events = posix.POLL.IN, .revents = 0 }};
-                    _ = posix.poll(&pfd, -1) catch return;
+                    _ = posix.poll(&pfd, -1) catch break;
                     sys.drainPipe(self.wake_fds[0]);
                 }
+                self.last_session_loop_ms = sys.monotonicMs() -| loop_start_ms;
             },
             .err => |be| {
+                self.stream_attached.store(false, .release);
+                self.last_session_attached = false;
                 const kind = be.kind;
                 var owned = be;
                 owned.deinit(self.allocator);
@@ -1117,6 +1262,7 @@ pub const EventWorker = struct {
                     else => .command_failed,
                 };
                 self.hub.markOffline(cause);
+                self.last_session_loop_ms = sys.monotonicMs() -| loop_start_ms;
             },
         }
     }
@@ -1140,39 +1286,42 @@ pub const EventWorker = struct {
         defer self.thread_finished.store(true, .release);
 
         var backoff_ms: u64 = self.initial_backoff_ms;
-        var first_iteration = true;
+        var startup_pending = true;
 
         while (!self.stop_requested.load(.acquire)) {
             self.serviceRequestedReasons();
             if (self.stop_requested.load(.acquire)) break;
 
-            if (first_iteration) {
-                _ = self.runResyncCycleSafe(.startup);
-                first_iteration = false;
-                if (self.stop_requested.load(.acquire)) break;
-            }
-
-            const session_ms = self.runStreamSession();
+            // Connect-class resync (.startup on first attached session, .reconnect afterwards) is
+            // executed INSIDE the session AFTER the stream child is spawned/attached, never pre-spawn.
+            self.connect_resync_reason = if (startup_pending) .startup else .reconnect;
+            const session_loop_ms = self.runStreamSession();
+            const session_attached = self.last_session_attached;
+            if (session_attached) startup_pending = false;
             if (self.stop_requested.load(.acquire)) break;
 
-            // Stream disconnected -> keep last known state and show sanitized OFFLINE badge.
-            self.hub.markOffline(.stream_disconnected);
+            self.stream_attached.store(false, .release);
+            if (session_attached) {
+                // Stream disconnected -> keep last known state and show sanitized OFFLINE badge.
+                // On spawn failure `runPosixSession` already set `.spawn_failed`; keep that cause.
+                self.hub.markOffline(.stream_disconnected);
+            }
 
             // Reset backoff only after a stream session proved stable; fast-exiting
             // children keep escalating backoff even if side-band resync succeeds.
             const stable_ms: u64 = @max(self.initial_backoff_ms *| 4, @as(u64, 200));
-            const session_stable = session_ms >= stable_ms;
+            const session_stable = session_attached and session_loop_ms >= stable_ms;
             if (session_stable) backoff_ms = self.initial_backoff_ms;
 
             self.current_backoff_ms.store(backoff_ms, .release);
             self.noteBackoffObserved(backoff_ms);
+            sys.drainPipe(self.wake_fds[0]); // drain stale self-pipe wake bytes before backoff
             self.sleepInterruptible(backoff_ms);
             if (self.stop_requested.load(.acquire)) break;
 
             self.serviceRequestedReasons();
             if (self.stop_requested.load(.acquire)) break;
 
-            _ = self.runResyncCycleSafe(.reconnect);
             backoff_ms = if (session_stable)
                 self.initial_backoff_ms
             else
@@ -1184,42 +1333,51 @@ pub const EventWorker = struct {
         w.threadLoop();
     }
 
-    pub fn isRunning(self: *const EventWorker) bool {
+    /// Test-only: true while worker thread handle is retained (not yet joined).
+    fn isRunning(self: *const EventWorker) bool {
         return self.thread != null;
     }
 
-    pub fn hasStopped(self: *const EventWorker) bool {
+    /// Test-only: true after worker thread main loop has exited.
+    fn hasStopped(self: *const EventWorker) bool {
         return self.thread_finished.load(.acquire);
     }
 
-    pub fn currentBackoffMs(self: *const EventWorker) u64 {
+    /// Test-only: current reconnect backoff in milliseconds.
+    fn currentBackoffMs(self: *const EventWorker) u64 {
         return self.current_backoff_ms.load(.acquire);
     }
 
-    pub fn maxBackoffObserved(self: *const EventWorker) u64 {
+    /// Test-only: maximum reconnect backoff observed in milliseconds.
+    fn maxBackoffObserved(self: *const EventWorker) u64 {
         return self.max_backoff_seen.load(.acquire);
     }
 
-    pub fn spawnAttempts(self: *const EventWorker) u64 {
+    /// Test-only: number of stream spawn attempts performed by worker thread.
+    fn spawnAttempts(self: *const EventWorker) u64 {
         return self.spawn_attempts.load(.acquire);
     }
 
-    pub fn streamsConnected(self: *const EventWorker) u64 {
+    /// Test-only: number of stream sessions attached by worker thread.
+    fn streamsConnected(self: *const EventWorker) u64 {
         return self.streams_connected.load(.acquire);
     }
 
-    pub fn workerThreadId(self: *const EventWorker) u64 {
+    /// Test-only: OS thread ID of worker thread (0 before recorded).
+    fn workerThreadId(self: *const EventWorker) u64 {
         return self.worker_thread_id.load(.acquire);
     }
 
-    pub fn terminationSignals(self: *const EventWorker) TerminationSignals {
+    /// Test-only: SIGTERM and SIGKILL delivery counts for child teardown assertions.
+    fn terminationSignals(self: *const EventWorker) TerminationSignals {
         return .{
             .sigterm = self.sigterm_sent.load(.acquire),
             .sigkill = self.sigkill_sent.load(.acquire),
         };
     }
 
-    pub fn selfPipeFds(self: *const EventWorker) [2]posix.fd_t {
+    /// Test-only: internal self-pipe fds (exposed privately only to tests in this file).
+    fn selfPipeFds(self: *const EventWorker) [2]posix.fd_t {
         return self.wake_fds;
     }
 
@@ -2368,4 +2526,996 @@ test "SBX-EVT-001.E1 and I1 cloneEvent and Hub ingestion pass checkAllAllocation
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Impl.run, .{&src});
+}
+
+// --- SL-01-f1 regression tests ------------------------------------------------
+
+fn processCpuMsForTest() u64 {
+    if (comptime builtin.link_libc) {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.PROCESS_CPUTIME_ID, &ts);
+        const sec: u64 = @intCast(@max(ts.sec, 0));
+        const nsec: u64 = @intCast(@max(ts.nsec, 0));
+        return sec * 1000 + nsec / std.time.ns_per_ms;
+    } else {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(linux.CLOCK.PROCESS_CPUTIME_ID, &ts);
+        const sec: u64 = @intCast(@max(ts.sec, 0));
+        const nsec: u64 = @intCast(@max(ts.nsec, 0));
+        return sec * 1000 + nsec / std.time.ns_per_ms;
+    }
+}
+
+fn appendBitForTest(comptime OType: type) usize {
+    const o: OType = .{ .APPEND = true };
+    var out: usize = 0;
+    const raw = std.mem.asBytes(&o);
+    @memcpy(std.mem.asBytes(&out)[0..raw.len], raw);
+    return out;
+}
+
+fn getStatusFlagsTest(fd: posix.fd_t) ?usize {
+    if (comptime builtin.link_libc) {
+        const rc = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        if (rc < 0 or std.c.errno(rc) != .SUCCESS) return null;
+        return @intCast(rc);
+    } else {
+        const rc = linux.fcntl(fd, linux.F.GETFL, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return rc;
+    }
+}
+
+fn setStatusFlagsTest(fd: posix.fd_t, flags: usize) bool {
+    if (comptime builtin.link_libc) {
+        const rc = std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @intCast(flags)));
+        return rc >= 0 and std.c.errno(rc) == .SUCCESS;
+    } else {
+        return linux.errno(linux.fcntl(fd, linux.F.SETFL, flags)) == .SUCCESS;
+    }
+}
+
+fn oNonblockBitsTest() usize {
+    const OType = if (comptime builtin.link_libc) std.c.O else linux.O;
+    const o: OType = .{ .NONBLOCK = true };
+    var out: usize = 0;
+    const raw = std.mem.asBytes(&o);
+    @memcpy(std.mem.asBytes(&out)[0..raw.len], raw);
+    return out;
+}
+
+test "SBX-EVT-001.I7 setNonblock ORs O_NONBLOCK via F_GETFL preserving existing status flags" {
+    // @test(SBX-EVT-001.I7#a9d93248)
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expect(sys.createPipe(&fds));
+    defer {
+        sys.closeFd(fds[0]);
+        sys.closeFd(fds[1]);
+    }
+
+    const nonblock_bit = oNonblockBitsTest();
+    const append_bit = appendBitForTest(if (comptime builtin.link_libc) std.c.O else linux.O);
+
+    // Start from flags with O_APPEND set and O_NONBLOCK cleared.
+    const initial = getStatusFlagsTest(fds[0]) orelse return error.FcntlFailed;
+    const prepared = (initial & ~nonblock_bit) | append_bit;
+    try std.testing.expect(setStatusFlagsTest(fds[0], prepared));
+    const before = getStatusFlagsTest(fds[0]) orelse return error.FcntlFailed;
+    try std.testing.expect((before & append_bit) != 0);
+    try std.testing.expect((before & nonblock_bit) == 0);
+
+    try std.testing.expect(sys.setNonblock(fds[0]));
+    const after = getStatusFlagsTest(fds[0]) orelse return error.FcntlFailed;
+    try std.testing.expect((after & nonblock_bit) != 0);
+    try std.testing.expect((after & append_bit) != 0); // F_GETFL | O_NONBLOCK must preserve O_APPEND
+
+    // Invalid descriptor fails cleanly (no silent success).
+    try std.testing.expect(!sys.setNonblock(-1));
+}
+
+test "SBX-EVT-001.I4 POSIX child closing stderr while stdout stays open does not busy-spin" {
+    // @test(SBX-EVT-001.I4#c463c104)
+    // @integration(SBX-EVT-001.I4#c463c104)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body =
+        \\close(STDERR);
+        \\$SIG{TERM} = sub { exit 0; };
+        \\print "{\"id\":\"s1\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"first-stderr-closed.example.com\"}}\n";
+        \\select(undef, undef, undef, 0.4);
+        \\print "{\"id\":\"s2\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"second-stderr-closed.example.com\"}}\n";
+        \\while (1) { select(undef, undef, undef, 0.05); }
+    ;
+    const script = try writePerlScript(allocator, &tmp, body);
+    defer allocator.free(script);
+
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[]}",
+    });
+    var atomic_b = AtomicBackend{ .fake = &fake };
+
+    const worker = try EventWorker.start(allocator, atomic_b.asBackend(), .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .program = script,
+        .initial_backoff_ms = 40,
+        .max_backoff_ms = 120,
+    });
+    defer worker.deinit();
+
+    const CtxFirst = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            return w.summary().queue_len >= 1;
+        }
+    };
+    CtxFirst.w = worker;
+    try std.testing.expect(waitUntil(3000, CtxFirst.cond));
+
+    // Child closed stderr before emitting line 1; measure CPU while child idles with stdout open.
+    const cpu0 = processCpuMsForTest();
+    const wall0 = sys.monotonicMs();
+    sys.sleepMs(220);
+    const cpu_delta = processCpuMsForTest() -| cpu0;
+    const wall_delta = sys.monotonicMs() -| wall0;
+
+    if (wall_delta < 200) return error.TestSleepTooShort;
+    if (cpu_delta >= 70) {
+        std.debug.print("\n[stderr-eof] process CPU consumed while idle: {d}ms over {d}ms wall (busy-spin suspected)\n", .{ cpu_delta, wall_delta });
+        return error.StderrBusySpin;
+    }
+
+    const CtxSecond = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            return w.summary().queue_len >= 2;
+        }
+    };
+    CtxSecond.w = worker;
+    if (!waitUntil(3000, CtxSecond.cond)) return error.MissingPostStderrCloseEvent;
+
+    const s = worker.summary();
+    if (s.queue_len != 2 or s.offline or worker.spawnAttempts() != 1) {
+        return error.UnexpectedStreamStateAfterStderrEof;
+    }
+
+    const ev1 = worker.popEvent() orelse return error.MissingExpectedEvent;
+    defer freeEvent(allocator, ev1);
+    const ev2 = worker.popEvent() orelse return error.MissingExpectedEvent;
+    defer freeEvent(allocator, ev2);
+    try std.testing.expectEqualStrings("first-stderr-closed.example.com", ev1.host.?);
+    try std.testing.expectEqualStrings("second-stderr-closed.example.com", ev2.host.?);
+
+    worker.stopAndJoin();
+    try std.testing.expect(worker.hasStopped());
+    const sigs = worker.terminationSignals();
+    try std.testing.expectEqual(@as(u64, 1), sigs.sigterm);
+    try std.testing.expectEqual(@as(u64, 0), sigs.sigkill);
+}
+
+test "SBX-EVT-001.E2 spawn_failed with healthy backend keeps OFFLINE continuously without flapping" {
+    // @test(SBX-EVT-001.E2#0f84bba9)
+    // @integration(SBX-EVT-001.E2#0f84bba9)
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    const allocator = std.testing.allocator;
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[{\"id\":\"apr-1\",\"title\":\"a\",\"sandbox_name\":\"claude-demo\",\"options\":[]}]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"healthy.example.com\",\"count\":3}]}",
+    });
+    var atomic_b = AtomicBackend{ .fake = &fake };
+
+    const worker = try EventWorker.start(allocator, atomic_b.asBackend(), .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .program = "/nonexistent/sbx-missing-event-stream",
+        .stream_mode = .posix_child,
+        .initial_backoff_ms = 15,
+        .max_backoff_ms = 40,
+    });
+    defer worker.deinit();
+
+    const CtxOff = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            return w.summary().offline and w.spawnAttempts() >= 2;
+        }
+    };
+    CtxOff.w = worker;
+    try std.testing.expect(waitUntil(3000, CtxOff.cond));
+    try std.testing.expectEqual(@as(u64, 0), worker.streamsConnected());
+
+    const gen_at_start = worker.summary().resync_generation;
+    const attempts_at_start = worker.spawnAttempts();
+
+    var flapped = false;
+    const deadline = sys.monotonicMs() + 320;
+    while (sys.monotonicMs() < deadline) {
+        const s = worker.summary();
+        if (!s.offline or !std.mem.eql(u8, s.offline_label, "OFFLINE")) {
+            flapped = true;
+            break;
+        }
+        sys.sleepMs(1);
+    }
+    if (flapped) {
+        std.debug.print("\n[offline-flap] OFFLINE became false while stream spawning kept failing\n", .{});
+        return error.OfflineFlappedWhileSpawnFailing;
+    }
+
+    const after = worker.summary();
+    if (after.resync_generation != gen_at_start) {
+        std.debug.print("\n[offline-flap] reconnect resync committed {d} -> {d} generations while stream never attached\n", .{ gen_at_start, after.resync_generation });
+        return error.ReconnectResyncCommittedWhileDisconnected;
+    }
+    if (worker.spawnAttempts() < attempts_at_start + 3) return error.InsufficientRetryCyclesObserved;
+
+    // Even an explicit side-band resync while disconnected must not clear OFFLINE when stream is down.
+    try worker.runFullResyncNow(.overflow);
+    if (!worker.summary().offline) return error.SideBandResyncClearedOfflineWhileDisconnected;
+
+    worker.stopAndJoin();
+    try std.testing.expect(worker.hasStopped());
+}
+
+const AttachProbeBackend = struct {
+    inner: AtomicBackend,
+    probe_lock: SpinLock = .{},
+    ls_streams_at_call: [64]u64 = undefined,
+    ls_streams_len: usize = 0,
+    attach_target_streams: u64 = 3,
+    mutated: std.atomic.Value(bool) = .init(false),
+    mutated_at_streams: std.atomic.Value(u64) = .init(0),
+    w_addr: std.atomic.Value(usize) = .init(0),
+
+    fn listSandboxes(ctx: *anyopaque, allocator: Allocator) backend.Outcome([]backend.SandboxInfo) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        const addr = self.w_addr.load(.acquire);
+        const sc = if (addr != 0) @as(*EventWorker, @ptrFromInt(addr)).streamsConnected() else 0;
+
+        self.probe_lock.acquire();
+        if (self.ls_streams_len < self.ls_streams_at_call.len) {
+            self.ls_streams_at_call[self.ls_streams_len] = sc;
+            self.ls_streams_len += 1;
+        }
+        if (!self.mutated.load(.acquire) and sc >= self.attach_target_streams) {
+            // State updated AT the moment the final reconnecting child is attached, BEFORE resync reads snapshot.
+            self.inner.fake.fixtures.ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]";
+            self.inner.fake.fixtures.approvals_json = "[{\"id\":\"apr-a\",\"title\":\"a\",\"sandbox_name\":\"claude-demo\",\"options\":[]},{\"id\":\"apr-b\",\"title\":\"b\",\"sandbox_name\":\"claude-demo\",\"options\":[]}]";
+            self.inner.fake.fixtures.policy_log_json = "{\"blocked\":[{\"host\":\"loghost.example.com\",\"count\":5}]}";
+            self.mutated.store(true, .release);
+            self.mutated_at_streams.store(sc, .release);
+        }
+        self.probe_lock.release();
+
+        return AtomicBackend.listSandboxes(@ptrCast(&self.inner), allocator);
+    }
+
+    fn loadNetworkLog(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.NetworkLogEntry) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.loadNetworkLog(@ptrCast(&self.inner), allocator, sandbox);
+    }
+    fn listPolicies(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.PolicyRule) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.listPolicies(@ptrCast(&self.inner), allocator, sandbox);
+    }
+    fn listApprovals(ctx: *anyopaque, allocator: Allocator) backend.Outcome([]backend.ApprovalRequest) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.listApprovals(@ptrCast(&self.inner), allocator);
+    }
+    fn respondApproval(ctx: *anyopaque, allocator: Allocator, id: []const u8, opt: []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.respondApproval(@ptrCast(&self.inner), allocator, id, opt);
+    }
+    fn listSecrets(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.SecretEntry) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.listSecrets(@ptrCast(&self.inner), allocator, sandbox);
+    }
+    fn setSecret(ctx: *anyopaque, allocator: Allocator, service: []const u8, opts: backend.SetSecretOptions, secret: ?*security.secret_buf.DefaultSecretBuffer) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.setSecret(@ptrCast(&self.inner), allocator, service, opts, secret);
+    }
+    fn removeSecret(ctx: *anyopaque, allocator: Allocator, service: []const u8, sandbox: []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.removeSecret(@ptrCast(&self.inner), allocator, service, sandbox);
+    }
+    fn allowNetwork(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8, host: []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.allowNetwork(@ptrCast(&self.inner), allocator, sandbox, host);
+    }
+    fn denyNetwork(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8, host: []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.denyNetwork(@ptrCast(&self.inner), allocator, sandbox, host);
+    }
+    fn removeNetworkRule(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8, sel: backend.RemoveRuleSelector) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.removeNetworkRule(@ptrCast(&self.inner), allocator, sandbox, sel);
+    }
+    fn removeEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.removeEnvironment(@ptrCast(&self.inner), allocator, paths);
+    }
+    fn runEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, args: []const []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.runEnvironment(@ptrCast(&self.inner), allocator, paths, args);
+    }
+    fn execEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, args: []const []const u8) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.execEnvironment(@ptrCast(&self.inner), allocator, paths, args);
+    }
+    fn streamEvents(ctx: *anyopaque, allocator: Allocator, cb: backend.EventCallback) backend.Outcome(void) {
+        const self: *AttachProbeBackend = @ptrCast(@alignCast(ctx));
+        return AtomicBackend.streamEvents(@ptrCast(&self.inner), allocator, cb);
+    }
+
+    const vtable = backend.SbxBackend.VTable{
+        .listSandboxes = listSandboxes,
+        .loadNetworkLog = loadNetworkLog,
+        .listPolicies = listPolicies,
+        .listApprovals = listApprovals,
+        .respondApproval = respondApproval,
+        .listSecrets = listSecrets,
+        .setSecret = setSecret,
+        .removeSecret = removeSecret,
+        .allowNetwork = allowNetwork,
+        .denyNetwork = denyNetwork,
+        .removeNetworkRule = removeNetworkRule,
+        .removeEnvironment = removeEnvironment,
+        .runEnvironment = runEnvironment,
+        .execEnvironment = execEnvironment,
+        .streamEvents = streamEvents,
+    };
+
+    fn asBackend(self: *AttachProbeBackend) backend.SbxBackend {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+};
+
+test "SBX-EVT-001.S2 reconnect resync runs after stream attach and reconciles state at attach time" {
+    // @test(SBX-EVT-001.S2#0bd02693)
+    // @integration(SBX-EVT-001.S2#0bd02693)
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    // @test(SBX-EVT-001.E2#0f84bba9)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body =
+        \\my $cf = "COUNTFILE";
+        \\my $n = 0;
+        \\if (open my $in, "<", $cf) { my $v = <$in>; close $in; $n = int($v // 0); }
+        \\$n++;
+        \\open my $out, ">", $cf or die $!; print $out "$n\n"; close $out;
+        \\$SIG{TERM} = sub { exit 0; };
+        \\if ($n < 3) { exit 5; }
+        \\print "{\"id\":\"at-attach-live\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"live-at-attach.example.com\"}}\n";
+        \\while (1) { select(undef, undef, undef, 0.05); }
+    ;
+    const cf_path = try std.fmt.allocPrint(allocator, "{s}/{s}/attempts.txt", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path[0..] });
+    defer allocator.free(cf_path);
+    const script_body = try replaceAllAlloc(allocator, body, "COUNTFILE", cf_path);
+    defer allocator.free(script_body);
+    const script = try writePerlScript(allocator, &tmp, script_body);
+    defer allocator.free(script);
+
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"starting\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"loghost.example.com\",\"count\":2}]}",
+    });
+    var probe = AttachProbeBackend{
+        .inner = .{ .fake = &fake },
+        .attach_target_streams = 3,
+    };
+
+    const worker = try EventWorker.start(allocator, probe.asBackend(), .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .program = script,
+        .stream_mode = .posix_child,
+        .initial_backoff_ms = 60,
+        .max_backoff_ms = 120,
+        .terminate_timeout_ms = 500,
+    });
+    defer worker.deinit();
+    probe.w_addr.store(@intFromPtr(worker), .release);
+
+    const Ctx = struct {
+        var w: *EventWorker = undefined;
+        var pr: *AttachProbeBackend = undefined;
+        fn cond() bool {
+            const s = w.summary();
+            return pr.mutated.load(.acquire) and !s.offline and w.spawnAttempts() >= 3 and s.queue_len >= 1;
+        }
+    };
+    Ctx.w = worker;
+    Ctx.pr = &probe;
+    if (!waitUntil(5000, Ctx.cond)) {
+        std.debug.print("\n[S2-order] post-attach reconnect resync did not reconcile: mutated={} spawn={d} streams={d} offline={} q={d}\n", .{
+            probe.mutated.load(.acquire), worker.spawnAttempts(), worker.streamsConnected(), worker.summary().offline, worker.summary().queue_len,
+        });
+        return error.PostAttachReconnectResyncMissing;
+    }
+
+    try std.testing.expect(probe.mutated_at_streams.load(.acquire) >= 3);
+
+    // Every full resync `ls` must run AFTER at least one stream has attached (never pre-spawn).
+    probe.probe_lock.acquire();
+    const ls_len = probe.ls_streams_len;
+    var min_ls_streams: u64 = std.math.maxInt(u64);
+    const first_ls_streams = if (ls_len > 0) probe.ls_streams_at_call[0] else 0;
+    for (probe.ls_streams_at_call[0..ls_len]) |v| {
+        if (v < min_ls_streams) min_ls_streams = v;
+    }
+    probe.probe_lock.release();
+
+    if (first_ls_streams == 0 or min_ls_streams == 0) {
+        std.debug.print("\n[S2-order] ls ran BEFORE stream attach: first={d} min={d} count={d}\n", .{ first_ls_streams, min_ls_streams, ls_len });
+        return error.ResyncRanBeforeStreamAttach;
+    }
+
+    var status_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("running", worker.copySandboxStatus(&status_buf));
+    try std.testing.expectEqual(@as(usize, 2), worker.summary().open_approvals);
+    try std.testing.expectEqual(@as(u64, 5), worker.baselineForHost("loghost.example.com"));
+
+    // Live event emitted right at attach must ALSO be delivered (no lost-event gap across resync).
+    var found_live = false;
+    for (0..8) |_| {
+        const ev = worker.popEvent() orelse break;
+        defer freeEvent(allocator, ev);
+        if (ev.host) |h| {
+            if (std.mem.eql(u8, h, "live-at-attach.example.com")) found_live = true;
+        }
+    }
+    if (!found_live) return error.LiveEventAtAttachLost;
+
+    sys.sleepMs(120);
+    try std.testing.expect(!worker.summary().offline);
+
+    worker.stopAndJoin();
+    try std.testing.expect(worker.hasStopped());
+}
+
+const LockCheckingAllocator = struct {
+    backing: Allocator,
+    lock_ptr: std.atomic.Value(?*SpinLock) = .init(null),
+    alloc_under_lock: std.atomic.Value(usize) = .init(0),
+    free_under_lock: std.atomic.Value(usize) = .init(0),
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LockCheckingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.lock_ptr.load(.acquire)) |l| {
+            if (l.locked.load(.acquire)) _ = self.alloc_under_lock.fetchAdd(1, .acq_rel);
+        }
+        return Allocator.rawAlloc(self.backing, len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LockCheckingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.lock_ptr.load(.acquire)) |l| {
+            if (l.locked.load(.acquire) and new_len > memory.len) _ = self.alloc_under_lock.fetchAdd(1, .acq_rel);
+        }
+        return Allocator.rawResize(self.backing, memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LockCheckingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.lock_ptr.load(.acquire)) |l| {
+            if (l.locked.load(.acquire) and new_len > memory.len) _ = self.alloc_under_lock.fetchAdd(1, .acq_rel);
+        }
+        return Allocator.rawRemap(self.backing, memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LockCheckingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.lock_ptr.load(.acquire)) |l| {
+            if (l.locked.load(.acquire)) _ = self.free_under_lock.fetchAdd(1, .acq_rel);
+        }
+        Allocator.rawFree(self.backing, memory, alignment, ret_addr);
+    }
+
+    const vtable = Allocator.VTable{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocator(self: *LockCheckingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+fn freeEventList(allocator: Allocator, items: []backend.Event) void {
+    for (items) |*ev| ev.deinit(allocator);
+}
+
+test "SBX-EVT-001.I3 Hub lock critical sections do zero heap allocations and zero frees" {
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    // @test(SBX-EVT-001.I5#514aac7d)
+    const allocator = std.testing.allocator;
+    var tracker = LockCheckingAllocator{ .backing = allocator };
+
+    var hub = try Hub.init(tracker.allocator(), "claude-demo");
+    defer hub.deinit();
+    tracker.lock_ptr.store(&hub.lock, .release);
+
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[{\"id\":\"apr-1\",\"title\":\"Allow net\",\"detail\":\"d1\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"o1\",\"label\":\"Once\"},{\"id\":\"o2\",\"label\":\"Persist\"}]},{\"id\":\"apr-2\",\"title\":\"Mount\",\"sandbox_name\":\"claude-demo\",\"options\":[]}]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"a.example.com\",\"count\":4},{\"host\":\"b.example.com\",\"count\":2}]}",
+    });
+
+    // Seed initial baselines and approvals outside lock.
+    var cause: ?resync.OfflineCause = null;
+    var snap = try resync.fetchSnapshot(allocator, fake.asBackend(), "claude-demo", &cause);
+    hub.lock.acquire();
+    var retired = hub.state.applySnapshot(.startup, &snap);
+    hub.lock.release();
+    retired.deinit(allocator);
+    snap.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), tracker.alloc_under_lock.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), tracker.free_under_lock.load(.acquire));
+
+    // Live blocked events on existing AND brand-new hosts (forces baseline map growth).
+    try hub.feedChunk("{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"a.example.com\"}}\n");
+    try hub.feedChunk("{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"a.example.com\"}}\n");
+    for (0..40) |i| {
+        var buf: [200]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "{{\"id\":\"ev-{d}\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{{\"host\":\"brand-new-{d}.example.com\"}}}}\n", .{ i, i });
+        try hub.feedChunk(line);
+    }
+    try hub.feedChunk("{\"type\":\"approval.opened\",\"sandbox_name\":\"claude-demo\",\"data\":{\"message\":\"open\"}}\n");
+
+    const cloned_ap = try hub.cloneApprovals(allocator);
+    defer backend.freeItems(backend.ApprovalRequest, allocator, cloned_ap);
+    try std.testing.expectEqual(@as(usize, 2), cloned_ap.len);
+    try std.testing.expectEqual(@as(usize, 2), cloned_ap[0].options.len);
+
+    const cloned_nl = try hub.cloneNetworkLog(allocator);
+    defer backend.freeItems(backend.NetworkLogEntry, allocator, cloned_nl);
+    try std.testing.expectEqual(@as(usize, 2), cloned_nl.len);
+
+    try std.testing.expectEqual(@as(u64, 6), hub.baselineForHost("a.example.com"));
+    for (0..40) |i| {
+        var host_buf: [64]u8 = undefined;
+        const host = try std.fmt.bufPrint(&host_buf, "brand-new-{d}.example.com", .{i});
+        try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost(host));
+    }
+
+    // Queue overflow (>256 entries) evicts oldest non-approval events: evicted frees MUST be outside lock too.
+    for (0..300) |i| {
+        var line_buf: [200]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{{\"id\":\"ov-{d}\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{{\"host\":\"ov-host-{d}.example.com\"}}}}\n", .{ i, i });
+        try hub.feedChunk(line);
+    }
+    try std.testing.expectEqual(@as(usize, 256), hub.summary().queue_len);
+
+    const seq_allocs_locked = tracker.alloc_under_lock.load(.acquire);
+    const seq_frees_locked = tracker.free_under_lock.load(.acquire);
+    if (seq_allocs_locked != 0 or seq_frees_locked != 0) {
+        std.debug.print("\n[lock-alloc] sequential: detected {d} allocs and {d} frees while current thread holds Hub.lock\n", .{ seq_allocs_locked, seq_frees_locked });
+        return error.HeapOperationUnderSpinLock;
+    }
+
+    // Drain events so concurrent stress starts from a clean bounded queue (outside lock frees).
+    {
+        var batch: [256]backend.Event = undefined;
+        var n = hub.drainEvents(&batch);
+        while (n > 0) {
+            freeEventList(allocator, batch[0..n]);
+            n = hub.drainEvents(&batch);
+        }
+    }
+
+    // Concurrent stress phase: clear single-thread checker pointer (global spinlock `locked` flag
+    // reflects OTHER threads' critical sections too) and stress RC lifetimes with leak-checked allocator.
+    tracker.lock_ptr.store(null, .release);
+
+    // Concurrent snapshot swaps vs clone-out and live ingestion (RC lifetime stress).
+    const StressCtx = struct {
+        fn run(h: *Hub, be: backend.SbxBackend) void {
+            var i: usize = 0;
+            while (i < 40) : (i += 1) {
+                var c: ?resync.OfflineCause = null;
+                var s = resync.fetchSnapshot(std.testing.allocator, be, "claude-demo", &c) catch continue;
+                h.lock.acquire();
+                var r = h.state.applySnapshot(.overflow, &s);
+                h.lock.release();
+                r.deinit(std.testing.allocator);
+                s.deinit(std.testing.allocator);
+                sys.sleepMs(1);
+            }
+        }
+    };
+    var fake_ptr = &fake;
+    const t = try std.Thread.spawn(.{}, StressCtx.run, .{ &hub, fake_ptr.asBackend() });
+    for (0..80) |i| {
+        var host_buf: [64]u8 = undefined;
+        const host = try std.fmt.bufPrint(&host_buf, "stress-host-{d}.example.com", .{i % 12});
+        const ev = try cloneEvent(allocator, &backend.Event{
+            .event_type = @constCast("network.blocked"),
+            .sandbox_name = @constCast("claude-demo"),
+            .host = @constCast(host),
+        });
+        hub.ingestOwnedEvent(ev) catch |err| {
+            t.join();
+            return err;
+        };
+        const ca = try hub.cloneApprovals(allocator);
+        backend.freeItems(backend.ApprovalRequest, allocator, ca);
+        const cn = try hub.cloneNetworkLog(allocator);
+        backend.freeItems(backend.NetworkLogEntry, allocator, cn);
+    }
+    t.join();
+
+    // Re-enable sequential lock tracking AFTER worker thread joined and verify one more ingest+clone cycle.
+    tracker.lock_ptr.store(&hub.lock, .release);
+    {
+        const ev = try cloneEvent(allocator, &backend.Event{
+            .event_type = @constCast("network.blocked"),
+            .sandbox_name = @constCast("claude-demo"),
+            .host = @constCast("post-join-new-host.example.com"),
+        });
+        try hub.ingestOwnedEvent(ev);
+        const ca = try hub.cloneApprovals(allocator);
+        backend.freeItems(backend.ApprovalRequest, allocator, ca);
+        const cn = try hub.cloneNetworkLog(allocator);
+        backend.freeItems(backend.NetworkLogEntry, allocator, cn);
+    }
+    tracker.lock_ptr.store(null, .release);
+
+    const allocs_locked = tracker.alloc_under_lock.load(.acquire);
+    const frees_locked = tracker.free_under_lock.load(.acquire);
+    if (allocs_locked != 0 or frees_locked != 0) {
+        std.debug.print("\n[lock-alloc] detected {d} allocs and {d} frees while Hub.lock held\n", .{ allocs_locked, frees_locked });
+        return error.HeapOperationUnderSpinLock;
+    }
+
+    // Drain and free queued events so nothing leaks.
+    var batch: [256]backend.Event = undefined;
+    var n = hub.drainEvents(&batch);
+    while (n > 0) {
+        freeEventList(allocator, batch[0..n]);
+        n = hub.drainEvents(&batch);
+    }
+}
+
+test "SBX-EVT-001.I4 sleepInterruptible ignores stale self-pipe bytes until deadline and stops fast" {
+    // @test(SBX-EVT-001.I4#c463c104)
+    const allocator = std.testing.allocator;
+    var fake = fake_backend.FakeSbxBackend.init(.{});
+    var wake_fds: [2]posix.fd_t = undefined;
+    try std.testing.expect(sys.createPipe(&wake_fds));
+    defer {
+        sys.closeFd(wake_fds[0]);
+        sys.closeFd(wake_fds[1]);
+    }
+
+    const prog = try allocator.dupe(u8, "unused-test-sbx");
+    defer allocator.free(prog);
+
+    var w = EventWorker{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .backend = fake.asBackend(),
+        .program = prog,
+        .stream_mode = .posix_child,
+        .initial_backoff_ms = 80,
+        .max_backoff_ms = 400,
+        .terminate_timeout_ms = 200,
+        .hub = try Hub.init(allocator, "claude-demo"),
+        .wake_fds = wake_fds,
+    };
+    defer w.hub.deinit();
+
+    // Pre-existing stale wake bytes must be drained and ignored.
+    for (0..8) |_| sys.writeByte(wake_fds[1], 1);
+    var t0 = sys.monotonicMs();
+    w.sleepInterruptible(120);
+    const first_sleep_ms = sys.monotonicMs() -| t0;
+    if (first_sleep_ms < 115) {
+        std.debug.print("\n[backoff-wake] stale wake bytes collapsed 120ms sleep to {d}ms\n", .{first_sleep_ms});
+        return error.BackoffCollapsedByStaleWake;
+    }
+
+    // Bytes arriving DURING backoff must not collapse it either.
+    const Writer = struct {
+        fn run(fd: posix.fd_t) void {
+            sys.sleepMs(25);
+            for (0..4) |_| sys.writeByte(fd, 1);
+        }
+    };
+    const wt = try std.Thread.spawn(.{}, Writer.run, .{wake_fds[1]});
+    t0 = sys.monotonicMs();
+    w.sleepInterruptible(160);
+    wt.join();
+    const second_sleep_ms = sys.monotonicMs() -| t0;
+    if (second_sleep_ms < 150) {
+        std.debug.print("\n[backoff-wake] concurrent wake bytes collapsed 160ms sleep to {d}ms\n", .{second_sleep_ms});
+        return error.BackoffCollapsedByConcurrentWake;
+    }
+
+    // stop_requested must interrupt promptly.
+    const Stopper = struct {
+        fn run(worker: *EventWorker) void {
+            sys.sleepMs(20);
+            worker.stop();
+        }
+    };
+    const st = try std.Thread.spawn(.{}, Stopper.run, .{&w});
+    t0 = sys.monotonicMs();
+    w.sleepInterruptible(3000);
+    st.join();
+    const stop_sleep_ms = sys.monotonicMs() -| t0;
+    if (stop_sleep_ms >= 500) return error.StopDidNotInterruptBackoff;
+}
+
+test "SBX-EVT-001.I4 child emitting approval.opened before non-zero exit still sleeps escalating backoff" {
+    // @test(SBX-EVT-001.I4#c463c104)
+    // @integration(SBX-EVT-001.I4#c463c104)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body =
+        \\print "{\"type\":\"approval.opened\",\"sandbox_name\":\"claude-demo\",\"data\":{\"message\":\"just-before-exit\"}}\n";
+        \\close(STDOUT);
+        \\close(STDERR);
+        \\exit 7;
+    ;
+    const script = try writePerlScript(allocator, &tmp, body);
+    defer allocator.free(script);
+
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[]}",
+    });
+    var atomic_b = AtomicBackend{ .fake = &fake };
+
+    const t0 = sys.monotonicMs();
+    const worker = try EventWorker.start(allocator, atomic_b.asBackend(), .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .program = script,
+        .initial_backoff_ms = 80,
+        .max_backoff_ms = 400,
+    });
+    defer worker.deinit();
+
+    const Ctx = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            return w.spawnAttempts() >= 4;
+        }
+    };
+    Ctx.w = worker;
+    try std.testing.expect(waitUntil(8000, Ctx.cond));
+    const elapsed_to_4th = sys.monotonicMs() -| t0;
+
+    // Expected backoff sleeps before attempts 2, 3, 4: 80 + 160 + 320 = 560 ms.
+    if (elapsed_to_4th < 500) {
+        std.debug.print("\n[backoff] reached attempt 4 in {d}ms (< 500ms; expected >= 560ms of backoff sleeps)\n", .{elapsed_to_4th});
+        return error.StaleWakeupCollapsedBackoff;
+    }
+    try std.testing.expect(worker.maxBackoffObserved() >= 160);
+    try std.testing.expect(worker.maxBackoffObserved() <= 400);
+
+    const ts = sys.monotonicMs();
+    worker.stopAndJoin();
+    try std.testing.expect(sys.monotonicMs() -| ts < 500);
+    try std.testing.expect(worker.hasStopped());
+}
+
+test "SBX-EVT-001.I1 LineFramer.reset clears partial bytes and discard mode without emitting" {
+    // @test(SBX-EVT-001.I1#169a39e5)
+    var framer = LineFramer{};
+    // Partial line followed by reset -> next line unaffected.
+    const partial = "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"stale";
+    for (partial) |b| try std.testing.expect(framer.feedByte(b) == null);
+    try std.testing.expect(framer.len > 0);
+    framer.reset();
+    try std.testing.expectEqual(@as(usize, 0), framer.len);
+    try std.testing.expect(!framer.discarding);
+
+    const clean_body = "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"clean1.example.com\"}}";
+    const clean_line = clean_body ++ "\n";
+    var got_line: ?[]const u8 = null;
+    for (clean_line) |b| {
+        if (framer.feedByte(b)) |r| got_line = r.line;
+    }
+    try std.testing.expect(got_line != null);
+    try std.testing.expectEqualStrings(clean_body, got_line.?);
+
+    // Unterminated oversized line sets discarding=true -> reset clears it without spurious .oversized.
+    for (0..max_line_bytes + 128) |_| try std.testing.expect(framer.feedByte('x') == null);
+    try std.testing.expect(framer.discarding);
+    framer.reset();
+    try std.testing.expect(!framer.discarding);
+    try std.testing.expectEqual(@as(usize, 0), framer.len);
+
+    got_line = null;
+    for (clean_line) |b| {
+        if (framer.feedByte(b)) |r| switch (r) {
+            .line => |l| got_line = l,
+            .oversized => return error.SpuriousOversizedAfterReset,
+        };
+    }
+    try std.testing.expect(got_line != null);
+    try std.testing.expectEqualStrings(clean_body, got_line.?);
+}
+
+test "SBX-EVT-001.I1 runPosixSession resets framer state so partial or oversized session never corrupts next stream" {
+    // @test(SBX-EVT-001.I1#169a39e5)
+    // @integration(SBX-EVT-001.I1#169a39e5)
+    const allocator = std.testing.allocator;
+
+    // Case A: stale partial line bytes in framer before new runPosixSession.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const script = try writePerlScript(allocator, &tmp,
+            \\print "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"fresh-after-partial.example.com\"}}\n";
+            \\exit 0;
+        );
+        defer allocator.free(script);
+
+        var fake = fake_backend.FakeSbxBackend.init(.{
+            .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+            .approvals_json = "[]",
+            .policy_log_json = "{\"blocked\":[]}",
+        });
+        const prog = try allocator.dupe(u8, script);
+        defer allocator.free(prog);
+
+        var w = EventWorker{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .backend = fake.asBackend(),
+            .program = prog,
+            .stream_mode = .posix_child,
+            .initial_backoff_ms = 40,
+            .max_backoff_ms = 120,
+            .terminate_timeout_ms = 500,
+            .hub = try Hub.init(allocator, "claude-demo"),
+        };
+        defer w.hub.deinit();
+
+        try w.hub.feedChunk("{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"stale-fragment");
+        try std.testing.expect(w.hub.framer.len > 0);
+
+        w.runPosixSession();
+
+        const s = w.hub.summary();
+        if (s.queue_len != 1 or s.malformed_count != 0) {
+            std.debug.print("\n[framer-reset-A] stale partial line leaked into new session: queue={d} malformed={d}\n", .{ s.queue_len, s.malformed_count });
+            return error.StalePartialLineLeakedAcrossSession;
+        }
+        const ev = w.hub.popEvent() orelse return error.MissingExpectedEvent;
+        defer freeEvent(allocator, ev);
+        try std.testing.expectEqualStrings("fresh-after-partial.example.com", ev.host.?);
+    }
+
+    // Case B: unterminated oversized line leaves discarding=true before new runPosixSession.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const script = try writePerlScript(allocator, &tmp,
+            \\print "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"fresh-after-oversized.example.com\"}}\n";
+            \\exit 0;
+        );
+        defer allocator.free(script);
+
+        var fake = fake_backend.FakeSbxBackend.init(.{
+            .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+            .approvals_json = "[]",
+            .policy_log_json = "{\"blocked\":[]}",
+        });
+        const prog = try allocator.dupe(u8, script);
+        defer allocator.free(prog);
+
+        var w = EventWorker{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .backend = fake.asBackend(),
+            .program = prog,
+            .stream_mode = .posix_child,
+            .initial_backoff_ms = 40,
+            .max_backoff_ms = 120,
+            .terminate_timeout_ms = 500,
+            .hub = try Hub.init(allocator, "claude-demo"),
+        };
+        defer w.hub.deinit();
+
+        const oversize = try makePaddedEventLine(allocator, max_line_bytes + 64);
+        defer allocator.free(oversize);
+        try w.hub.feedChunk(oversize); // NO trailing newline -> framer.discarding == true!
+        try std.testing.expect(w.hub.framer.discarding);
+
+        w.runPosixSession();
+
+        const s = w.hub.summary();
+        if (s.queue_len != 1 or s.malformed_count != 0) {
+            std.debug.print("\n[framer-reset-B] discarding=true leaked into new session: queue={d} malformed={d}\n", .{ s.queue_len, s.malformed_count });
+            return error.OversizedDiscardLeakedAcrossSession;
+        }
+        const ev = w.hub.popEvent() orelse return error.MissingExpectedEvent;
+        defer freeEvent(allocator, ev);
+        try std.testing.expectEqualStrings("fresh-after-oversized.example.com", ev.host.?);
+    }
+}
+
+test "SBX-EVT-001.I3 CoW baselines and RC snapshot swaps pass checkAllAllocationFailures without leaks" {
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    // @test(SBX-EVT-001.I1#169a39e5)
+    const allocator = std.testing.allocator;
+
+    // Prebuild rich source snapshot with std.testing.allocator OUTSIDE failing-allocator closure.
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[{\"id\":\"apr-1\",\"title\":\"Allow net\",\"detail\":\"d1\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"o1\",\"label\":\"Once\"},{\"id\":\"o2\",\"label\":\"Persist\"}]}]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"a.example.com\",\"count\":4},{\"host\":\"b.example.com\",\"count\":2}]}",
+    });
+    var cause: ?resync.OfflineCause = null;
+    var base_snap = try resync.fetchSnapshot(allocator, fake.asBackend(), "claude-demo", &cause);
+    defer base_snap.deinit(allocator);
+
+    const Impl = struct {
+        fn run(a: Allocator, src: *const resync.Snapshot) !void {
+            var hub = try Hub.init(a, "claude-demo");
+            defer hub.deinit();
+
+            // Snapshot clone allocates boxes on `a`; applySnapshot swaps under lock with zero alloc;
+            // retired snapshots released outside lock with matching `a`.
+            var snap_copy = try src.clone(a);
+            defer snap_copy.deinit(a);
+
+            hub.lock.acquire();
+            var retired = hub.state.applySnapshot(.startup, &snap_copy);
+            hub.lock.release();
+            retired.deinit(a);
+
+            // Ingest live events: new hosts trigger CoW baseline box staging (allocates on `a` outside
+            // lock), `a.example.com` hits existing host fast path. On OOM lock must not be held.
+            hub.feedChunk(
+                "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"live-new-1.example.com\"}}\n" ++
+                    "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"a.example.com\"}}\n" ++
+                    "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"live-new-2.example.com\"}}\n" ++
+                    "{\"type\":\"approval.opened\",\"sandbox_name\":\"claude-demo\",\"data\":{\"message\":\"m\"}}\n",
+            ) catch |err| {
+                const s = hub.summary();
+                if (s.queue_len > 256) return error.QueueOverCapacity;
+                return err;
+            };
+
+            // Deep clone-out outside lock on `a` (caller frees on `a`).
+            const ca = try hub.cloneApprovals(a);
+            defer backend.freeItems(backend.ApprovalRequest, a, ca);
+            const cn = try hub.cloneNetworkLog(a);
+            defer backend.freeItems(backend.NetworkLogEntry, a, cn);
+
+            // Approvals-only refresh: cloneApprovals returns an owned `a` slice; stageApprovalsBox
+            // consumes it on BOTH success and OOM (so no local errdefer here).
+            const owned_items = try hub.state.cloneApprovals(a);
+            const new_ap_box = try hub.state.stageApprovalsBox(owned_items);
+            hub.lock.acquire();
+            var retired_ap = hub.state.applyApprovalsOnly(new_ap_box);
+            hub.lock.release();
+            retired_ap.deinit(a);
+
+            // Recreation reset swaps to pre-allocated empty boxes (zero alloc under lock).
+            hub.lock.acquire();
+            var retired_rec = hub.state.resetForRecreation();
+            hub.lock.release();
+            retired_rec.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Impl.run, .{&base_snap});
 }
