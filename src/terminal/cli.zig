@@ -12,19 +12,18 @@ const shell_init = @import("shell_init.zig");
 /// Supported shell type re-exported from `shell_init` (`bash`, `zsh`, `fish`).
 pub const Shell = shell_init.Shell;
 
-/// Supported code agents (`claude` or `opencode`).
-pub const Agent = enum {
-    claude,
-    opencode,
-
-    /// Literal CLI and YAML name of the agent.
-    pub fn literal(self: Agent) []const u8 {
-        return switch (self) {
-            .claude => "claude",
-            .opencode => "opencode",
-        };
+/// Validates an open-ended agent identifier for `perithek run`: 1 to 63 ASCII
+/// bytes starting with an ASCII alphanumeric and continuing with ASCII
+/// alphanumerics, periods, underscores, or hyphens.
+/// @implements(TRM-CLI-001.I1#6a3c97dd)
+pub fn validateAgentName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 63) return false;
+    if (!std.ascii.isAlphanumeric(name[0])) return false;
+    for (name[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-')) return false;
     }
-};
+    return true;
+}
 
 /// Options for `perithek init <shell> [--no-wrappers]`.
 pub const InitCommand = struct {
@@ -34,7 +33,7 @@ pub const InitCommand = struct {
 
 /// Parsed interactive agent invocation parameters.
 pub const RunCommand = struct {
-    agent: Agent,
+    agent: ?[]const u8 = null,
     cli_name: ?[]const u8 = null,
     folders: []const []const u8 = &.{},
     agent_args: []const []const u8 = &.{},
@@ -56,6 +55,8 @@ pub const ParseError = error{
     UnknownCommand,
     UnknownFlag,
     MissingNameValue,
+    MissingAgentValue,
+    InvalidAgentName,
     MissingShell,
     InvalidShell,
     UnsupportedShellFlag,
@@ -75,19 +76,17 @@ pub const Parsed = struct {
 
 /// CLI help text printed to stdout for `--help` / `-h`.
 pub const help_text =
-    \\Usage: perithek <claude|opencode> [--name <name>] [folder...] [-- <agent_args...>]
+    \\Usage: perithek run [-a|--agent <agent>] [--name <name>] [folder...] [-- <agent_args...>]
     \\       perithek init <bash|zsh|fish> [--no-wrappers]
     \\       perithek completion <bash|zsh|fish>
     \\
-    \\Agents:
-    \\  claude      Run Claude Code inside the sandbox environment
-    \\  opencode    Run OpenCode inside the sandbox environment
-    \\
     \\Flags:
-    \\  --name <name>   Override the sandbox name
-    \\  -h, --help      Print this help and exit 0 (before "--")
-    \\  --version       Print version and exit 0 (before "--")
+    \\  -a, --agent <agent>  Agent to launch inside the sandbox environment
+    \\  --name <name>        Override the sandbox name
+    \\  -h, --help           Print this help and exit 0 (before "--")
+    \\  --version            Print version and exit 0 (before "--")
     \\
+    \\Agent names are 1-63 ASCII bytes matching [a-zA-Z0-9][a-zA-Z0-9._-]*.
     \\Folder mounts use HOST[:TARGET][:ro]; plain "." is the primary workspace.
     \\Arguments after "--" pass verbatim after "--" to sbx env run.
     \\
@@ -95,21 +94,21 @@ pub const help_text =
 
 /// CLI usage text printed to stderr on E2 usage errors.
 pub const usage_text =
-    \\Usage: perithek <claude|opencode> [--name <name>] [folder...] [-- <agent_args...>]
+    \\Usage: perithek run [-a|--agent <agent>] [--name <name>] [folder...] [-- <agent_args...>]
     \\       perithek init <bash|zsh|fish> [--no-wrappers]
     \\       perithek completion <bash|zsh|fish>
     \\
-    \\Agents: claude opencode
     \\Supported shells: bash zsh fish
     \\
 ;
 
 /// Parses CLI arguments excluding `argv[0]`.
-/// @implements(TRM-CLI-001#e98c9f22)
-/// @implements(TRM-CLI-001.I1#ea63940d)
+/// @implements(TRM-CLI-001#a74776e1)
+/// @implements(TRM-CLI-001.I1#6a3c97dd)
 /// @implements(TRM-CLI-001.I5#83ec6157)
 /// @implements(TRM-CLI-001.I6#da9e4326)
-/// @implements(TRM-CLI-001.E2#7c8c3592)
+/// @implements(TRM-CLI-001.E2#9cf8712b)
+/// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!Parsed {
     // Flags --help/-h and --version only act before the first "--" separator.
@@ -144,21 +143,15 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!
         return error.ExtraShellArg;
     }
 
-    const agent: Agent = if (std.mem.eql(u8, first, "claude"))
-        .claude
-    else if (std.mem.eql(u8, first, "opencode"))
-        .opencode
-    else if (std.mem.eql(u8, first, "--"))
-        return error.MissingCommand
-    else if (first.len > 0 and first[0] == '-')
-        return error.UnknownFlag
-    else
-        return error.UnknownCommand;
+    if (std.mem.eql(u8, first, "--")) return error.MissingCommand;
+    if (first.len > 0 and first[0] == '-') return error.UnknownFlag;
+    if (!std.mem.eql(u8, first, "run")) return error.UnknownCommand;
 
     var folders: std.ArrayList([]const u8) = .empty;
     errdefer folders.deinit(allocator);
 
     var cli_name: ?[]const u8 = null;
+    var cli_agent: ?[]const u8 = null;
     var agent_args: []const []const u8 = &.{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -175,6 +168,15 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, tok, "-a") or std.mem.eql(u8, tok, "--agent")) {
+            if (i + 1 >= args.len) return error.MissingAgentValue;
+            const val = args[i + 1];
+            if (val.len == 0 or val[0] == '-') return error.MissingAgentValue;
+            if (!validateAgentName(val)) return error.InvalidAgentName;
+            cli_agent = val;
+            i += 1;
+            continue;
+        }
         if (tok.len > 0 and tok[0] == '-') return error.UnknownFlag;
         try folders.append(allocator, tok);
     }
@@ -183,7 +185,7 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!
         folders.deinit(allocator);
         return .{
             .command = .{ .run = .{
-                .agent = agent,
+                .agent = cli_agent,
                 .cli_name = cli_name,
                 .folders = &.{},
                 .agent_args = agent_args,
@@ -194,7 +196,7 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!
     const owned = try folders.toOwnedSlice(allocator);
     return .{
         .command = .{ .run = .{
-            .agent = agent,
+            .agent = cli_agent,
             .cli_name = cli_name,
             .folders = owned,
             .agent_args = agent_args,
@@ -403,7 +405,7 @@ pub const EnvSnapshot = struct {
 /// Request for the YAML store to atomically create/merge local `sbxenv.yaml`.
 pub const WriteLocalRequest = struct {
     local_path: []const u8 = "./sbxenv.yaml",
-    agent: Agent,
+    agent: []const u8,
     cli_name: ?[]const u8 = null,
     derived_name: []const u8,
     additional_workspaces: []const WorkspaceMount,
@@ -503,7 +505,7 @@ const default_env_store_vtable = EnvStore.VTable{
 };
 
 /// Explicit domain error set for environment preparation before sandbox launch.
-/// Typed preparation error set covering folder, name, store, and sandbox checks.
+/// Typed preparation error set covering folder, name, agent, store, and sandbox checks.
 pub const PrepareError = error{
     OutOfMemory,
     InvalidFolderSyntax,
@@ -511,7 +513,9 @@ pub const PrepareError = error{
     InvalidTargetPath,
     FolderNotFound,
     InvalidSandboxName,
-    AgentMismatch,
+    MissingAgent,
+    InvalidAgentName,
+    OverlayCreateFailed,
     PresentSandboxFolderMismatch,
     SandboxCheckFailed,
     StoreReadFailed,
@@ -528,17 +532,104 @@ pub const PrepareOptions = struct {
     command: RunCommand,
     workdir_basename: []const u8,
     templates_dir: ?[]const u8 = null,
+    temp_dir: ?[]const u8 = null,
     store: EnvStore,
     backend: ?sandbox.backend.SbxBackend = null,
     stderr_fd: ?c_int = null,
 };
 
-/// Prepared launch context; owns `snapshot` backing `env_paths` and `sbxenv_name`.
+fn unlinkPath(path: []const u8) void {
+    if (path.len == 0 or path.len >= std.fs.max_path_bytes) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const z: [:0]const u8 = buf[0..path.len :0];
+    _ = std.c.unlink(z.ptr);
+}
+
+var overlay_counter: std.atomic.Value(u64) = .init(0);
+
+fn createOverlayFile(
+    allocator: std.mem.Allocator,
+    temp_dir: []const u8,
+    agent: []const u8,
+) PrepareError![]u8 {
+    const trimmed = std.mem.trimEnd(u8, temp_dir, "/");
+    const base = if (trimmed.len == 0) "/" else trimmed;
+    const content = std.fmt.allocPrint(
+        allocator,
+        "schemaVersion: \"1\"\nagent: {s}\n",
+        .{agent},
+    ) catch return error.OutOfMemory;
+    defer allocator.free(content);
+
+    const pid = std.c.getpid();
+    var attempts: usize = 0;
+    while (attempts < 100) : (attempts += 1) {
+        const counter = overlay_counter.fetchAdd(1, .monotonic);
+        const path = if (std.mem.eql(u8, base, "/"))
+            std.fmt.allocPrint(allocator, "/perithek-agent-{d}-{d}.yaml", .{ pid, counter }) catch return error.OutOfMemory
+        else
+            std.fmt.allocPrint(allocator, "{s}/perithek-agent-{d}-{d}.yaml", .{ base, pid, counter }) catch return error.OutOfMemory;
+        errdefer allocator.free(path);
+        security.input.validateHostPath(path) catch return error.OverlayCreateFailed;
+
+        if (path.len >= std.fs.max_path_bytes) return error.OverlayCreateFailed;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const path_z: [:0]const u8 = path_buf[0..path.len :0];
+        const flags = std.c.O{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .CLOEXEC = true,
+        };
+        const fd = std.c.open(path_z.ptr, flags, @as(std.c.mode_t, 0o600));
+        if (fd < 0) {
+            const err = std.posix.errno(fd);
+            if (err == .EXIST) {
+                allocator.free(path);
+                continue;
+            }
+            return error.OverlayCreateFailed;
+        }
+        var off: usize = 0;
+        var write_ok = true;
+        while (off < content.len) {
+            const rc = std.c.write(fd, content[off..].ptr, content.len - off);
+            if (rc > 0) {
+                off += @intCast(rc);
+                continue;
+            }
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            write_ok = false;
+            break;
+        }
+        _ = std.c.close(fd);
+        if (!write_ok) {
+            unlinkPath(path);
+            return error.OverlayCreateFailed;
+        }
+        return path;
+    }
+    return error.OverlayCreateFailed;
+}
+
+/// Prepared launch context; owns `snapshot` backing `env_paths` and `sbxenv_name`,
+/// plus `resolved_agent` and any temporary overlay YAML file.
 pub const LaunchPlan = struct {
     snapshot: EnvSnapshot,
     resolved_name: sandbox.naming.ResolvedName,
+    resolved_agent: []u8,
+    overlay_path: ?[]u8 = null,
 
     pub fn deinit(self: *LaunchPlan, allocator: std.mem.Allocator) void {
+        if (self.overlay_path) |path| {
+            unlinkPath(path);
+            allocator.free(path);
+        }
+        allocator.free(self.resolved_agent);
         self.snapshot.deinit(allocator);
         self.* = undefined;
     }
@@ -553,7 +644,7 @@ pub const LaunchPlan = struct {
             .env_paths = self.snapshot.env_paths,
             .cli_name = command.cli_name,
             .sbxenv_name = self.snapshot.name,
-            .agent = command.agent.literal(),
+            .agent = self.resolved_agent,
             .workdir_basename = workdir_basename,
             .agent_args = command.agent_args,
             .vm_shell = vm_shell,
@@ -609,13 +700,16 @@ fn readMergedOrDiag(
 }
 
 /// Validates CLI folders, resolves local sbxenv via `EnvStore`, checks sandbox
-/// absence via `SbxBackend` before atomic writes, and resolves `--name` policy.
-/// @implements(TRM-CLI-001#e98c9f22)
+/// absence via `SbxBackend` before atomic writes, resolves agent/name policy, and
+/// writes a temporary agent overlay YAML when the CLI agent overrides sbxenv.
+/// @implements(TRM-CLI-001#a74776e1)
 /// @implements(TRM-CLI-001.I4#aead4a1d)
 /// @implements(TRM-CLI-001.I5#83ec6157)
 /// @implements(TRM-CLI-001.I6#da9e4326)
-/// @implements(TRM-CLI-001.S2#2495fc8a)
-/// @implements(TRM-CLI-001.E3#d6f3af60)
+/// @implements(TRM-CLI-001.I7#202fadd4)
+/// @implements(TRM-CLI-001.S2#64d3b426)
+/// @implements(TRM-CLI-001.S3#8e558ee6)
+/// @implements(TRM-CLI-001.E3#933c7621)
 /// @implements(TRM-CLI-001.E4#0cd5fed0)
 pub fn prepareEnvironment(
     allocator: std.mem.Allocator,
@@ -640,18 +734,40 @@ pub fn prepareEnvironment(
     var snapshot = try readMergedOrDiag(options.store, options, allocator);
     errdefer snapshot.deinit(allocator);
 
-    if (snapshot.agent) |declared_agent| {
-        if (declared_agent.len > 0 and !std.mem.eql(u8, declared_agent, options.command.agent.literal())) {
-            writeDiag(options.stderr_fd, "perithek: agent mismatch between CLI argument and merged sbxenv agent\n");
-            return error.AgentMismatch;
+    const resolved_source: []const u8 = blk: {
+        if (options.command.agent) |raw_agent| {
+            if (!validateAgentName(raw_agent)) {
+                writeDiag(options.stderr_fd, "perithek: invalid agent identifier; pass a valid --agent <name>\n");
+                return error.InvalidAgentName;
+            }
+            break :blk raw_agent;
         }
-    }
+        if (!snapshot.local_exists) {
+            writeDiag(options.stderr_fd, "perithek: no local sbxenv.yaml agent configured; pass --agent <name> or set agent: in ./sbxenv.yaml\n");
+            return error.MissingAgent;
+        }
+        const declared = snapshot.agent orelse {
+            writeDiag(options.stderr_fd, "perithek: no agent configured; pass --agent <name> or set agent: in ./sbxenv.yaml\n");
+            return error.MissingAgent;
+        };
+        if (!validateAgentName(declared)) {
+            writeDiag(options.stderr_fd, "perithek: invalid agent in sbxenv.yaml; pass --agent <name> or set a valid agent: in ./sbxenv.yaml\n");
+            return error.MissingAgent;
+        }
+        break :blk declared;
+    };
+    const need_overlay = if (options.command.agent) |raw_agent|
+        (if (snapshot.agent) |declared| !std.mem.eql(u8, declared, raw_agent) else true)
+    else
+        false;
+    const resolved_agent = allocator.dupe(u8, resolved_source) catch return error.OutOfMemory;
+    errdefer allocator.free(resolved_agent);
 
     const yaml_name: ?[]const u8 = if (snapshot.name) |n| (if (n.len > 0) n else null) else null;
     const resolved_name = sandbox.naming.resolve(.{
         .cli_name = options.command.cli_name,
         .sbxenv_name = yaml_name,
-        .agent = options.command.agent.literal(),
+        .agent = resolved_agent,
         .workdir_basename = options.workdir_basename,
     }) catch {
         writeDiag(options.stderr_fd, "perithek: sandbox name validation failed\n");
@@ -729,7 +845,7 @@ pub fn prepareEnvironment(
 
         options.store.writeLocal(options.io, allocator, .{
             .local_path = options.local_path,
-            .agent = options.command.agent,
+            .agent = resolved_agent,
             .cli_name = options.command.cli_name,
             .derived_name = resolved_name.slice(),
             .additional_workspaces = missing_buf[0..missing_count],
@@ -748,7 +864,7 @@ pub fn prepareEnvironment(
     } else if (!snapshot.local_exists) {
         options.store.writeLocal(options.io, allocator, .{
             .local_path = options.local_path,
-            .agent = options.command.agent,
+            .agent = resolved_agent,
             .cli_name = options.command.cli_name,
             .derived_name = resolved_name.slice(),
             .additional_workspaces = &.{},
@@ -771,7 +887,38 @@ pub fn prepareEnvironment(
         return error.EnvPathsMissing;
     }
 
-    return .{ .snapshot = snapshot, .resolved_name = resolved_name };
+    var overlay_path: ?[]u8 = null;
+    errdefer if (overlay_path) |path| {
+        unlinkPath(path);
+        allocator.free(path);
+    };
+
+    if (need_overlay) {
+        const temp_dir = if (options.temp_dir) |td|
+            (if (td.len > 0) td else "/tmp")
+        else
+            "/tmp";
+        const overlay = try createOverlayFile(allocator, temp_dir, resolved_agent);
+        overlay_path = overlay;
+
+        const old_len = snapshot.env_paths.len;
+        const new_paths = allocator.alloc([]const u8, old_len + 1) catch return error.OutOfMemory;
+        for (snapshot.env_paths, 0..) |existing, i| new_paths[i] = existing;
+        const overlay_env_copy = allocator.dupe(u8, overlay) catch {
+            allocator.free(new_paths);
+            return error.OutOfMemory;
+        };
+        new_paths[old_len] = overlay_env_copy;
+        if (snapshot.env_paths.len > 0) allocator.free(snapshot.env_paths);
+        snapshot.env_paths = new_paths;
+    }
+
+    return .{
+        .snapshot = snapshot,
+        .resolved_name = resolved_name,
+        .resolved_agent = resolved_agent,
+        .overlay_path = overlay_path,
+    };
 }
 
 /// File descriptors used for host stdin, stdout, and stderr.
@@ -789,6 +936,22 @@ pub const SessionError = error{
     WriteFailed,
     OutOfMemory,
 };
+
+fn tcGetAttr(fd: c_int, term: *std.posix.termios) bool {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.tcgetattr(fd, term);
+        return std.os.linux.errno(rc) == .SUCCESS;
+    }
+    return std.c.tcgetattr(fd, term) == 0;
+}
+
+fn tcSetAttr(fd: c_int, action: std.posix.TCSA, term: *const std.posix.termios) bool {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.tcsetattr(fd, action, term);
+        return std.os.linux.errno(rc) == .SUCCESS;
+    }
+    return std.c.tcsetattr(fd, action, term) == 0;
+}
 
 /// Pure POSIX cfmakeraw-equivalent termios transformation for the host terminal.
 /// @implements(TRM-CLI-001.I2#a1fe7bf3)
@@ -851,14 +1014,14 @@ pub const TerminalSession = struct {
             return error.NotATty;
         }
         var saved: std.posix.termios = undefined;
-        if (std.c.tcgetattr(self.streams.stdin_fd, &saved) != 0) return error.TermiosGetFailed;
+        if (!tcGetAttr(self.streams.stdin_fd, &saved)) return error.TermiosGetFailed;
 
         const title_osc = security.display.buildOsc2Title(allocator, title_label) catch return error.OutOfMemory;
         defer allocator.free(title_osc);
 
         const raw = rawTermios(saved);
-        if (std.c.tcsetattr(self.streams.stdin_fd, .NOW, &raw) != 0) return error.TermiosSetFailed;
-        errdefer _ = std.c.tcsetattr(self.streams.stdin_fd, .NOW, &saved);
+        if (!tcSetAttr(self.streams.stdin_fd, .NOW, &raw)) return error.TermiosSetFailed;
+        errdefer _ = tcSetAttr(self.streams.stdin_fd, .NOW, &saved);
 
         try writeFdAll(self.streams.stdout_fd, enter_sequence);
         try writeFdAll(self.streams.stdout_fd, title_osc);
@@ -876,7 +1039,7 @@ pub const TerminalSession = struct {
         if (self.termios_restored) return;
         writeFdBestEffort(self.streams.stdout_fd, exit_sequence);
         if (self.has_saved_termios) {
-            _ = std.c.tcsetattr(self.streams.stdin_fd, .NOW, &self.original_termios);
+            _ = tcSetAttr(self.streams.stdin_fd, .NOW, &self.original_termios);
         }
         self.termios_restored = true;
         self.active = false;
@@ -1107,6 +1270,7 @@ pub const RunContext = struct {
     version: []const u8 = "0.1.0-dev",
     base_dir: std.Io.Dir = .cwd(),
     local_path: []const u8 = "./sbxenv.yaml",
+    temp_dir: ?[]const u8 = null,
     env_store: ?EnvStore = null,
     backend: ?sandbox.backend.SbxBackend = null,
     config_loader: ?ConfigLoader = null,
@@ -1135,7 +1299,7 @@ fn queryTermSize(fd: c_int, fallback_rows: u16, fallback_cols: u16) TermDims {
 
 /// @implements(TRM-CLI-001.I2#a1fe7bf3)
 /// @implements(TRM-CLI-001.I3#31d38aa2)
-/// @implements(TRM-CLI-001.S1#3aff6b06)
+/// @implements(TRM-CLI-001.S1#38793af6)
 fn runAgentSession(
     allocator: std.mem.Allocator,
     ctx: RunContext,
@@ -1145,7 +1309,7 @@ fn runAgentSession(
     vm_shell: []const u8,
 ) u8 {
     var session = TerminalSession.init(ctx.streams);
-    const title_label = std.fmt.allocPrint(allocator, "perithek · {s}", .{command.agent.literal()}) catch {
+    const title_label = std.fmt.allocPrint(allocator, "perithek · {s}", .{plan.resolved_agent}) catch {
         writeDiag(ctx.streams.stderr_fd, "perithek: out of memory preparing window title\n");
         return 1;
     };
@@ -1285,14 +1449,16 @@ fn runAgentSession(
 
 /// Runs perithek CLI for full `argv` (including `argv[0]`) and returns the exit
 /// code. Non-interactive subcommands dispatch before host config or local
-/// sbxenv load. Never terminates the process directly.
-/// @implements(TRM-CLI-001#e98c9f22)
-/// @implements(TRM-CLI-001.I1#ea63940d)
+/// sbxenv load; `init` with wrappers reads only host config agents. Never
+/// terminates the process directly.
+/// @implements(TRM-CLI-001#a74776e1)
+/// @implements(TRM-CLI-001.I1#6a3c97dd)
+/// @implements(TRM-CLI-001.I7#202fadd4)
 /// @implements(TRM-CLI-001.E1#ec1c2f04)
-/// @implements(TRM-CLI-001.E2#7c8c3592)
-/// @implements(TRM-CLI-001.E3#d6f3af60)
+/// @implements(TRM-CLI-001.E2#9cf8712b)
+/// @implements(TRM-CLI-001.E3#933c7621)
 /// @implements(TRM-CLI-001.E4#0cd5fed0)
-/// @implements(TRM-IN-001#f0625cb9)
+/// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []const u8) u8 {
     const args: []const []const u8 = if (argv.len > 0) argv[1..] else &.{};
@@ -1318,7 +1484,26 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
             return 0;
         },
         .init => |ic| {
-            writeFdBestEffort(ctx.streams.stdout_fd, shell_init.initScript(ic.shell, ic.wrappers));
+            if (!ic.wrappers) {
+                writeFdBestEffort(ctx.streams.stdout_fd, shell_init.completionScript(ic.shell));
+                return 0;
+            }
+            const loader: ConfigLoader = ctx.config_loader orelse config.config.load;
+            var cfg = loader(ctx.io, allocator, ctx.env) catch |err| {
+                writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to load host config: ");
+                writeFdBestEffort(ctx.streams.stderr_fd, @errorName(err));
+                writeFdBestEffort(ctx.streams.stderr_fd, "\n");
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            const script = shell_init.initScriptAlloc(allocator, ic.shell, true, cfg.agents) catch |err| {
+                writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to generate shell init script: ");
+                writeFdBestEffort(ctx.streams.stderr_fd, @errorName(err));
+                writeFdBestEffort(ctx.streams.stderr_fd, "\n");
+                return 1;
+            };
+            defer allocator.free(script);
+            writeFdBestEffort(ctx.streams.stdout_fd, script);
             return 0;
         },
         .completion => |shell| {
@@ -1354,6 +1539,18 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
             const backend = ctx.backend orelse cli_sbx.asBackend();
             const store = ctx.env_store orelse defaultEnvStore();
 
+            const temp_dir: ?[]const u8 = blk: {
+                if (ctx.temp_dir) |td| {
+                    if (td.len > 0) break :blk td;
+                }
+                if (ctx.env_map) |map| {
+                    if (map.get("TMPDIR")) |td| {
+                        if (td.len > 0) break :blk td;
+                    }
+                }
+                break :blk null;
+            };
+
             var plan = prepareEnvironment(allocator, .{
                 .io = ctx.io,
                 .base_dir = ctx.base_dir,
@@ -1361,6 +1558,7 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                 .command = command,
                 .workdir_basename = workdir_basename,
                 .templates_dir = cfg.templates_dir,
+                .temp_dir = temp_dir,
                 .store = store,
                 .backend = backend,
                 .stderr_fd = ctx.streams.stderr_fd,
@@ -1392,7 +1590,7 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
 }
 
 /// Process entry adapter used by `src/main.zig` with an optional TUI session runner hook.
-/// @implements(TRM-IN-001#f0625cb9)
+/// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn runFromInitWithRunner(init: std.process.Init, version: []const u8, session_runner: ?SessionRunner) u8 {
     const arena = init.arena.allocator();
@@ -1412,7 +1610,7 @@ pub fn runFromInitWithRunner(init: std.process.Init, version: []const u8, sessio
 }
 
 /// Process entry adapter used by `src/main.zig`.
-/// @implements(TRM-IN-001#f0625cb9)
+/// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn runFromInit(init: std.process.Init, version: []const u8) u8 {
     return runFromInitWithRunner(init, version, null);
@@ -1699,7 +1897,7 @@ const FakeEnvStore = struct {
         }
         if (!was_local) {
             self.local_exists = true;
-            self.setAgent(request.agent.literal());
+            self.setAgent(request.agent);
             if (self.write_sets_name) {
                 self.setName(request.cli_name orelse request.derived_name);
             }
@@ -1938,7 +2136,7 @@ const HostPty = struct {
             _ = std.c.close(slave);
         }
         var t: std.posix.termios = undefined;
-        if (std.c.tcgetattr(slave, &t) != 0) return error.TermiosGetFailed;
+        if (!tcGetAttr(slave, &t)) return error.TermiosGetFailed;
         t.lflag.ECHO = true;
         t.lflag.ICANON = true;
         t.lflag.ISIG = true;
@@ -1948,7 +2146,7 @@ const HostPty = struct {
         t.iflag.IXON = true;
         t.cflag.CSIZE = .CS8;
         t.cflag.PARENB = false;
-        if (std.c.tcsetattr(slave, .NOW, &t) != 0) return error.TermiosSetFailed;
+        if (!tcSetAttr(slave, .NOW, &t)) return error.TermiosSetFailed;
         if (!setNonblockFd(master)) return error.OpenPtyFailed;
         return .{ .master = master, .slave = slave };
     }
@@ -1960,9 +2158,9 @@ const HostPty = struct {
         self.slave = -1;
     }
 
-    fn termiosNow(self: *HostPty) std.posix.termios {
+    fn termiosNow(self: *HostPty) !std.posix.termios {
         var t: std.posix.termios = undefined;
-        std.debug.assert(std.c.tcgetattr(self.slave, &t) == 0);
+        if (!tcGetAttr(self.slave, &t)) return error.TermiosGetFailed;
         return t;
     }
 
@@ -2030,23 +2228,44 @@ fn expectArgvEquals(actual: []const []const u8, expected: []const []const u8) !v
 // Parser tests (TRM-CLI-001.I1, I5, I6, E2; TRM-CLI-002.I1, E1)
 // ---------------------------------------------------------------------------
 
-test "TRM-CLI-001.I1 parses claude and opencode and dispatches help/version before --" {
-    // @test(TRM-CLI-001.I1#ea63940d)
+test "TRM-CLI-001.I1 parses run with optional agents and dispatches help/version before --" {
+    // @test(TRM-CLI-001.I1#6a3c97dd)
     const allocator = std.testing.allocator;
 
-    for ([_]struct { text: []const u8, agent: Agent }{
-        .{ .text = "claude", .agent = .claude },
-        .{ .text = "opencode", .agent = .opencode },
+    var bare = try parse(allocator, &.{"run"});
+    defer bare.deinit(allocator);
+    switch (bare.command) {
+        .run => |r| {
+            try std.testing.expect(r.agent == null);
+            try std.testing.expect(r.cli_name == null);
+            try std.testing.expectEqual(@as(usize, 0), r.folders.len);
+            try std.testing.expectEqual(@as(usize, 0), r.agent_args.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    for ([_]struct { text: []const u8, agent: []const u8 }{
+        .{ .text = "claude", .agent = "claude" },
+        .{ .text = "opencode", .agent = "opencode" },
+        .{ .text = "vibe", .agent = "vibe" },
+        .{ .text = "pi", .agent = "pi" },
+        .{ .text = "gemini-2.5", .agent = "gemini-2.5" },
     }) |case| {
-        var p = try parse(allocator, &.{case.text});
+        var p = try parse(allocator, &.{ "run", "--agent", case.text });
         defer p.deinit(allocator);
         switch (p.command) {
             .run => |r| {
-                try std.testing.expectEqual(case.agent, r.agent);
+                try std.testing.expectEqualStrings(case.agent, r.agent.?);
                 try std.testing.expect(r.cli_name == null);
                 try std.testing.expectEqual(@as(usize, 0), r.folders.len);
                 try std.testing.expectEqual(@as(usize, 0), r.agent_args.len);
             },
+            else => return error.TestUnexpectedResult,
+        }
+        var ps = try parse(allocator, &.{ "run", "-a", case.text });
+        defer ps.deinit(allocator);
+        switch (ps.command) {
+            .run => |r| try std.testing.expectEqualStrings(case.agent, r.agent.?),
             else => return error.TestUnexpectedResult,
         }
     }
@@ -2060,15 +2279,15 @@ test "TRM-CLI-001.I1 parses claude and opencode and dispatches help/version befo
     defer v.deinit(allocator);
     try std.testing.expect(v.command == .version);
 
-    var ch = try parse(allocator, &.{ "claude", "--help", "--name" });
+    var ch = try parse(allocator, &.{ "run", "--agent", "claude", "--help", "--name" });
     defer ch.deinit(allocator);
     try std.testing.expect(ch.command == .help);
 
-    var cv = try parse(allocator, &.{ "opencode", "/tmp", "--version" });
+    var cv = try parse(allocator, &.{ "run", "--agent", "opencode", "/tmp", "--version" });
     defer cv.deinit(allocator);
     try std.testing.expect(cv.command == .version);
 
-    var after = try parse(allocator, &.{ "claude", "--", "--help", "--version", "-h" });
+    var after = try parse(allocator, &.{ "run", "--agent", "claude", "--", "--help", "--version", "-h" });
     defer after.deinit(allocator);
     switch (after.command) {
         .run => |r| {
@@ -2087,7 +2306,7 @@ const ReferenceOutcome = union(enum) {
     version,
     err: ParseError,
     run: struct {
-        agent: Agent,
+        agent: ?[]const u8,
         cli_name: ?[]const u8,
         folders: [8][]const u8,
         folder_count: usize,
@@ -2104,51 +2323,59 @@ fn referenceParse(args: []const []const u8) ReferenceOutcome {
     if (args.len == 0) return .{ .err = error.MissingCommand };
     if (std.mem.eql(u8, args[0], "--")) return .{ .err = error.MissingCommand };
     if (args[0].len > 0 and args[0][0] == '-') return .{ .err = error.UnknownFlag };
+    if (!std.mem.eql(u8, args[0], "run")) return .{ .err = error.UnknownCommand };
 
-    if (std.mem.eql(u8, args[0], "claude") or std.mem.eql(u8, args[0], "opencode")) {
-        var out = ReferenceOutcome{ .run = .{
-            .agent = if (std.mem.eql(u8, args[0], "claude")) .claude else .opencode,
-            .cli_name = null,
-            .folders = undefined,
-            .folder_count = 0,
-            .agent_args = &.{},
-        } };
-        var i: usize = 1;
-        while (i < args.len) : (i += 1) {
-            const tok = args[i];
-            if (std.mem.eql(u8, tok, "--")) {
-                out.run.agent_args = args[i + 1 ..];
-                return out;
-            }
-            if (std.mem.eql(u8, tok, "--name")) {
-                if (i + 1 >= args.len) return .{ .err = error.MissingNameValue };
-                const val = args[i + 1];
-                if (val.len == 0 or val[0] == '-') return .{ .err = error.MissingNameValue };
-                out.run.cli_name = val;
-                i += 1;
-                continue;
-            }
-            if (tok.len > 0 and tok[0] == '-') return .{ .err = error.UnknownFlag };
-            if (out.run.folder_count < out.run.folders.len) {
-                out.run.folders[out.run.folder_count] = tok;
-                out.run.folder_count += 1;
-            }
+    var out = ReferenceOutcome{ .run = .{
+        .agent = null,
+        .cli_name = null,
+        .folders = undefined,
+        .folder_count = 0,
+        .agent_args = &.{},
+    } };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const tok = args[i];
+        if (std.mem.eql(u8, tok, "--")) {
+            out.run.agent_args = args[i + 1 ..];
+            return out;
         }
-        return out;
+        if (std.mem.eql(u8, tok, "--name")) {
+            if (i + 1 >= args.len) return .{ .err = error.MissingNameValue };
+            const val = args[i + 1];
+            if (val.len == 0 or val[0] == '-') return .{ .err = error.MissingNameValue };
+            out.run.cli_name = val;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, tok, "-a") or std.mem.eql(u8, tok, "--agent")) {
+            if (i + 1 >= args.len) return .{ .err = error.MissingAgentValue };
+            const val = args[i + 1];
+            if (val.len == 0 or val[0] == '-') return .{ .err = error.MissingAgentValue };
+            if (!validateAgentName(val)) return .{ .err = error.InvalidAgentName };
+            out.run.agent = val;
+            i += 1;
+            continue;
+        }
+        if (tok.len > 0 and tok[0] == '-') return .{ .err = error.UnknownFlag };
+        if (out.run.folder_count < out.run.folders.len) {
+            out.run.folders[out.run.folder_count] = tok;
+            out.run.folder_count += 1;
+        }
     }
-    return .{ .err = error.UnknownCommand };
+    return out;
 }
 
 test "TRM-CLI-001.I1 property: CLI grammar matches independent reference model" {
-    // @test(TRM-CLI-001.I1#ea63940d)
+    // @test(TRM-CLI-001.I1#6a3c97dd)
     const testutil = @import("testutil");
     const Runner = struct {
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
             const token_pool = [_][]const u8{
-                "claude", "opencode", "--name", "dev-box", ".",         "/data:ro",
-                "--",     "--resume", "--help", "-h",      "--version", "--bogus",
+                "run",      "claude", "opencode", "vibe",      "--agent",  "-a",
+                "pi",       "--name", "dev-box",  ".",         "/data:ro", "--",
+                "--resume", "--help", "-h",       "--version", "--bogus",
             };
-            var storage: [8][]const u8 = undefined;
+            var storage: [10][]const u8 = undefined;
             const n = rng.intRangeAtMost(usize, 0, storage.len);
             for (0..n) |i| storage[i] = token_pool[rng.uintLessThan(usize, token_pool.len)];
             const args = storage[0..n];
@@ -2170,7 +2397,11 @@ test "TRM-CLI-001.I1 property: CLI grammar matches independent reference model" 
                 .run => |exp| {
                     switch (actual.command) {
                         .run => |r| {
-                            try std.testing.expectEqual(exp.agent, r.agent);
+                            if (exp.agent) |agent| {
+                                try std.testing.expectEqualStrings(agent, r.agent.?);
+                            } else {
+                                try std.testing.expect(r.agent == null);
+                            }
                             if (exp.cli_name) |name| {
                                 try std.testing.expectEqualStrings(name, r.cli_name.?);
                             } else {
@@ -2193,11 +2424,11 @@ test "TRM-CLI-001.I5 and I6 parses --name, folders, and verbatim agent args afte
     // @test(TRM-CLI-001.I6#da9e4326)
     const allocator = std.testing.allocator;
 
-    var p = try parse(allocator, &.{ "opencode", "--name", "dev-box", ".", "/data:ro", "/src:/work/src", "--", "--model", "sonnet", "--resume" });
+    var p = try parse(allocator, &.{ "run", "--agent", "opencode", "--name", "dev-box", ".", "/data:ro", "/src:/work/src", "--", "--model", "sonnet", "--resume" });
     defer p.deinit(allocator);
     switch (p.command) {
         .run => |r| {
-            try std.testing.expectEqual(Agent.opencode, r.agent);
+            try std.testing.expectEqualStrings("opencode", r.agent.?);
             try std.testing.expectEqualStrings("dev-box", r.cli_name.?);
             try expectArgvEquals(r.folders, &.{ ".", "/data:ro", "/src:/work/src" });
             try expectArgvEquals(r.agent_args, &.{ "--model", "sonnet", "--resume" });
@@ -2205,7 +2436,7 @@ test "TRM-CLI-001.I5 and I6 parses --name, folders, and verbatim agent args afte
         else => return error.TestUnexpectedResult,
     }
 
-    var trailing = try parse(allocator, &.{ "claude", "--" });
+    var trailing = try parse(allocator, &.{ "run", "--agent", "claude", "--" });
     defer trailing.deinit(allocator);
     switch (trailing.command) {
         .run => |r| {
@@ -2215,18 +2446,18 @@ test "TRM-CLI-001.I5 and I6 parses --name, folders, and verbatim agent args afte
         else => return error.TestUnexpectedResult,
     }
 
-    var verbatim = try parse(allocator, &.{ "claude", "folderA", "--", "--name", "--", "claude" });
+    var verbatim = try parse(allocator, &.{ "run", "--agent", "claude", "folderA", "--", "--name", "--", "run" });
     defer verbatim.deinit(allocator);
     switch (verbatim.command) {
         .run => |r| {
             try expectArgvEquals(r.folders, &.{"folderA"});
-            try expectArgvEquals(r.agent_args, &.{ "--name", "--", "claude" });
+            try expectArgvEquals(r.agent_args, &.{ "--name", "--", "run" });
             try std.testing.expect(r.cli_name == null);
         },
         else => return error.TestUnexpectedResult,
     }
 
-    var order = try parse(allocator, &.{ "claude", "/a", "--name", "first", "/b" });
+    var order = try parse(allocator, &.{ "run", "--agent", "claude", "/a", "--name", "first", "/b" });
     defer order.deinit(allocator);
     switch (order.command) {
         .run => |r| {
@@ -2237,8 +2468,8 @@ test "TRM-CLI-001.I5 and I6 parses --name, folders, and verbatim agent args afte
     }
 }
 
-test "TRM-CLI-001.E2 parse rejects absent/unknown commands, unknown flags, and missing --name value" {
-    // @test(TRM-CLI-001.E2#7c8c3592)
+test "TRM-CLI-001.E2 parse rejects absent/unknown commands, unknown flags, and missing --name/--agent values" {
+    // @test(TRM-CLI-001.E2#9cf8712b)
     const allocator = std.testing.allocator;
 
     try std.testing.expectError(error.MissingCommand, parse(allocator, &.{}));
@@ -2247,23 +2478,35 @@ test "TRM-CLI-001.E2 parse rejects absent/unknown commands, unknown flags, and m
     try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{"-x"}));
     try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"gemini"}));
     try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"Claude"}));
+    try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"claude"}));
+    try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"opencode"}));
     try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"unknowncmd"}));
-    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{ "claude", "--force" }));
-    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{ "opencode", "-n", "foo" }));
-    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "claude", "--name" }));
-    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "claude", "--name", "--" }));
-    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "claude", "--name", "--resume" }));
-    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "claude", "--name", "" }));
+    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{ "run", "--force" }));
+    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{ "run", "-n", "foo" }));
+    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "run", "--name" }));
+    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "run", "--name", "--" }));
+    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "run", "--name", "--resume" }));
+    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "run", "--name", "" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "-a" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "--agent" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "--agent", "--" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "--agent", "" }));
+    try std.testing.expectError(error.InvalidAgentName, parse(allocator, &.{ "run", "--agent", "bad name" }));
+    try std.testing.expectError(error.InvalidAgentName, parse(allocator, &.{ "run", "-a", "bad/slash" }));
 
     // E2 cases exit with code 2, print usage to stderr, and write nothing to stdout.
     const e2_cases = [_][]const []const u8{
         &.{"perithek"},
+        &.{ "perithek", "claude" },
+        &.{ "perithek", "opencode" },
         &.{ "perithek", "unknown-agent" },
         &.{ "perithek", "--bogus" },
-        &.{ "perithek", "claude", "--force" },
-        &.{ "perithek", "claude", "--name" },
-        &.{ "perithek", "opencode", "--name", "--" },
-        &.{ "perithek", "claude", "--name", "-bad" },
+        &.{ "perithek", "run", "--force" },
+        &.{ "perithek", "run", "--name" },
+        &.{ "perithek", "run", "--name", "--" },
+        &.{ "perithek", "run", "--name", "-bad" },
+        &.{ "perithek", "run", "--agent" },
+        &.{ "perithek", "run", "-a", "bad name" },
     };
     for (e2_cases) |argv| {
         var store = FakeEnvStore{};
@@ -2276,8 +2519,8 @@ test "TRM-CLI-001.E2 parse rejects absent/unknown commands, unknown flags, and m
         try std.testing.expectEqual(@as(u8, 2), code);
         try std.testing.expectEqual(@as(usize, 0), cap.out.len);
         try std.testing.expect(std.mem.indexOf(u8, cap.err, "Usage") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cap.err, "claude") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cap.err, "opencode") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cap.err, "run") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cap.err, "--agent") != null);
         try std.testing.expectEqual(@as(usize, 0), store.read_calls);
         try std.testing.expectEqual(@as(usize, 0), store.write_calls);
     }
@@ -2292,7 +2535,7 @@ test "TRM-CLI-001.I6 property: arbitrary tokens after first -- pass verbatim" {
             const folder_count = rng.intRangeAtMost(usize, 0, 6);
             var slices: [16][]const u8 = undefined;
             var folder_bufs: [6][24]u8 = undefined;
-            slices[0] = if (rng.uintLessThan(u8, 2) == 0) "claude" else "opencode";
+            slices[0] = "run";
             for (0..folder_count) |i| {
                 const n = rng.intRangeAtMost(usize, 1, folder_bufs[i].len);
                 for (0..n) |j| folder_bufs[i][j] = folder_alphabet[rng.uintLessThan(usize, folder_alphabet.len)];
@@ -2512,19 +2755,20 @@ test "TRM-CLI-001.I5 name precedence and --name passing across env sources" {
             .local_exists = true,
             .env_paths_len = 0,
         };
+        store.setAgent("opencode");
         store.setName(case.yaml_name);
         store.setEnvPaths(&.{"./sbxenv.yaml"});
 
         var plan = try prepareEnvironment(allocator, .{
             .io = std.testing.io,
             .base_dir = tmp.dir,
-            .command = .{ .agent = .opencode, .cli_name = case.cli_name },
+            .command = .{ .agent = "opencode", .cli_name = case.cli_name },
             .workdir_basename = "My__App",
             .store = store.asStore(),
         });
         defer plan.deinit(allocator);
 
-        const mctx = plan.managerContext(.{ .agent = .opencode, .cli_name = case.cli_name }, "My__App", "bash");
+        const mctx = plan.managerContext(.{ .agent = "opencode", .cli_name = case.cli_name }, "My__App", "bash");
         var argv = try buildAgentArgvList(allocator, mctx);
         defer argv.deinit();
         const slice = argv.slice();
@@ -2552,7 +2796,7 @@ test "TRM-CLI-001.I5 name precedence and --name passing across env sources" {
         try std.testing.expectError(error.InvalidSandboxName, prepareEnvironment(allocator, .{
             .io = std.testing.io,
             .base_dir = tmp.dir,
-            .command = .{ .agent = .claude, .cli_name = bad },
+            .command = .{ .agent = "claude", .cli_name = bad },
             .workdir_basename = "proj",
             .store = store.asStore(),
             .backend = fake_backend.asBackend(),
@@ -2569,13 +2813,14 @@ test "TRM-CLI-001.I6 prepared manager argv passes agent args after -- and omits 
     defer tmp.cleanup();
 
     var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
     store.setEnvPaths(&.{"./sbxenv.yaml"});
 
     var plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
         .command = .{
-            .agent = .claude,
+            .agent = "claude",
             .cli_name = "dev-box",
             .agent_args = &.{ "--resume", "--model", "x" },
         },
@@ -2584,7 +2829,7 @@ test "TRM-CLI-001.I6 prepared manager argv passes agent args after -- and omits 
     });
     defer plan.deinit(allocator);
 
-    const rcmd = RunCommand{ .agent = .claude, .cli_name = "dev-box", .agent_args = &.{ "--resume", "--model", "x" } };
+    const rcmd = RunCommand{ .agent = "claude", .cli_name = "dev-box", .agent_args = &.{ "--resume", "--model", "x" } };
     var argv = try buildAgentArgvList(allocator, plan.managerContext(rcmd, "demo", "bash"));
     defer argv.deinit();
     try std.testing.expectEqualStrings("sbx", argv.slice()[0]);
@@ -2599,19 +2844,19 @@ test "TRM-CLI-001.I6 prepared manager argv passes agent args after -- and omits 
     var empty_plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude, .cli_name = "dev-box", .agent_args = &.{} },
+        .command = .{ .agent = "claude", .cli_name = "dev-box", .agent_args = &.{} },
         .workdir_basename = "demo",
         .store = store.asStore(),
     });
     defer empty_plan.deinit(allocator);
-    const empty_cmd = RunCommand{ .agent = .claude, .cli_name = "dev-box", .agent_args = &.{} };
+    const empty_cmd = RunCommand{ .agent = "claude", .cli_name = "dev-box", .agent_args = &.{} };
     var empty_argv = try buildAgentArgvList(allocator, empty_plan.managerContext(empty_cmd, "demo", "bash"));
     defer empty_argv.deinit();
     try std.testing.expectEqual(@as(usize, 0), countToken(empty_argv.slice(), "--"));
 }
 
 test "TRM-CLI-001.S2 opencode --name dev-box . /data:ro -- --model sonnet persists mapping and launches" {
-    // @integration(TRM-CLI-001.S2#2495fc8a)
+    // @integration(TRM-CLI-001.S2#64d3b426)
     // @test(TRM-CLI-001.I4#aead4a1d)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2642,7 +2887,7 @@ test "TRM-CLI-001.S2 opencode --name dev-box . /data:ro -- --model sonnet persis
         .io = std.testing.io,
         .base_dir = proj_dir,
         .command = .{
-            .agent = .opencode,
+            .agent = "opencode",
             .cli_name = "dev-box",
             .folders = &cli_folders,
             .agent_args = &agent_args,
@@ -2667,7 +2912,7 @@ test "TRM-CLI-001.S2 opencode --name dev-box . /data:ro -- --model sonnet persis
     const write_idx = trace.firstIndex(.store_write).?;
     try std.testing.expect(list_idx < write_idx);
 
-    const rcmd = RunCommand{ .agent = .opencode, .cli_name = "dev-box", .agent_args = &agent_args };
+    const rcmd = RunCommand{ .agent = "opencode", .cli_name = "dev-box", .agent_args = &agent_args };
     var argv = try buildAgentArgvList(allocator, plan.managerContext(rcmd, "work", "bash"));
     defer argv.deinit();
     const expected_argv = [_][]const u8{
@@ -2698,7 +2943,7 @@ test "TRM-CLI-001.I4 already-declared folders skip sbx ls and writes; shorthand-
     var plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude, .folders = &.{data_real} },
+        .command = .{ .agent = "claude", .folders = &.{data_real} },
         .workdir_basename = "proj",
         .store = store.asStore(),
         .backend = fake_backend.asBackend(),
@@ -2714,7 +2959,7 @@ test "TRM-CLI-001.I4 already-declared folders skip sbx ls and writes; shorthand-
     var fresh_plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude },
+        .command = .{ .agent = "claude" },
         .workdir_basename = "proj",
         .store = fresh_store.asStore(),
         .backend = fake_backend.asBackend(),
@@ -2727,7 +2972,7 @@ test "TRM-CLI-001.I4 already-declared folders skip sbx ls and writes; shorthand-
 
 test "TRM-CLI-001.I4 present sandbox with differing folders refuses and writes nothing" {
     // @test(TRM-CLI-001.I4#aead4a1d)
-    // @test(TRM-CLI-001.E3#d6f3af60)
+    // @test(TRM-CLI-001.E3#933c7621)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2761,7 +3006,7 @@ test "TRM-CLI-001.I4 present sandbox with differing folders refuses and writes n
         try std.testing.expectError(error.PresentSandboxFolderMismatch, prepareEnvironment(allocator, .{
             .io = std.testing.io,
             .base_dir = tmp.dir,
-            .command = .{ .agent = .claude, .cli_name = "my-box", .folders = &.{ ex1, ex2 } },
+            .command = .{ .agent = "claude", .cli_name = "my-box", .folders = &.{ ex1, ex2 } },
             .workdir_basename = "proj",
             .store = store.asStore(),
             .backend = fake_backend.asBackend(),
@@ -2787,7 +3032,7 @@ test "TRM-CLI-001.I4 present sandbox with differing folders refuses and writes n
     var plan2 = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude, .cli_name = "my-box", .folders = &.{ex1} },
+        .command = .{ .agent = "claude", .cli_name = "my-box", .folders = &.{ex1} },
         .workdir_basename = "proj",
         .store = store2.asStore(),
         .backend = backend2.asBackend(),
@@ -2820,7 +3065,7 @@ test "TRM-CLI-001.I4 sandboxd unreachable via sbx ls aborts without writes" {
         try std.testing.expectError(error.SandboxCheckFailed, prepareEnvironment(allocator, .{
             .io = std.testing.io,
             .base_dir = tmp.dir,
-            .command = .{ .agent = .claude, .folders = &.{"./extra"} },
+            .command = .{ .agent = "claude", .folders = &.{"./extra"} },
             .workdir_basename = "proj",
             .store = store.asStore(),
             .backend = fake_backend.asBackend(),
@@ -2834,48 +3079,54 @@ test "TRM-CLI-001.I4 sandboxd unreachable via sbx ls aborts without writes" {
     }
 }
 
-test "TRM-CLI-001.E3 agent mismatch refuses with diagnostic and zero writes" {
-    // @test(TRM-CLI-001.E3#d6f3af60)
+test "TRM-CLI-001.I7 CLI agent differing from sbxenv uses overlay without refusing" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    // @integration(TRM-CLI-001.S3#8e558ee6)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "tmp_overlays");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const overlay_dir = try std.fmt.allocPrint(allocator, "{s}/tmp_overlays", .{root_buf[0..root_n]});
+    defer allocator.free(overlay_dir);
 
     var store = FakeEnvStore{ .local_exists = true };
     store.setAgent("claude");
     store.setEnvPaths(&.{"./sbxenv.yaml"});
     var fake_backend = FakeListBackend{};
-    var stderr_pipe = try PipePair.init();
-    defer stderr_pipe.deinit();
 
-    try std.testing.expectError(error.AgentMismatch, prepareEnvironment(allocator, .{
+    var plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .opencode },
+        .command = .{ .agent = "opencode" },
         .workdir_basename = "proj",
         .store = store.asStore(),
         .backend = fake_backend.asBackend(),
-        .stderr_fd = stderr_pipe.fds[1],
-    }));
-    var buf: [2048]u8 = undefined;
-    const err_bytes = try stderr_pipe.readAll(&buf);
-    try std.testing.expect(std.mem.indexOf(u8, err_bytes, "agent") != null);
-    try std.testing.expect(std.mem.indexOf(u8, err_bytes, "mismatch") != null);
+        .temp_dir = overlay_dir,
+    });
+    defer plan.deinit(allocator);
+    try std.testing.expectEqualStrings("opencode", plan.resolved_agent);
+    try std.testing.expect(plan.overlay_path != null);
+    try std.testing.expectEqual(@as(usize, 2), plan.snapshot.env_paths.len);
     try std.testing.expectEqual(@as(usize, 0), store.write_calls);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.list_calls);
 
-    // Same agent in merged config launches normally (non-degenerate control).
+    // Same agent in merged config launches normally without overlay (non-degenerate control).
     var ok_store = FakeEnvStore{ .local_exists = true };
     ok_store.setAgent("opencode");
     ok_store.setEnvPaths(&.{"./sbxenv.yaml"});
     var ok_plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .opencode },
+        .command = .{ .agent = "opencode" },
         .workdir_basename = "proj",
         .store = ok_store.asStore(),
         .backend = fake_backend.asBackend(),
     });
     defer ok_plan.deinit(allocator);
+    try std.testing.expect(ok_plan.overlay_path == null);
+    try std.testing.expectEqual(@as(usize, 1), ok_plan.snapshot.env_paths.len);
 }
 
 test "TRM-CLI-001.E4 invalid folder syntax, SEC-INP-001 failures, and missing paths exit non-zero untouched" {
@@ -2915,7 +3166,7 @@ test "TRM-CLI-001.E4 invalid folder syntax, SEC-INP-001 failures, and missing pa
         var err_pipe = try PipePair.init();
         defer err_pipe.deinit();
 
-        const argv = [_][]const u8{ "perithek", "claude", bad };
+        const argv = [_][]const u8{ "perithek", "run", "--agent", "claude", bad };
         const code = runCli(allocator, .{
             .io = std.testing.io,
             .streams = .{ .stdin_fd = host_pty.slave, .stdout_fd = host_pty.slave, .stderr_fd = err_pipe.fds[1] },
@@ -2954,12 +3205,12 @@ test "TRM-CLI-001.I3 launches only sbx env run without guest installs or tmux" {
     var plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude },
+        .command = .{ .agent = "claude" },
         .workdir_basename = "demo",
         .store = store.asStore(),
     });
     defer plan.deinit(allocator);
-    const rcmd = RunCommand{ .agent = .claude };
+    const rcmd = RunCommand{ .agent = "claude" };
     var argv = try manager.buildAgentArgv(allocator, plan.managerContext(rcmd, "demo", "bash"));
     defer argv.deinit();
     try std.testing.expectEqualStrings("sbx", argv.slice()[0]);
@@ -2982,7 +3233,7 @@ test "TRM-CLI-001.I3 launches only sbx env run without guest installs or tmux" {
         .backend = fake_backend.asBackend(),
         .spawner = spawner.spawner(),
         .loop_budget = 2000,
-    }, &.{ "perithek", "claude" });
+    }, &.{ "perithek", "run", "--agent", "claude" });
     try std.testing.expectEqual(@as(u8, 0), code);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.unexpected_calls);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.list_calls);
@@ -2994,7 +3245,7 @@ test "TRM-CLI-001.I3 launches only sbx env run without guest installs or tmux" {
 
 test "TRM-CLI-001 defaultEnvStore resolves existing local sbxenv.yaml and leaves YAML merge to S-04 seam" {
     // @test(TRM-CLI-001.I4#aead4a1d)
-    // @test(TRM-CLI-001.S1#3aff6b06)
+    // @test(TRM-CLI-001.S1#38793af6)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3018,7 +3269,7 @@ test "TRM-CLI-001 defaultEnvStore resolves existing local sbxenv.yaml and leaves
     try std.testing.expectEqual(@as(usize, 0), missing_snap.env_paths.len);
     try std.testing.expectError(error.Unsupported, store.writeLocal(std.testing.io, allocator, .{
         .local_path = abs_yaml,
-        .agent = .claude,
+        .agent = "claude",
         .derived_name = "claude-proj",
         .additional_workspaces = &.{.{ .path = "/tmp" }},
     }));
@@ -3027,7 +3278,7 @@ test "TRM-CLI-001 defaultEnvStore resolves existing local sbxenv.yaml and leaves
         .io = std.testing.io,
         .base_dir = tmp.dir,
         .local_path = abs_yaml,
-        .command = .{ .agent = .claude },
+        .command = .{ .agent = "claude" },
         .workdir_basename = "work",
         .store = store,
     });
@@ -3045,7 +3296,7 @@ test "TRM-CLI-001 defaultEnvStore resolves existing local sbxenv.yaml and leaves
         .io = std.testing.io,
         .base_dir = empty_tmp.dir,
         .local_path = missing_yaml,
-        .command = .{ .agent = .claude },
+        .command = .{ .agent = "claude" },
         .workdir_basename = "work",
         .store = store,
     }));
@@ -3124,7 +3375,7 @@ test "TRM-CLI-001.I4 property: folder dedupe, canonical primary filter, and argv
             .io = std.testing.io,
             .base_dir = work_dir,
             .command = .{
-                .agent = .claude,
+                .agent = "claude",
                 .cli_name = cli_name,
                 .folders = folder_buf[0..f_len],
                 .agent_args = agent_args,
@@ -3168,7 +3419,7 @@ test "TRM-CLI-001.I4 property: folder dedupe, canonical primary filter, and argv
         }
 
         const mctx = plan.managerContext(.{
-            .agent = .claude,
+            .agent = "claude",
             .cli_name = cli_name,
             .agent_args = agent_args,
         }, "work", "bash");
@@ -3195,7 +3446,7 @@ test "TRM-CLI-001.I2 rawTermios disables canonical/echo/ISIG/OPOST and sets CS8 
     // @test(TRM-CLI-001.I2#a1fe7bf3)
     var host = try HostPty.open();
     defer host.deinit();
-    const original = host.termiosNow();
+    const original = try host.termiosNow();
 
     const raw = rawTermios(original);
     try std.testing.expect(!raw.lflag.ECHO);
@@ -3228,20 +3479,20 @@ test "TRM-CLI-001.I2 rawTermios disables canonical/echo/ISIG/OPOST and sets CS8 
     try std.testing.expectEqual(@as(std.c.cc_t, 0), raw.cc[vtime_idx]);
 
     // Input termios value is unchanged (pure value function).
-    try expectSameTermios(original, host.termiosNow());
+    try expectSameTermios(original, try host.termiosNow());
 }
 
 test "TRM-CLI-001.I2 TerminalSession enters alternate screen on PTY and restores mode and title once" {
     // @test(TRM-CLI-001.I2#a1fe7bf3)
     var host = try HostPty.open();
     defer host.deinit();
-    const before = host.termiosNow();
+    const before = try host.termiosNow();
 
     var session = TerminalSession.init(.{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = 2 });
     try session.enter(std.testing.allocator, "perithek · claude\x1b]2;evil\x07");
 
     // During session, slave is in raw mode (ECHO/ICANON/OPOST disabled).
-    const during = host.termiosNow();
+    const during = try host.termiosNow();
     try std.testing.expect(!during.lflag.ECHO);
     try std.testing.expect(!during.lflag.ICANON);
     try std.testing.expect(!during.oflag.OPOST);
@@ -3254,7 +3505,7 @@ test "TRM-CLI-001.I2 TerminalSession enters alternate screen on PTY and restores
     session.restoreAll();
     session.deinit();
 
-    const after = host.termiosNow();
+    const after = try host.termiosNow();
     try expectSameTermios(before, after);
 
     var captured: [16384]u8 = undefined;
@@ -3303,7 +3554,7 @@ test "TRM-CLI-001.E1 TerminalSession refuses non-TTY stdin or stdout with zero e
         try std.testing.expectError(error.NotATty, session.enter(allocator, "perithek"));
         var buf: [1024]u8 = undefined;
         try std.testing.expectEqual(@as(usize, 0), (try out_pipe.readAll(&buf)).len);
-        try expectSameTermios(host.termiosNow(), host.termiosNow());
+        try expectSameTermios(try host.termiosNow(), try host.termiosNow());
     }
 }
 
@@ -3451,7 +3702,7 @@ fn expectChildAlreadyReaped(pid: std.posix.pid_t) !void {
 }
 
 test "TRM-IN-001 TRM-CLI-001.S1 enters alternate screen, launches sbx env run with env paths, exits 0" {
-    // @integration(TRM-CLI-001.S1#3aff6b06)
+    // @integration(TRM-CLI-001.S1#38793af6)
     // @test(TRM-CLI-001.I5#83ec6157)
     // @test(TRM-CLI-001.I6#da9e4326)
     const allocator = std.testing.allocator;
@@ -3464,12 +3715,12 @@ test "TRM-IN-001 TRM-CLI-001.S1 enters alternate screen, launches sbx env run wi
 
     var host = try HostPty.open();
     defer host.deinit();
-    const before = host.termiosNow();
+    const before = try host.termiosNow();
     var err_pipe = try PipePair.init();
     defer err_pipe.deinit();
 
     var spawner = TestSpawner{ .mode = .printf };
-    const argv = [_][]const u8{ "perithek", "claude", "--name", "s1-box", "--", "--resume" };
+    const argv = [_][]const u8{ "perithek", "run", "--name", "s1-box", "--", "--resume" };
     const code = runCli(allocator, .{
         .io = std.testing.io,
         .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
@@ -3484,7 +3735,7 @@ test "TRM-IN-001 TRM-CLI-001.S1 enters alternate screen, launches sbx env run wi
     try std.testing.expectEqual(@as(u8, 0), code);
     try std.testing.expectEqual(@as(usize, 1), spawner.spawn_count);
     try expectChildAlreadyReaped(spawner.last_pid);
-    try expectSameTermios(before, host.termiosNow());
+    try expectSameTermios(before, try host.termiosNow());
 
     // Reconstruct spawner argv slice and verify exact sbx env run contract.
     var spawner_slices: [24][]const u8 = undefined;
@@ -3532,7 +3783,7 @@ test "TRM-CLI-001.I2 runCli handles SIGINT/SIGTERM/SIGHUP with teardown, roundtr
 
         var host = try HostPty.open();
         defer host.deinit();
-        const before = host.termiosNow();
+        const before = try host.termiosNow();
         var err_pipe = try PipePair.init();
         defer err_pipe.deinit();
 
@@ -3553,13 +3804,13 @@ test "TRM-CLI-001.I2 runCli handles SIGINT/SIGTERM/SIGHUP with teardown, roundtr
             .spawner = spawner.spawner(),
             .loop_budget = 6000,
             .poll_timeout_ms = 10,
-        }, &.{ "perithek", "claude" });
+        }, &.{ "perithek", "run" });
         thread.join();
 
         if (code != case.code) dumpPipeNonblocking(err_pipe.fds[0], "SIGNAL");
         try std.testing.expectEqual(case.code, code);
         try expectChildAlreadyReaped(spawner.last_pid);
-        try expectSameTermios(before, host.termiosNow());
+        try expectSameTermios(before, try host.termiosNow());
 
         // Merged sbxenv provides name -> --name omitted when CLI --name absent (I5).
         var sp_slices: [24][]const u8 = undefined;
@@ -3604,7 +3855,7 @@ test "TRM-CLI-001.E1 interactive launch with non-TTY stdin or stdout exits non-z
             .streams = .{ .stdin_fd = in_pipe.fds[0], .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
             .env_store = store.asStore(),
             .spawner = spawner.spawner(),
-        }, &.{ "perithek", "claude" });
+        }, &.{ "perithek", "run" });
         try std.testing.expect(code != 0);
         var master_buf: [2048]u8 = undefined;
         try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
@@ -3628,7 +3879,7 @@ test "TRM-CLI-001.E1 interactive launch with non-TTY stdin or stdout exits non-z
         const code = runCli(allocator, .{
             .io = std.testing.io,
             .streams = .{ .stdin_fd = host.slave, .stdout_fd = out_pipe.fds[1], .stderr_fd = err_pipe.fds[1] },
-        }, &.{ "perithek", "opencode" });
+        }, &.{ "perithek", "run", "--agent", "opencode" });
         try std.testing.expect(code != 0);
         var out_buf: [2048]u8 = undefined;
         try std.testing.expectEqual(@as(usize, 0), (try out_pipe.readAll(&out_buf)).len);
@@ -3637,14 +3888,14 @@ test "TRM-CLI-001.E1 interactive launch with non-TTY stdin or stdout exits non-z
     }
 }
 
-test "TRM-CLI-001.E3 runCli agent mismatch exits non-zero without alternate screen bytes" {
-    // @test(TRM-CLI-001.E3#d6f3af60)
+test "TRM-CLI-001.E3 runCli invalid sbxenv agent exits non-zero without alternate screen bytes" {
+    // @test(TRM-CLI-001.E3#933c7621)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var store = FakeEnvStore{ .local_exists = true };
-    store.setAgent("opencode");
+    store.setAgent("bad/agent");
     store.setEnvPaths(&.{"./sbxenv.yaml"});
 
     var host = try HostPty.open();
@@ -3659,13 +3910,16 @@ test "TRM-CLI-001.E3 runCli agent mismatch exits non-zero without alternate scre
         .base_dir = tmp.dir,
         .env_store = store.asStore(),
         .spawner = spawner.spawner(),
-    }, &.{ "perithek", "claude" });
+    }, &.{ "perithek", "run" });
     try std.testing.expect(code != 0);
     var master_buf: [2048]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
     var err_buf: [2048]u8 = undefined;
-    try std.testing.expect((try err_pipe.readAll(&err_buf)).len > 0);
+    const err_text = try err_pipe.readAll(&err_buf);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "--agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "sbxenv.yaml") != null);
     try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
+    try std.testing.expectEqual(@as(usize, 0), store.write_calls);
 }
 
 test "TRM-PTY-001 startup PTY failure via runCli restores alternate screen and exits non-zero" {
@@ -3674,11 +3928,12 @@ test "TRM-PTY-001 startup PTY failure via runCli restores alternate screen and e
     defer tmp.cleanup();
 
     var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
     store.setEnvPaths(&.{"./sbxenv.yaml"});
 
     var host = try HostPty.open();
     defer host.deinit();
-    const before = host.termiosNow();
+    const before = try host.termiosNow();
     var err_pipe = try PipePair.init();
     defer err_pipe.deinit();
 
@@ -3689,10 +3944,10 @@ test "TRM-PTY-001 startup PTY failure via runCli restores alternate screen and e
         .base_dir = tmp.dir,
         .env_store = store.asStore(),
         .spawner = spawner.spawner(),
-    }, &.{ "perithek", "claude" });
+    }, &.{ "perithek", "run" });
 
     try std.testing.expect(code != 0);
-    try expectSameTermios(before, host.termiosNow());
+    try expectSameTermios(before, try host.termiosNow());
     var master_storage: [32768]u8 = undefined;
     const n = host.readMaster(&master_storage);
     const out = master_storage[0..n];
@@ -3714,14 +3969,15 @@ fn countingConfigLoader(
     return config.config.load(io, allocator, env);
 }
 
-test "TRM-CLI-001.I1 and CFG-HST-001.I7 help/version/init/completion bypass config and sbxenv load" {
-    // @test(TRM-CLI-001.I1#ea63940d)
-    // @test(CFG-HST-001.I7#a516032a)
+test "TRM-CLI-001.I1 and CFG-HST-001.I7 non-wrapper dispatch bypasses config; init wrappers reads only host config" {
+    // @test(TRM-CLI-001.I1#6a3c97dd)
+    // @test(TRM-CLI-001.I7#202fadd4)
+    // @test(CFG-HST-001.I7#707625c5)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // Valid but non-TTY config on disk that MUST never be read for these commands.
+    // Malformed config on disk that MUST never be read for non-wrapper commands.
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
     const xdg_abs = try std.fmt.allocPrint(allocator, "{s}/xdg", .{root_buf[0..root_n]});
@@ -3732,26 +3988,27 @@ test "TRM-CLI-001.I1 and CFG-HST-001.I7 help/version/init/completion bypass conf
         .data = "{\"host_shortcut\":\"Alt+H\",\"bad_unknown\":1}",
     });
 
-    const Case = struct { argv: []const []const u8, exit_code: u8 };
+    const Case = struct { argv: []const []const u8, exit_code: u8, config_loads: usize };
     const cases = [_]Case{
-        .{ .argv = &.{ "perithek", "--help" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "-h" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "--version" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "claude", "--help" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "opencode", "-h" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "init", "bash" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "init", "bash", "--no-wrappers" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "init", "zsh" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "init", "zsh", "--no-wrappers" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "init", "fish" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "init", "fish", "--no-wrappers" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "completion", "bash" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "completion", "zsh" }, .exit_code = 0 },
-        .{ .argv = &.{ "perithek", "completion", "fish" }, .exit_code = 0 },
+        .{ .argv = &.{ "perithek", "--help" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "-h" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "--version" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "run", "--help" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "run", "-h" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "init", "bash", "--no-wrappers" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "init", "zsh", "--no-wrappers" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "init", "fish", "--no-wrappers" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "completion", "bash" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "completion", "zsh" }, .exit_code = 0, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "completion", "fish" }, .exit_code = 0, .config_loads = 0 },
         // Invalid shell invocations still dispatch before config/sbxenv load and exit 2.
-        .{ .argv = &.{ "perithek", "init", "powershell" }, .exit_code = 2 },
-        .{ .argv = &.{ "perithek", "completion", "tcsh" }, .exit_code = 2 },
-        .{ .argv = &.{ "perithek", "init" }, .exit_code = 2 },
+        .{ .argv = &.{ "perithek", "init", "powershell" }, .exit_code = 2, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "completion", "tcsh" }, .exit_code = 2, .config_loads = 0 },
+        .{ .argv = &.{ "perithek", "init" }, .exit_code = 2, .config_loads = 0 },
+        // init with wrappers reads only host config (malformed config fails non-zero).
+        .{ .argv = &.{ "perithek", "init", "bash" }, .exit_code = 1, .config_loads = 1 },
+        .{ .argv = &.{ "perithek", "init", "zsh" }, .exit_code = 1, .config_loads = 1 },
+        .{ .argv = &.{ "perithek", "init", "fish" }, .exit_code = 1, .config_loads = 1 },
     };
 
     for (cases) |case| {
@@ -3772,7 +4029,7 @@ test "TRM-CLI-001.I1 and CFG-HST-001.I7 help/version/init/completion bypass conf
         }, case.argv);
 
         try std.testing.expectEqual(case.exit_code, code);
-        try std.testing.expectEqual(@as(usize, 0), test_config_load_calls);
+        try std.testing.expectEqual(case.config_loads, test_config_load_calls);
         try std.testing.expectEqual(@as(usize, 0), store.read_calls);
         try std.testing.expectEqual(@as(usize, 0), store.write_calls);
         try std.testing.expectEqual(@as(usize, 0), fake_backend.list_calls);
@@ -3789,10 +4046,11 @@ test "TRM-CLI-001.I1 and CFG-HST-001.I7 help/version/init/completion bypass conf
                 }
             } else if (std.mem.eql(u8, case.argv[1], "init")) {
                 const shell = shell_init.parseShell(case.argv[2]).?;
-                const wrappers = case.argv.len == 3;
-                try std.testing.expectEqualStrings(shell_init.initScript(shell, wrappers), cap.out);
+                try std.testing.expectEqualStrings(shell_init.initScript(shell, false), cap.out);
             } else if (std.mem.eql(u8, case.argv[1], "completion")) {
                 try std.testing.expectEqualStrings(shell_init.completionScript(shell_init.parseShell(case.argv[2]).?), cap.out);
+            } else if (std.mem.eql(u8, case.argv[1], "run")) {
+                try std.testing.expectEqualStrings(help_text, cap.out);
             }
         } else {
             try std.testing.expectEqual(@as(usize, 0), cap.out.len);
@@ -3802,7 +4060,7 @@ test "TRM-CLI-001.I1 and CFG-HST-001.I7 help/version/init/completion bypass conf
 }
 
 test "CFG-HST-001.E1 malformed host config fails before terminal init for interactive launch" {
-    // @test(CFG-HST-001.E1#15aa43d0)
+    // @test(CFG-HST-001.E1#5205c55f)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3820,7 +4078,7 @@ test "CFG-HST-001.E1 malformed host config fails before terminal init for intera
     var store = FakeEnvStore{ .local_exists = true };
     var host = try HostPty.open();
     defer host.deinit();
-    const before = host.termiosNow();
+    const before = try host.termiosNow();
     var err_pipe = try PipePair.init();
     defer err_pipe.deinit();
     var spawner = TestSpawner{};
@@ -3834,13 +4092,13 @@ test "CFG-HST-001.E1 malformed host config fails before terminal init for intera
         .env_store = store.asStore(),
         .spawner = spawner.spawner(),
         .config_loader = countingConfigLoader,
-    }, &.{ "perithek", "claude" });
+    }, &.{ "perithek", "run" });
 
     try std.testing.expect(code != 0);
     try std.testing.expectEqual(@as(usize, 1), test_config_load_calls);
     try std.testing.expectEqual(@as(usize, 0), store.read_calls);
     try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
-    try expectSameTermios(before, host.termiosNow());
+    try expectSameTermios(before, try host.termiosNow());
     var master_buf: [1024]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
     var err_buf: [2048]u8 = undefined;
@@ -3893,11 +4151,11 @@ test "TRM-CLI-002.E1 runCli rejects bad shell args with exit 2, stderr usage/she
 }
 
 test "TRM-CLI-002.I5 and S1/S2/S3 runCli emits init/completion without TTY, sbx, config, or disk touches" {
-    // @test(TRM-CLI-002.I5#bf3b51f8)
+    // @test(TRM-CLI-002.I5#c54f2008)
     // @test(TRM-CLI-002.I4#5938d29e)
     // @test(TRM-CLI-002.I3#e74adfae)
     // @integration(TRM-CLI-002.S2#7af00eca)
-    // @integration(TRM-CLI-002.S1#57cb9725)
+    // @integration(TRM-CLI-002.S1#85c82d26)
     // @integration(TRM-CLI-002.S3#f343c4f5)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3930,9 +4188,10 @@ test "TRM-CLI-002.I5 and S1/S2/S3 runCli emits init/completion without TTY, sbx,
             .config_loader = countingConfigLoader,
         }, argv);
 
+        const is_init_wrappers = std.mem.eql(u8, argv[1], "init") and argv.len == 3;
         try std.testing.expectEqual(@as(u8, 0), code);
         try std.testing.expectEqual(@as(usize, 0), cap.err.len);
-        try std.testing.expectEqual(@as(usize, 0), test_config_load_calls);
+        try std.testing.expectEqual(@as(usize, if (is_init_wrappers) 1 else 0), test_config_load_calls);
         try std.testing.expectEqual(@as(usize, 0), store.read_calls);
         try std.testing.expectEqual(@as(usize, 0), store.write_calls);
         try std.testing.expectEqual(@as(usize, 0), fake_backend.list_calls);
@@ -3942,7 +4201,9 @@ test "TRM-CLI-002.I5 and S1/S2/S3 runCli emits init/completion without TTY, sbx,
         if (std.mem.eql(u8, argv[1], "completion") or (argv.len == 4 and std.mem.eql(u8, argv[3], "--no-wrappers"))) {
             try std.testing.expectEqualStrings(shell_init.completionScript(shell), cap.out);
         } else {
-            try std.testing.expectEqualStrings(shell_init.initScript(shell, true), cap.out);
+            const expected_init = try shell_init.initScriptAlloc(allocator, shell, true, &.{ "claude", "opencode" });
+            defer allocator.free(expected_init);
+            try std.testing.expectEqualStrings(expected_init, cap.out);
         }
     }
 
@@ -3964,7 +4225,7 @@ test "TRM-CLI-001 allocating parser, folder resolver, and preparer free memory o
     // @test(TRM-CLI-001.I6#da9e4326)
     const Oom = struct {
         fn parseFn(allocator: std.mem.Allocator) !void {
-            var p = try parse(allocator, &.{ "claude", "dirA", "--name", "box", "dirB", "dirC", "--", "--resume", "--model", "x" });
+            var p = try parse(allocator, &.{ "run", "--agent", "claude", "dirA", "--name", "box", "dirB", "dirC", "--", "--resume", "--model", "x" });
             defer p.deinit(allocator);
         }
 
@@ -3998,7 +4259,7 @@ test "TRM-CLI-001 allocating parser, folder resolver, and preparer free memory o
             var plan = try prepareEnvironment(allocator, .{
                 .io = io,
                 .base_dir = base_dir,
-                .command = .{ .agent = .claude, .folders = folders, .agent_args = &.{"--resume"} },
+                .command = .{ .agent = "claude", .folders = folders, .agent_args = &.{"--resume"} },
                 .workdir_basename = "work",
                 .store = local_store.asStore(),
                 .backend = local_backend.asBackend(),
@@ -4095,11 +4356,12 @@ test "TRM-CLI-001.I4 prepareEnvironment queries real CliSbxBackend argv [sbx ls 
         .runner = .{ .ctx = &cap_ok, .runFn = RunnerCapture.runFn },
     });
     var store_ok = FakeEnvStore{ .local_exists = true };
+    store_ok.setAgent("claude");
     store_ok.setEnvPaths(&.{"./sbxenv.yaml"});
     var plan = try prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude, .folders = &.{"./extra_dir"} },
+        .command = .{ .agent = "claude", .folders = &.{"./extra_dir"} },
         .workdir_basename = "proj",
         .store = store_ok.asStore(),
         .backend = cli_ok.asBackend(),
@@ -4118,13 +4380,14 @@ test "TRM-CLI-001.I4 prepareEnvironment queries real CliSbxBackend argv [sbx ls 
         .runner = .{ .ctx = &cap_err, .runFn = RunnerCapture.runFn },
     });
     var store_err = FakeEnvStore{ .local_exists = true };
+    store_err.setAgent("claude");
     store_err.setEnvPaths(&.{"./sbxenv.yaml"});
     var err_pipe = try PipePair.init();
     defer err_pipe.deinit();
     try std.testing.expectError(error.SandboxCheckFailed, prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = tmp.dir,
-        .command = .{ .agent = .claude, .folders = &.{"./extra_dir"} },
+        .command = .{ .agent = "claude", .folders = &.{"./extra_dir"} },
         .workdir_basename = "proj",
         .store = store_err.asStore(),
         .backend = cli_err.asBackend(),
@@ -4138,7 +4401,7 @@ test "TRM-CLI-001.I4 prepareEnvironment queries real CliSbxBackend argv [sbx ls 
 }
 
 test "TRM-IN-001 TRM-CLI-001.S2 full runCli persists /data:ro mapping without '.' and launches expected argv" {
-    // @integration(TRM-CLI-001.S2#2495fc8a)
+    // @integration(TRM-CLI-001.S2#64d3b426)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4164,7 +4427,7 @@ test "TRM-IN-001 TRM-CLI-001.S2 full runCli persists /data:ro mapping without '.
     var spawner = TestSpawner{ .mode = .printf };
 
     const argv = [_][]const u8{
-        "perithek", "opencode", "--name", "dev-box", ".", data_ro_arg, "--", "--model", "sonnet",
+        "perithek", "run", "--agent", "opencode", "--name", "dev-box", ".", data_ro_arg, "--", "--model", "sonnet",
     };
     const code = runCli(allocator, .{
         .io = std.testing.io,
@@ -4198,11 +4461,12 @@ test "TRM-CLI-001.I2 full runCli propagates non-zero normal agent exit code and 
     defer tmp.cleanup();
 
     var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
     store.setEnvPaths(&.{"./sbxenv.yaml"});
 
     var host = try HostPty.open();
     defer host.deinit();
-    const before = host.termiosNow();
+    const before = try host.termiosNow();
     var err_pipe = try PipePair.init();
     defer err_pipe.deinit();
     var spawner = TestSpawner{ .mode = .fake_exit_7 };
@@ -4215,11 +4479,11 @@ test "TRM-CLI-001.I2 full runCli propagates non-zero normal agent exit code and 
         .spawner = spawner.spawner(),
         .loop_budget = 500,
         .poll_timeout_ms = 5,
-    }, &.{ "perithek", "claude" });
+    }, &.{ "perithek", "run" });
 
     try std.testing.expectEqual(@as(u8, 7), code);
     try std.testing.expectEqual(@as(usize, 1), spawner.spawn_count);
-    try expectSameTermios(before, host.termiosNow());
+    try expectSameTermios(before, try host.termiosNow());
     var master_storage: [32768]u8 = undefined;
     const n = host.readMaster(&master_storage);
     const out = master_storage[0..n];
@@ -4229,7 +4493,7 @@ test "TRM-CLI-001.I2 full runCli propagates non-zero normal agent exit code and 
 }
 
 test "TRM-IN-001 TRM-CLI-001.E3 full runCli present-sandbox folder mismatch prints Folders dialog hint" {
-    // @test(TRM-CLI-001.E3#d6f3af60)
+    // @test(TRM-CLI-001.E3#933c7621)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4255,7 +4519,7 @@ test "TRM-IN-001 TRM-CLI-001.E3 full runCli present-sandbox folder mismatch prin
         .env_store = store.asStore(),
         .backend = fake_backend.asBackend(),
         .spawner = spawner.spawner(),
-    }, &.{ "perithek", "claude", "--name", "present-box", "./extra" });
+    }, &.{ "perithek", "run", "--name", "present-box", "./extra" });
 
     try std.testing.expectEqual(@as(u8, 1), code);
     try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
@@ -4265,4 +4529,501 @@ test "TRM-IN-001 TRM-CLI-001.E3 full runCli present-sandbox folder mismatch prin
     var err_buf: [2048]u8 = undefined;
     const err_text = try err_pipe.readAll(&err_buf);
     try std.testing.expect(std.mem.indexOf(u8, err_text, "Folders dialog") != null);
+}
+
+// ---------------------------------------------------------------------------
+// SL-03 tests: open-ended agents, run syntax, overlays, init config loading
+// ---------------------------------------------------------------------------
+
+test "TRM-CLI-001.I1 validateAgentName accepts open-ended bare identifiers" {
+    // @test(TRM-CLI-001.I1#6a3c97dd)
+    const valid = [_][]const u8{
+        "claude", "opencode", "vibe",         "pi", "codex", "gemini-2.5", "a", "Z",
+        "0",      "9agent",   "my-agent_1.2",
+    };
+    for (valid) |name| try std.testing.expect(validateAgentName(name));
+
+    var max_buf: [63]u8 = @splat('a');
+    max_buf[0] = '9';
+    try std.testing.expect(validateAgentName(max_buf[0..]));
+    var too_long: [64]u8 = @splat('a');
+    try std.testing.expect(!validateAgentName(too_long[0..]));
+
+    const invalid = [_][]const u8{
+        "",            "-claude",   ".claude",   "_claude",
+        "has space",   "a/b",       "a:b",       "a;b",
+        "a$b",         "a'b",       "a\"b",      "a\\b",
+        "caf\xc3\xa9", "bad\nname", "bad\tname", "bad\x1bname",
+        "bad\x00name",
+    };
+    for (invalid) |name| try std.testing.expect(!validateAgentName(name));
+}
+
+test "TRM-CLI-001.I1 property: validateAgentName matches open-ended bare identifier grammar" {
+    // @test(TRM-CLI-001.I1#6a3c97dd)
+    const testutil = @import("testutil");
+    const Runner = struct {
+        fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
+            const alphabet = "abzAZ09._- /:;$\"'\\\x00\x1b\xc3\xa9\n\t";
+            var buf: [80]u8 = undefined;
+            const n = rng.intRangeAtMost(usize, 0, 70);
+            for (0..n) |i| buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+            const sample = buf[0..n];
+            var expected = sample.len >= 1 and sample.len <= 63;
+            if (expected and !std.ascii.isAlphanumeric(sample[0])) expected = false;
+            if (expected) {
+                for (sample[1..]) |c| {
+                    if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-')) {
+                        expected = false;
+                        break;
+                    }
+                }
+            }
+            try std.testing.expectEqual(expected, validateAgentName(sample));
+        }
+    };
+    try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "TRM-CLI-001.I1 parse run syntax with -a/--agent, --name, folders, and -- args" {
+    // @test(TRM-CLI-001.I1#6a3c97dd)
+    // @test(TRM-CLI-001.I5#83ec6157)
+    // @test(TRM-CLI-001.I6#da9e4326)
+    const allocator = std.testing.allocator;
+
+    var bare = try parse(allocator, &.{"run"});
+    defer bare.deinit(allocator);
+    switch (bare.command) {
+        .run => |r| {
+            try std.testing.expect(r.agent == null);
+            try std.testing.expect(r.cli_name == null);
+            try std.testing.expectEqual(@as(usize, 0), r.folders.len);
+            try std.testing.expectEqual(@as(usize, 0), r.agent_args.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var short = try parse(allocator, &.{ "run", "-a", "vibe" });
+    defer short.deinit(allocator);
+    switch (short.command) {
+        .run => |r| try std.testing.expectEqualStrings("vibe", r.agent.?),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var full = try parse(allocator, &.{ "run", "--agent", "gemini-2.5", "--name", "dev-box", ".", "/data:ro", "--", "--model", "sonnet", "--resume" });
+    defer full.deinit(allocator);
+    switch (full.command) {
+        .run => |r| {
+            try std.testing.expectEqualStrings("gemini-2.5", r.agent.?);
+            try std.testing.expectEqualStrings("dev-box", r.cli_name.?);
+            try expectArgvEquals(r.folders, &.{ ".", "/data:ro" });
+            try expectArgvEquals(r.agent_args, &.{ "--model", "sonnet", "--resume" });
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var trailing = try parse(allocator, &.{ "run", "--agent", "pi", "--" });
+    defer trailing.deinit(allocator);
+    switch (trailing.command) {
+        .run => |r| {
+            try std.testing.expectEqualStrings("pi", r.agent.?);
+            try std.testing.expectEqual(@as(usize, 0), r.agent_args.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var help = try parse(allocator, &.{ "run", "--agent", "vibe", "--help" });
+    defer help.deinit(allocator);
+    try std.testing.expect(help.command == .help);
+
+    var passthrough_help = try parse(allocator, &.{ "run", "--agent", "vibe", "--", "--help" });
+    defer passthrough_help.deinit(allocator);
+    switch (passthrough_help.command) {
+        .run => |r| try expectArgvEquals(r.agent_args, &.{"--help"}),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "TRM-CLI-001.E2 parse and runCli reject old top-level agents and bad -a/--agent with exit 2" {
+    // @test(TRM-CLI-001.E2#9cf8712b)
+    // @test(TRM-CLI-001.I1#6a3c97dd)
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"claude"}));
+    try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"opencode"}));
+    try std.testing.expectError(error.UnknownCommand, parse(allocator, &.{"vibe"}));
+    try std.testing.expectError(error.MissingCommand, parse(allocator, &.{}));
+    try std.testing.expectError(error.MissingCommand, parse(allocator, &.{"--"}));
+    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{"--bogus"}));
+    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{ "run", "-x" }));
+    try std.testing.expectError(error.UnknownFlag, parse(allocator, &.{ "run", "--force" }));
+    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "run", "--name" }));
+    try std.testing.expectError(error.MissingNameValue, parse(allocator, &.{ "run", "--name", "--" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "-a" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "--agent" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "--agent", "--" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "-a", "-claude" }));
+    try std.testing.expectError(error.MissingAgentValue, parse(allocator, &.{ "run", "--agent", "" }));
+    try std.testing.expectError(error.InvalidAgentName, parse(allocator, &.{ "run", "--agent", "bad name" }));
+    try std.testing.expectError(error.InvalidAgentName, parse(allocator, &.{ "run", "-a", "bad/slash" }));
+    try std.testing.expectError(error.InvalidAgentName, parse(allocator, &.{ "run", "-a", "a:b" }));
+
+    const e2_cases = [_][]const []const u8{
+        &.{"perithek"},
+        &.{ "perithek", "claude" },
+        &.{ "perithek", "opencode" },
+        &.{ "perithek", "unknown-agent" },
+        &.{ "perithek", "--bogus" },
+        &.{ "perithek", "run", "--force" },
+        &.{ "perithek", "run", "--agent" },
+        &.{ "perithek", "run", "-a" },
+        &.{ "perithek", "run", "--agent", "-bad" },
+        &.{ "perithek", "run", "--agent", "bad name" },
+        &.{ "perithek", "run", "-a", "bad/slash" },
+        &.{ "perithek", "run", "--name" },
+        &.{ "perithek", "run", "--name", "--" },
+    };
+    for (e2_cases) |argv| {
+        var store = FakeEnvStore{};
+        var cap = try RunCapture.init();
+        defer cap.deinit();
+        const code = cap.run(allocator, .{
+            .io = std.testing.io,
+            .env_store = store.asStore(),
+        }, argv);
+        try std.testing.expectEqual(@as(u8, 2), code);
+        try std.testing.expectEqual(@as(usize, 0), cap.out.len);
+        try std.testing.expect(std.mem.indexOf(u8, cap.err, "Usage") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cap.err, "run") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cap.err, "--agent") != null);
+        try std.testing.expectEqual(@as(usize, 0), store.read_calls);
+        try std.testing.expectEqual(@as(usize, 0), store.write_calls);
+    }
+}
+
+test "TRM-CLI-001.I7 and S3 CLI agent differing from sbxenv writes 0600 overlay last and cleans up" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    // @integration(TRM-CLI-001.S3#8e558ee6)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "tmp_overlays");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n",
+    });
+    const sentinel = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(65536));
+    defer allocator.free(sentinel);
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const temp_dir = try std.fmt.allocPrint(allocator, "{s}/tmp_overlays", .{root_buf[0..root_n]});
+    defer allocator.free(temp_dir);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root_buf[0..root_n]});
+    defer allocator.free(local_path);
+
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
+    store.setName("box-name");
+    store.setEnvPaths(&.{local_path});
+
+    var plan = try prepareEnvironment(allocator, .{
+        .io = std.testing.io,
+        .base_dir = tmp.dir,
+        .local_path = local_path,
+        .command = .{ .agent = "opencode" },
+        .workdir_basename = "proj",
+        .store = store.asStore(),
+        .temp_dir = temp_dir,
+    });
+
+    try std.testing.expectEqualStrings("opencode", plan.resolved_agent);
+    try std.testing.expectEqual(@as(usize, 0), store.write_calls);
+    try std.testing.expectEqual(@as(usize, 2), plan.snapshot.env_paths.len);
+    try std.testing.expectEqualStrings(local_path, plan.snapshot.env_paths[0]);
+    const overlay_path = plan.overlay_path.?;
+    try std.testing.expectEqualStrings(overlay_path, plan.snapshot.env_paths[1]);
+    try std.testing.expect(std.mem.startsWith(u8, overlay_path, temp_dir));
+
+    const overlay_bytes = try tmp.dir.readFileAlloc(std.testing.io, overlay_path, allocator, .limited(65536));
+    defer allocator.free(overlay_bytes);
+    try std.testing.expectEqualStrings("schemaVersion: \"1\"\nagent: opencode\n", overlay_bytes);
+    const st = try tmp.dir.statFile(std.testing.io, overlay_path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+
+    // Local sbxenv.yaml is untouched.
+    const local_after = try tmp.dir.readFileAlloc(std.testing.io, local_path, allocator, .limited(65536));
+    defer allocator.free(local_after);
+    try std.testing.expectEqualStrings(sentinel, local_after);
+
+    // managerContext consumes resolved_agent.
+    const mctx = plan.managerContext(.{ .agent = "opencode" }, "proj", "bash");
+    try std.testing.expectEqualStrings("opencode", mctx.agent);
+    try std.testing.expectEqual(@as(usize, 2), mctx.env_paths.len);
+
+    const overlay_dup = try allocator.dupe(u8, overlay_path);
+    defer allocator.free(overlay_dup);
+    plan.deinit(allocator);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, overlay_dup, .{}));
+}
+
+test "TRM-CLI-001.I7 overlay skipped when CLI agent matches merged sbxenv.yaml" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("vibe");
+    store.setEnvPaths(&.{"./sbxenv.yaml"});
+
+    var plan = try prepareEnvironment(allocator, .{
+        .io = std.testing.io,
+        .base_dir = tmp.dir,
+        .command = .{ .agent = "vibe" },
+        .workdir_basename = "proj",
+        .store = store.asStore(),
+    });
+    defer plan.deinit(allocator);
+    try std.testing.expectEqualStrings("vibe", plan.resolved_agent);
+    try std.testing.expect(plan.overlay_path == null);
+    try std.testing.expectEqual(@as(usize, 1), plan.snapshot.env_paths.len);
+}
+
+test "TRM-CLI-001.I7 omitted agent resolves from merged sbxenv.yaml" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("pi");
+    store.setEnvPaths(&.{"./sbxenv.yaml"});
+
+    var plan = try prepareEnvironment(allocator, .{
+        .io = std.testing.io,
+        .base_dir = tmp.dir,
+        .command = .{},
+        .workdir_basename = "proj",
+        .store = store.asStore(),
+    });
+    defer plan.deinit(allocator);
+    try std.testing.expectEqualStrings("pi", plan.resolved_agent);
+    try std.testing.expect(plan.overlay_path == null);
+}
+
+test "TRM-CLI-001.E3 omitted agent with missing or invalid sbxenv agent fails with diagnostic and no writes" {
+    // @test(TRM-CLI-001.E3#933c7621)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Case = struct {
+        local_exists: bool,
+        agent: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .local_exists = true, .agent = null },
+        .{ .local_exists = true, .agent = "bad/agent" },
+        .{ .local_exists = true, .agent = "has space" },
+        .{ .local_exists = true, .agent = "" },
+        .{ .local_exists = false, .agent = null },
+        .{ .local_exists = false, .agent = "claude" },
+    };
+    for (cases) |case| {
+        var store = FakeEnvStore{ .local_exists = case.local_exists };
+        if (case.agent) |a| store.setAgent(a);
+        store.setEnvPaths(&.{"./sbxenv.yaml"});
+        var err_pipe = try PipePair.init();
+        defer err_pipe.deinit();
+
+        try std.testing.expectError(error.MissingAgent, prepareEnvironment(allocator, .{
+            .io = std.testing.io,
+            .base_dir = tmp.dir,
+            .command = .{},
+            .workdir_basename = "proj",
+            .store = store.asStore(),
+            .stderr_fd = err_pipe.fds[1],
+        }));
+        var buf: [2048]u8 = undefined;
+        const err = try err_pipe.readAll(&buf);
+        try std.testing.expect(std.mem.indexOf(u8, err, "--agent") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err, "sbxenv.yaml") != null);
+        try std.testing.expectEqual(@as(usize, 0), store.write_calls);
+    }
+}
+
+test "TRM-CLI-001.E3 full runCli missing agent exits non-zero without alternate screen or writes" {
+    // @test(TRM-CLI-001.E3#933c7621)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setEnvPaths(&.{"./sbxenv.yaml"});
+
+    var host = try HostPty.open();
+    defer host.deinit();
+    var err_pipe = try PipePair.init();
+    defer err_pipe.deinit();
+    var spawner = TestSpawner{};
+
+    const code = runCli(allocator, .{
+        .io = std.testing.io,
+        .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
+        .base_dir = tmp.dir,
+        .env_store = store.asStore(),
+        .spawner = spawner.spawner(),
+    }, &.{ "perithek", "run" });
+    try std.testing.expect(code != 0);
+    try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
+    try std.testing.expectEqual(@as(usize, 0), store.write_calls);
+    var master_buf: [1024]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
+    var err_buf: [4096]u8 = undefined;
+    const err_text = try err_pipe.readAll(&err_buf);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "--agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "sbxenv.yaml") != null);
+}
+
+test "TRM-CLI-001 allocating prepareEnvironment with overlay is OOM-safe and leaves no temp files" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "overlays");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n",
+    });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const temp_dir = try std.fmt.allocPrint(allocator, "{s}/overlays", .{root_buf[0..root_n]});
+    defer allocator.free(temp_dir);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root_buf[0..root_n]});
+    defer allocator.free(local_path);
+
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, base: std.Io.Dir, local: []const u8, temp: []const u8) !void {
+            var store = FakeEnvStore{ .local_exists = true };
+            store.setAgent("claude");
+            store.setEnvPaths(&.{local});
+            var plan = try prepareEnvironment(a, .{
+                .io = std.testing.io,
+                .base_dir = base,
+                .local_path = local,
+                .command = .{ .agent = "opencode" },
+                .workdir_basename = "proj",
+                .store = store.asStore(),
+                .temp_dir = temp,
+            });
+            defer plan.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ tmp.dir, local_path, temp_dir });
+
+    var overlays = try tmp.dir.openDir(std.testing.io, "overlays", .{ .iterate = true });
+    defer overlays.close(std.testing.io);
+    var it = overlays.iterate();
+    try std.testing.expect((try it.next(std.testing.io)) == null);
+}
+
+test "TRM-CLI-002.I2 and CFG-HST-001.I7 init wrappers loads only config agents; non-wrapper commands touch zero config" {
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(CFG-HST-001.I7#707625c5)
+    const allocator = std.testing.allocator;
+    const agents = [_][]const u8{ "claude", "vibe" };
+    const expected = try shell_init.initScriptAlloc(allocator, .bash, true, &agents);
+    defer allocator.free(expected);
+
+    const Loader = struct {
+        var calls: usize = 0;
+        fn load(
+            _: std.Io,
+            alloc: std.mem.Allocator,
+            env: config.config.Env,
+        ) config.config.Error!config.HostConfig {
+            calls += 1;
+            var cfg = try config.HostConfig.defaults(alloc, env);
+            const owned = alloc.alloc([]const u8, 2) catch return error.OutOfMemory;
+            var filled: usize = 0;
+            errdefer {
+                for (owned[0..filled]) |a| alloc.free(a);
+                alloc.free(owned);
+            }
+            for ([_][]const u8{ "claude", "vibe" }, 0..) |name, i| {
+                owned[i] = alloc.dupe(u8, name) catch return error.OutOfMemory;
+                filled = i + 1;
+            }
+            for (cfg.agents) |old| alloc.free(old);
+            alloc.free(cfg.agents);
+            cfg.agents = owned;
+            return cfg;
+        }
+    };
+
+    Loader.calls = 0;
+    var store = FakeEnvStore{ .local_exists = true, .fail_read = error.ReadFailed };
+    var cap = try RunCapture.init();
+    defer cap.deinit();
+    const code = cap.run(allocator, .{
+        .io = std.testing.io,
+        .env_store = store.asStore(),
+        .config_loader = Loader.load,
+    }, &.{ "perithek", "init", "bash" });
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqual(@as(usize, 1), Loader.calls);
+    try std.testing.expectEqualStrings(expected, cap.out);
+    try std.testing.expectEqual(@as(usize, 0), cap.err.len);
+    try std.testing.expectEqual(@as(usize, 0), store.read_calls);
+    try std.testing.expectEqual(@as(usize, 0), store.write_calls);
+
+    // init --no-wrappers, completion, help, version never call config_loader.
+    const bypass = [_][]const []const u8{
+        &.{ "perithek", "--help" },
+        &.{ "perithek", "-h" },
+        &.{ "perithek", "--version" },
+        &.{ "perithek", "completion", "bash" },
+        &.{ "perithek", "completion", "zsh" },
+        &.{ "perithek", "completion", "fish" },
+        &.{ "perithek", "init", "bash", "--no-wrappers" },
+        &.{ "perithek", "init", "zsh", "--no-wrappers" },
+        &.{ "perithek", "init", "fish", "--no-wrappers" },
+    };
+    for (bypass) |argv| {
+        Loader.calls = 0;
+        var s = FakeEnvStore{ .local_exists = true, .fail_read = error.ReadFailed };
+        var c = try RunCapture.init();
+        defer c.deinit();
+        const rc = c.run(allocator, .{
+            .io = std.testing.io,
+            .env_store = s.asStore(),
+            .config_loader = Loader.load,
+        }, argv);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        try std.testing.expectEqual(@as(usize, 0), Loader.calls);
+        try std.testing.expectEqual(@as(usize, 0), s.read_calls);
+        try std.testing.expectEqual(@as(usize, 0), c.err.len);
+        try std.testing.expect(c.out.len > 0);
+    }
+
+    // Malformed host config fails init wrappers before any terminal init.
+    const FailLoader = struct {
+        fn load(
+            _: std.Io,
+            _: std.mem.Allocator,
+            _: config.config.Env,
+        ) config.config.Error!config.HostConfig {
+            return error.MalformedJson;
+        }
+    }.load;
+    var c2 = try RunCapture.init();
+    defer c2.deinit();
+    const rc2 = c2.run(allocator, .{
+        .io = std.testing.io,
+        .config_loader = FailLoader,
+    }, &.{ "perithek", "init", "bash" });
+    try std.testing.expect(rc2 != 0);
+    try std.testing.expectEqual(@as(usize, 0), c2.out.len);
+    try std.testing.expect(std.mem.indexOf(u8, c2.err, "MalformedJson") != null);
 }

@@ -1,10 +1,17 @@
 const std = @import("std");
+const config = @import("config");
 
 /// Supported host shells for init and completion subcommands (TRM-CLI-002.I1).
 pub const Shell = enum {
     bash,
     zsh,
     fish,
+};
+
+/// Explicit error set for dynamic init script generation.
+pub const InitError = error{
+    OutOfMemory,
+    InvalidAgentName,
 };
 
 /// Usage text printed to stderr on shell init/completion argument errors.
@@ -27,11 +34,17 @@ const bash_completion_script =
     \\        prev="${COMP_WORDS[COMP_CWORD-1]}"
     \\    fi
     \\
-    \\    local subcommands="claude opencode init completion"
-    \\    local flags="--name --help -h --version"
+    \\    local subcommands="run init completion"
+    \\    local flags="--help -h --version"
+    \\    local run_flags="--agent -a --name --help -h --version"
+    \\    local agents="claude opencode"
     \\    local shells="bash zsh fish"
     \\
     \\    if [[ "$prev" == "--name" ]]; then
+    \\        return 0
+    \\    fi
+    \\    if [[ "$prev" == "--agent" || "$prev" == "-a" ]]; then
+    \\        COMPREPLY=( $(compgen -W "$agents" -- "$cur") )
     \\        return 0
     \\    fi
     \\
@@ -51,9 +64,9 @@ const bash_completion_script =
     \\        completion)
     \\            COMPREPLY=( $(compgen -W "$shells" -- "$cur") )
     \\            ;;
-    \\        claude|opencode)
+    \\        run)
     \\            if [[ "$cur" == -* ]]; then
-    \\                COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+    \\                COMPREPLY=( $(compgen -W "$run_flags" -- "$cur") )
     \\            else
     \\                COMPREPLY=( $(compgen -d -- "$cur") )
     \\            fi
@@ -71,15 +84,16 @@ const zsh_completion_script =
     \\#compdef perithek
     \\
     \\_perithek() {
-    \\    local -a subcommands shells flags
+    \\    local -a subcommands shells flags run_flags agents
     \\    subcommands=(
-    \\        'claude:Run Claude Code in a sandbox'
-    \\        'opencode:Run OpenCode in a sandbox'
+    \\        'run:Run an agent in a sandbox'
     \\        'init:Print shell init script'
     \\        'completion:Print shell completion script'
     \\    )
     \\    shells=(bash zsh fish)
-    \\    flags=(--name --help -h --version)
+    \\    flags=(--help -h --version)
+    \\    run_flags=(--agent -a --name --help -h --version)
+    \\    agents=(claude opencode)
     \\
     \\    if (( CURRENT == 2 )); then
     \\        _describe 'subcommand' subcommands
@@ -98,8 +112,13 @@ const zsh_completion_script =
     \\        completion)
     \\            _describe 'shell' shells
     \\            ;;
-    \\        claude|opencode)
-    \\            _arguments '--name[override sandbox name]:name:' '--help[print help]' '-h[print help]' '--version[print version]' '*:host folder:_directories'
+    \\        run)
+    \\            _arguments \
+    \\                "-a[agent to launch]:agent:($agents)" \
+    \\                "--agent[agent to launch]:agent:($agents)" \
+    \\                '--name[override sandbox name]:name:' \
+    \\                '--help[print help]' '-h[print help]' '--version[print version]' \
+    \\                '*:host folder:_directories'
     \\            ;;
     \\    esac
     \\    return 0
@@ -112,36 +131,36 @@ const zsh_completion_script =
 ;
 
 const fish_completion_script =
-    \\complete -c perithek -f -n '__fish_use_subcommand' -a claude -d 'Run Claude Code in a sandbox'
-    \\complete -c perithek -f -n '__fish_use_subcommand' -a opencode -d 'Run OpenCode in a sandbox'
+    \\complete -c perithek -f -n '__fish_use_subcommand' -a run -d 'Run an agent in a sandbox'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a init -d 'Print shell init script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a completion -d 'Print shell completion script'
-    \\complete -c perithek -f -n '__fish_use_subcommand' -l name -r -d 'Override sandbox name'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l version -d 'Print version'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -a 'bash zsh fish' -d 'Shell'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -l no-wrappers -d 'Omit agent shell wrappers'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish' -d 'Shell'
-    \\complete -c perithek -f -n '__fish_seen_subcommand_from claude opencode' -l name -r -d 'Override sandbox name'
-    \\complete -c perithek -f -n '__fish_seen_subcommand_from claude opencode' -l help -s h -d 'Print help'
-    \\complete -c perithek -n '__fish_seen_subcommand_from claude opencode' -d 'Host folder'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode' -d 'Agent to launch'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l name -r -d 'Override sandbox name'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l version -d 'Print version'
+    \\complete -c perithek -n '__fish_seen_subcommand_from run' -d 'Host folder'
     \\
 ;
 
 const bash_wrappers_script =
     \\claude() {
     \\    if [ "$#" -eq 0 ]; then
-    \\        perithek claude
+    \\        perithek run --agent claude
     \\    else
-    \\        perithek claude -- "$@"
+    \\        perithek run --agent claude -- "$@"
     \\    fi
     \\}
     \\
     \\opencode() {
     \\    if [ "$#" -eq 0 ]; then
-    \\        perithek opencode
+    \\        perithek run --agent opencode
     \\    else
-    \\        perithek opencode -- "$@"
+    \\        perithek run --agent opencode -- "$@"
     \\    fi
     \\}
     \\
@@ -150,17 +169,17 @@ const bash_wrappers_script =
 const zsh_wrappers_script =
     \\claude() {
     \\    if (( $# == 0 )); then
-    \\        perithek claude
+    \\        perithek run --agent claude
     \\    else
-    \\        perithek claude -- "$@"
+    \\        perithek run --agent claude -- "$@"
     \\    fi
     \\}
     \\
     \\opencode() {
     \\    if (( $# == 0 )); then
-    \\        perithek opencode
+    \\        perithek run --agent opencode
     \\    else
-    \\        perithek opencode -- "$@"
+    \\        perithek run --agent opencode -- "$@"
     \\    fi
     \\}
     \\
@@ -169,17 +188,17 @@ const zsh_wrappers_script =
 const fish_wrappers_script =
     \\function claude
     \\    if test (count $argv) -eq 0
-    \\        perithek claude
+    \\        perithek run --agent claude
     \\    else
-    \\        perithek claude -- $argv
+    \\        perithek run --agent claude -- $argv
     \\    end
     \\end
     \\
     \\function opencode
     \\    if test (count $argv) -eq 0
-    \\        perithek opencode
+    \\        perithek run --agent opencode
     \\    else
-    \\        perithek opencode -- $argv
+    \\        perithek run --agent opencode -- $argv
     \\    end
     \\end
     \\
@@ -196,7 +215,7 @@ pub fn parseShell(value: []const u8) ?Shell {
 
 /// Returns the static tab completion script only for `shell` (zero wrappers).
 /// @implements(TRM-CLI-002.I4#5938d29e)
-/// @implements(TRM-CLI-002.I5#bf3b51f8)
+/// @implements(TRM-CLI-002.I5#c54f2008)
 pub fn completionScript(shell: Shell) []const u8 {
     return switch (shell) {
         .bash => bash_completion_script,
@@ -205,20 +224,118 @@ pub fn completionScript(shell: Shell) []const u8 {
     };
 }
 
-/// Returns the static shell init script for `shell`, with or without wrappers.
-/// @implements(TRM-CLI-002#775be4dd)
-/// @implements(TRM-CLI-002.I2#7f451d8e)
+/// Returns the static default shell init script for `shell`, with or without wrappers.
+/// @implements(TRM-CLI-002#b4faebe8)
+/// @implements(TRM-CLI-002.I2#5abb9da5)
 /// @implements(TRM-CLI-002.I3#e74adfae)
-/// @implements(TRM-CLI-002.I5#bf3b51f8)
+/// @implements(TRM-CLI-002.I5#c54f2008)
 pub fn initScript(shell: Shell, wrappers: bool) []const u8 {
     if (!wrappers) return completionScript(shell);
     return switch (shell) {
-        .bash => bash_wrappers_script ++ "\n" ++ bash_completion_script,
-        .zsh => zsh_wrappers_script ++ "\n" ++ zsh_completion_script,
-        .fish => fish_wrappers_script ++ "\n" ++ fish_completion_script,
+        .bash => bash_wrappers_script ++ bash_completion_script,
+        .zsh => zsh_wrappers_script ++ zsh_completion_script,
+        .fish => fish_wrappers_script ++ fish_completion_script,
     };
 }
 
+fn appendWrappers(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    shell: Shell,
+    agents: []const []const u8,
+) error{OutOfMemory}!void {
+    for (agents, 0..) |agent, i| {
+        const block = switch (shell) {
+            .bash => std.fmt.allocPrint(
+                allocator,
+                \\{s}() {{
+                \\    if [ "$#" -eq 0 ]; then
+                \\        perithek run --agent {s}
+                \\    else
+                \\        perithek run --agent {s} -- "$@"
+                \\    fi
+                \\}}
+            ,
+                .{ agent, agent, agent },
+            ),
+            .zsh => std.fmt.allocPrint(
+                allocator,
+                \\{s}() {{
+                \\    if (( $# == 0 )); then
+                \\        perithek run --agent {s}
+                \\    else
+                \\        perithek run --agent {s} -- "$@"
+                \\    fi
+                \\}}
+            ,
+                .{ agent, agent, agent },
+            ),
+            .fish => std.fmt.allocPrint(
+                allocator,
+                \\function {s}
+                \\    if test (count $argv) -eq 0
+                \\        perithek run --agent {s}
+                \\    else
+                \\        perithek run --agent {s} -- $argv
+                \\    end
+                \\end
+            ,
+                .{ agent, agent, agent },
+            ),
+        } catch return error.OutOfMemory;
+        defer allocator.free(block);
+        out.appendSlice(allocator, block) catch return error.OutOfMemory;
+        out.append(allocator, '\n') catch return error.OutOfMemory;
+        if (i + 1 < agents.len) {
+            out.append(allocator, '\n') catch return error.OutOfMemory;
+        }
+    }
+    if (agents.len > 0) {
+        out.append(allocator, '\n') catch return error.OutOfMemory;
+    }
+}
+
+/// Generates a shell init script with wrappers for validated configured `agents`
+/// plus the shell's static tab completion script. `wrappers == false` emits
+/// completion only. Re-validates every agent name as defense-in-depth.
+/// @implements(TRM-CLI-002#b4faebe8)
+/// @implements(TRM-CLI-002.I2#5abb9da5)
+/// @implements(TRM-CLI-002.I3#e74adfae)
+/// @implements(TRM-CLI-002.I5#c54f2008)
+pub fn initScriptAlloc(
+    allocator: std.mem.Allocator,
+    shell: Shell,
+    wrappers: bool,
+    agents: []const []const u8,
+) InitError![]u8 {
+    for (agents) |agent| {
+        if (!config.config.isValidShellWrapperAgent(agent)) return error.InvalidAgentName;
+    }
+    if (!wrappers) {
+        return allocator.dupe(u8, completionScript(shell)) catch return error.OutOfMemory;
+    }
+
+    var agents_line: std.ArrayList(u8) = .empty;
+    defer agents_line.deinit(allocator);
+    for (agents, 0..) |agent, i| {
+        if (i > 0) agents_line.append(allocator, ' ') catch return error.OutOfMemory;
+        agents_line.appendSlice(allocator, agent) catch return error.OutOfMemory;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    appendWrappers(allocator, &out, shell, agents) catch return error.OutOfMemory;
+    const completion = std.mem.replaceOwned(
+        u8,
+        allocator,
+        completionScript(shell),
+        "claude opencode",
+        agents_line.items,
+    ) catch return error.OutOfMemory;
+    defer allocator.free(completion);
+    out.appendSlice(allocator, completion) catch return error.OutOfMemory;
+    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -233,11 +350,17 @@ const golden_bash_completion =
     \\        prev="${COMP_WORDS[COMP_CWORD-1]}"
     \\    fi
     \\
-    \\    local subcommands="claude opencode init completion"
-    \\    local flags="--name --help -h --version"
+    \\    local subcommands="run init completion"
+    \\    local flags="--help -h --version"
+    \\    local run_flags="--agent -a --name --help -h --version"
+    \\    local agents="claude opencode"
     \\    local shells="bash zsh fish"
     \\
     \\    if [[ "$prev" == "--name" ]]; then
+    \\        return 0
+    \\    fi
+    \\    if [[ "$prev" == "--agent" || "$prev" == "-a" ]]; then
+    \\        COMPREPLY=( $(compgen -W "$agents" -- "$cur") )
     \\        return 0
     \\    fi
     \\
@@ -257,9 +380,9 @@ const golden_bash_completion =
     \\        completion)
     \\            COMPREPLY=( $(compgen -W "$shells" -- "$cur") )
     \\            ;;
-    \\        claude|opencode)
+    \\        run)
     \\            if [[ "$cur" == -* ]]; then
-    \\                COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+    \\                COMPREPLY=( $(compgen -W "$run_flags" -- "$cur") )
     \\            else
     \\                COMPREPLY=( $(compgen -d -- "$cur") )
     \\            fi
@@ -277,15 +400,16 @@ const golden_zsh_completion =
     \\#compdef perithek
     \\
     \\_perithek() {
-    \\    local -a subcommands shells flags
+    \\    local -a subcommands shells flags run_flags agents
     \\    subcommands=(
-    \\        'claude:Run Claude Code in a sandbox'
-    \\        'opencode:Run OpenCode in a sandbox'
+    \\        'run:Run an agent in a sandbox'
     \\        'init:Print shell init script'
     \\        'completion:Print shell completion script'
     \\    )
     \\    shells=(bash zsh fish)
-    \\    flags=(--name --help -h --version)
+    \\    flags=(--help -h --version)
+    \\    run_flags=(--agent -a --name --help -h --version)
+    \\    agents=(claude opencode)
     \\
     \\    if (( CURRENT == 2 )); then
     \\        _describe 'subcommand' subcommands
@@ -304,8 +428,13 @@ const golden_zsh_completion =
     \\        completion)
     \\            _describe 'shell' shells
     \\            ;;
-    \\        claude|opencode)
-    \\            _arguments '--name[override sandbox name]:name:' '--help[print help]' '-h[print help]' '--version[print version]' '*:host folder:_directories'
+    \\        run)
+    \\            _arguments \
+    \\                "-a[agent to launch]:agent:($agents)" \
+    \\                "--agent[agent to launch]:agent:($agents)" \
+    \\                '--name[override sandbox name]:name:' \
+    \\                '--help[print help]' '-h[print help]' '--version[print version]' \
+    \\                '*:host folder:_directories'
     \\            ;;
     \\    esac
     \\    return 0
@@ -318,36 +447,36 @@ const golden_zsh_completion =
 ;
 
 const golden_fish_completion =
-    \\complete -c perithek -f -n '__fish_use_subcommand' -a claude -d 'Run Claude Code in a sandbox'
-    \\complete -c perithek -f -n '__fish_use_subcommand' -a opencode -d 'Run OpenCode in a sandbox'
+    \\complete -c perithek -f -n '__fish_use_subcommand' -a run -d 'Run an agent in a sandbox'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a init -d 'Print shell init script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a completion -d 'Print shell completion script'
-    \\complete -c perithek -f -n '__fish_use_subcommand' -l name -r -d 'Override sandbox name'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l version -d 'Print version'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -a 'bash zsh fish' -d 'Shell'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -l no-wrappers -d 'Omit agent shell wrappers'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish' -d 'Shell'
-    \\complete -c perithek -f -n '__fish_seen_subcommand_from claude opencode' -l name -r -d 'Override sandbox name'
-    \\complete -c perithek -f -n '__fish_seen_subcommand_from claude opencode' -l help -s h -d 'Print help'
-    \\complete -c perithek -n '__fish_seen_subcommand_from claude opencode' -d 'Host folder'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode' -d 'Agent to launch'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l name -r -d 'Override sandbox name'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l version -d 'Print version'
+    \\complete -c perithek -n '__fish_seen_subcommand_from run' -d 'Host folder'
     \\
 ;
 
 const golden_bash_wrappers =
     \\claude() {
     \\    if [ "$#" -eq 0 ]; then
-    \\        perithek claude
+    \\        perithek run --agent claude
     \\    else
-    \\        perithek claude -- "$@"
+    \\        perithek run --agent claude -- "$@"
     \\    fi
     \\}
     \\
     \\opencode() {
     \\    if [ "$#" -eq 0 ]; then
-    \\        perithek opencode
+    \\        perithek run --agent opencode
     \\    else
-    \\        perithek opencode -- "$@"
+    \\        perithek run --agent opencode -- "$@"
     \\    fi
     \\}
     \\
@@ -356,17 +485,17 @@ const golden_bash_wrappers =
 const golden_zsh_wrappers =
     \\claude() {
     \\    if (( $# == 0 )); then
-    \\        perithek claude
+    \\        perithek run --agent claude
     \\    else
-    \\        perithek claude -- "$@"
+    \\        perithek run --agent claude -- "$@"
     \\    fi
     \\}
     \\
     \\opencode() {
     \\    if (( $# == 0 )); then
-    \\        perithek opencode
+    \\        perithek run --agent opencode
     \\    else
-    \\        perithek opencode -- "$@"
+    \\        perithek run --agent opencode -- "$@"
     \\    fi
     \\}
     \\
@@ -375,22 +504,21 @@ const golden_zsh_wrappers =
 const golden_fish_wrappers =
     \\function claude
     \\    if test (count $argv) -eq 0
-    \\        perithek claude
+    \\        perithek run --agent claude
     \\    else
-    \\        perithek claude -- $argv
+    \\        perithek run --agent claude -- $argv
     \\    end
     \\end
     \\
     \\function opencode
     \\    if test (count $argv) -eq 0
-    \\        perithek opencode
+    \\        perithek run --agent opencode
     \\    else
-    \\        perithek opencode -- $argv
+    \\        perithek run --agent opencode -- $argv
     \\    end
     \\end
     \\
 ;
-
 fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
     if (needle.len == 0) return 0;
     var count: usize = 0;
@@ -601,7 +729,7 @@ test "TRM-CLI-002 golden completion templates exact bytes and no wrappers" {
     };
     for (scripts) |script| {
         try expectNoWrappers(script);
-        for ([_][]const u8{ "claude", "opencode", "init", "completion", "name", "help", "version", "bash", "zsh", "fish", "perithek" }) |needle| {
+        for ([_][]const u8{ "run", "init", "completion", "claude", "opencode", "bash", "zsh", "fish", "perithek" }) |needle| {
             try std.testing.expect(std.mem.indexOf(u8, script, needle) != null);
         }
         try std.testing.expect(std.mem.indexOfScalar(u8, script, 0) == null);
@@ -616,24 +744,31 @@ test "TRM-CLI-002 golden completion templates exact bytes and no wrappers" {
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "_directories") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "compdef _perithek perithek") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "complete -c perithek") != null);
-    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "'__fish_seen_subcommand_from claude opencode' -d 'Host folder'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "'__fish_seen_subcommand_from run' -d 'Host folder'") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "--name") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "--agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "-a") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "--help") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "-h") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "--version") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "--name") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "--agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "-a") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "--help") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "-h") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "--version") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l help") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l agent -s a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l help -s h") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l version") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l no-wrappers") != null);
 }
 
 test "TRM-CLI-002.I2 init emits one wrapper per agent plus completion with exact array forwarding" {
-    // @test(TRM-CLI-002.I2#7f451d8e)
-    try std.testing.expectEqualStrings(golden_bash_wrappers ++ "\n" ++ golden_bash_completion, initScript(.bash, true));
-    try std.testing.expectEqualStrings(golden_zsh_wrappers ++ "\n" ++ golden_zsh_completion, initScript(.zsh, true));
-    try std.testing.expectEqualStrings(golden_fish_wrappers ++ "\n" ++ golden_fish_completion, initScript(.fish, true));
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    try std.testing.expectEqualStrings(golden_bash_wrappers ++ golden_bash_completion, initScript(.bash, true));
+    try std.testing.expectEqualStrings(golden_zsh_wrappers ++ golden_zsh_completion, initScript(.zsh, true));
+    try std.testing.expectEqualStrings(golden_fish_wrappers ++ golden_fish_completion, initScript(.fish, true));
 
     const bash_init = initScript(.bash, true);
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(bash_init, "claude()"));
@@ -653,8 +788,8 @@ test "TRM-CLI-002.I2 init emits one wrapper per agent plus completion with exact
 
     for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
         const script = initScript(shell, true);
-        try std.testing.expect(std.mem.indexOf(u8, script, "perithek claude\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, script, "perithek opencode\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent claude\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent opencode\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, script, "command claude()") == null);
         try std.testing.expect(std.mem.indexOf(u8, script, "tmux") == null);
         try std.testing.expect(std.mem.indexOf(u8, script, "sbx") == null);
@@ -675,7 +810,7 @@ test "TRM-CLI-002.I3 init --no-wrappers equals completion-only output" {
 }
 
 test "TRM-CLI-002.I5 scripts are static, deterministic, and have zero interpolation" {
-    // @test(TRM-CLI-002.I5#bf3b51f8)
+    // @test(TRM-CLI-002.I5#c54f2008)
     for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
         const a = completionScript(shell);
         const b = completionScript(shell);
@@ -690,8 +825,8 @@ test "TRM-CLI-002.I5 scripts are static, deterministic, and have zero interpolat
 }
 
 test "TRM-CLI-002.S1 and I2 bash init wrappers forward after --, preserve words, and command bypasses" {
-    // @integration(TRM-CLI-002.S1#57cb9725)
-    // @test(TRM-CLI-002.I2#7f451d8e)
+    // @integration(TRM-CLI-002.S1#85c82d26)
+    // @test(TRM-CLI-002.I2#5abb9da5)
     const allocator = std.testing.allocator;
     const bash_path = findInPath(allocator, "bash") orelse return error.SkipZigTest;
     defer allocator.free(bash_path);
@@ -718,11 +853,11 @@ test "TRM-CLI-002.S1 and I2 bash init wrappers forward after --, preserve words,
         \\claude
         \\claude --resume --model "sonnet 4" '$(touch INJECTED_PWN)' '*' --flag=val
         \\command claude --version direct-arg
-        \\perithek claude --name dev-box
+        \\perithek run --name dev-box --agent claude
         \\opencode
         \\opencode --model opus
         \\command opencode --help
-        \\perithek opencode --name box2 -- --check
+        \\perithek run --agent opencode --name box2 -- --check
         \\
     );
 
@@ -737,9 +872,13 @@ test "TRM-CLI-002.S1 and I2 bash init wrappers forward after --, preserve words,
     defer allocator.free(calls);
     const expected_calls =
         \\BEGIN perithek
+        \\ARG=run
+        \\ARG=--agent
         \\ARG=claude
         \\END
         \\BEGIN perithek
+        \\ARG=run
+        \\ARG=--agent
         \\ARG=claude
         \\ARG=--
         \\ARG=--resume
@@ -750,20 +889,28 @@ test "TRM-CLI-002.S1 and I2 bash init wrappers forward after --, preserve words,
         \\ARG=--flag=val
         \\END
         \\BEGIN perithek
-        \\ARG=claude
+        \\ARG=run
         \\ARG=--name
         \\ARG=dev-box
+        \\ARG=--agent
+        \\ARG=claude
         \\END
         \\BEGIN perithek
+        \\ARG=run
+        \\ARG=--agent
         \\ARG=opencode
         \\END
         \\BEGIN perithek
+        \\ARG=run
+        \\ARG=--agent
         \\ARG=opencode
         \\ARG=--
         \\ARG=--model
         \\ARG=opus
         \\END
         \\BEGIN perithek
+        \\ARG=run
+        \\ARG=--agent
         \\ARG=opencode
         \\ARG=--name
         \\ARG=box2
@@ -859,11 +1006,26 @@ test "TRM-CLI-002.I4 bash completion resolves subcommands, flags, shells, and re
         \\COMPREPLY=()
         \\_perithek_completions
         \\printf 'SHELL:%s\n' "${COMPREPLY[@]}"
-        \\COMP_WORDS=(perithek claude "")
+        \\COMP_WORDS=(perithek run "")
         \\COMP_CWORD=2
         \\COMPREPLY=()
         \\_perithek_completions
         \\printf 'DIR:%s\n' "${COMPREPLY[@]}"
+        \\COMP_WORDS=(perithek run "-")
+        \\COMP_CWORD=2
+        \\COMPREPLY=()
+        \\_perithek_completions
+        \\printf 'FLAG:%s\n' "${COMPREPLY[@]}"
+        \\COMP_WORDS=(perithek run --agent "")
+        \\COMP_CWORD=3
+        \\COMPREPLY=()
+        \\_perithek_completions
+        \\printf 'AGENT:%s\n' "${COMPREPLY[@]}"
+        \\COMP_WORDS=(perithek run -a "")
+        \\COMP_CWORD=3
+        \\COMPREPLY=()
+        \\_perithek_completions
+        \\printf 'SHORT_AGENT:%s\n' "${COMPREPLY[@]}"
         \\
     ;
     var run = try runShellStdin(allocator, &.{ bash_path, "--noprofile", "--norc" }, script, tmp.dir, null);
@@ -871,10 +1033,18 @@ test "TRM-CLI-002.I4 bash completion resolves subcommands, flags, shells, and re
     if (run.exitCode() != 0) std.debug.print("bash completion stderr: {s}\n", .{run.stderr});
     try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
 
-    for ([_][]const u8{ "TOP:claude", "TOP:opencode", "TOP:init", "TOP:completion", "TOP:--name", "TOP:--version" }) |needle| {
+    for ([_][]const u8{ "TOP:run", "TOP:init", "TOP:completion", "TOP:--help", "TOP:-h", "TOP:--version" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, run.stdout, "TOP:claude") == null);
+    try std.testing.expect(std.mem.indexOf(u8, run.stdout, "TOP:opencode") == null);
     for ([_][]const u8{ "SHELL:bash", "SHELL:zsh", "SHELL:fish" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
+    }
+    for ([_][]const u8{ "FLAG:--agent", "FLAG:-a", "FLAG:--name", "FLAG:--help", "FLAG:--version" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
+    }
+    for ([_][]const u8{ "AGENT:claude", "AGENT:opencode", "SHORT_AGENT:claude", "SHORT_AGENT:opencode" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, run.stdout, "DIR:dir_alpha") != null);
@@ -908,15 +1078,15 @@ test "TRM-CLI-002.S2 zsh completion syntax and function registration when zsh av
 
 test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
     // @integration(TRM-CLI-002.S3#f343c4f5)
-    // @test(TRM-CLI-002.I2#7f451d8e)
+    // @test(TRM-CLI-002.I2#5abb9da5)
     // Non-skipping structural checks for fish even when fish is not installed.
     const fish_script = initScript(.fish, true);
-    try std.testing.expectEqualStrings(golden_fish_wrappers ++ "\n" ++ golden_fish_completion, fish_script);
+    try std.testing.expectEqualStrings(golden_fish_wrappers ++ golden_fish_completion, fish_script);
     try std.testing.expectEqual(@as(usize, 2), countOccurrences(fish_script, "function "));
     try std.testing.expect(std.mem.startsWith(u8, fish_script, "function claude\n"));
     try std.testing.expect(std.mem.indexOf(u8, fish_script, "if test (count $argv) -eq 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fish_script, "perithek claude -- $argv\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fish_script, "perithek opencode -- $argv\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fish_script, "perithek run --agent claude -- $argv\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fish_script, "perithek run --agent opencode -- $argv\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fish_script, "complete -c perithek") != null);
     // Every if inside each function plus the function itself closes with `end`.
     var line_it = std.mem.splitScalar(u8, fish_script, '\n');
@@ -950,7 +1120,7 @@ test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
         \\claude
         \\claude --resume "sonnet 4" '*'
         \\command claude --version
-        \\perithek claude --name dev-box
+        \\perithek run --agent claude --name dev-box
         \\
     ;
     var run = try runShellStdin(allocator, &.{ fish_path, "--no-config" }, inner, tmp.dir, &env_map);
@@ -961,12 +1131,149 @@ test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
     const calls = try readTmpFile(allocator, tmp.dir, "calls.log");
     defer allocator.free(calls);
     try std.testing.expectEqualStrings(
-        "BEGIN perithek\nARG=claude\nEND\n" ++
-            "BEGIN perithek\nARG=claude\nARG=--\nARG=--resume\nARG=sonnet 4\nARG=*\nEND\n" ++
-            "BEGIN perithek\nARG=claude\nARG=--name\nARG=dev-box\nEND\n",
+        "BEGIN perithek\nARG=run\nARG=--agent\nARG=claude\nEND\n" ++
+            "BEGIN perithek\nARG=run\nARG=--agent\nARG=claude\nARG=--\nARG=--resume\nARG=sonnet 4\nARG=*\nEND\n" ++
+            "BEGIN perithek\nARG=run\nARG=--agent\nARG=claude\nARG=--name\nARG=dev-box\nEND\n",
         calls,
     );
     const direct = try readTmpFile(allocator, tmp.dir, "direct.log");
     defer allocator.free(direct);
     try std.testing.expectEqualStrings("BEGIN claude\nARG=--version\nEND\n", direct);
+}
+
+test "TRM-CLI-002.I2 initScriptAlloc emits dynamic wrappers for custom configured agents" {
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I5#c54f2008)
+    const allocator = std.testing.allocator;
+    const agents = [_][]const u8{ "vibe", "pi" };
+
+    for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+        const script = try initScriptAlloc(allocator, shell, true, &agents);
+        defer allocator.free(script);
+        try std.testing.expect(std.mem.indexOfScalar(u8, script, 0) == null);
+
+        switch (shell) {
+            .bash, .zsh => {
+                try std.testing.expectEqual(@as(usize, 1), countOccurrences(script, "vibe()"));
+                try std.testing.expectEqual(@as(usize, 1), countOccurrences(script, "pi()"));
+                try std.testing.expect(std.mem.indexOf(u8, script, "claude()") == null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "opencode()") == null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent vibe\n") != null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent vibe -- \"$@\"\n") != null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent pi -- \"$@\"\n") != null);
+                try std.testing.expectEqual(@as(usize, 2), countOccurrences(script, "-- \"$@\""));
+            },
+            .fish => {
+                try std.testing.expectEqual(@as(usize, 1), countOccurrences(script, "function vibe\n"));
+                try std.testing.expectEqual(@as(usize, 1), countOccurrences(script, "function pi\n"));
+                try std.testing.expect(std.mem.indexOf(u8, script, "function claude\n") == null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "function opencode\n") == null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent vibe\n") != null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent vibe -- $argv\n") != null);
+                try std.testing.expect(std.mem.indexOf(u8, script, "perithek run --agent pi -- $argv\n") != null);
+            },
+        }
+        // Completion portion carries configured agent names instead of defaults.
+        try std.testing.expect(std.mem.indexOf(u8, script, "vibe pi") != null);
+        try std.testing.expect(std.mem.indexOf(u8, script, "claude opencode") == null);
+        // Completion-only part remains present.
+        try std.testing.expect(std.mem.indexOf(u8, script, "perithek") != null);
+    }
+
+    // Empty agent list emits completion only (no wrappers) and valid empty agent slot.
+    for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+        const script = try initScriptAlloc(allocator, shell, true, &.{});
+        defer allocator.free(script);
+        try expectNoWrappers(script);
+        try std.testing.expect(std.mem.indexOf(u8, script, "perithek") != null);
+        if (shell == .bash) {
+            try std.testing.expect(std.mem.indexOf(u8, script, "local agents=\"\"") != null);
+        }
+    }
+
+    // wrappers=false emits static completion only.
+    for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+        const script = try initScriptAlloc(allocator, shell, false, &agents);
+        defer allocator.free(script);
+        try std.testing.expectEqualStrings(completionScript(shell), script);
+    }
+}
+
+test "TRM-CLI-002.I2 initScriptAlloc rejects invalid agent names defense-in-depth" {
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I5#c54f2008)
+    const allocator = std.testing.allocator;
+    const bad = [_][]const u8{
+        "perithek",  "Perithek", "if",     "then",    "1agent",   "bad name",
+        "claude;id", "a/b",      "quote'", "dollar$", "dot.name", "",
+    };
+    for (bad) |name| {
+        const agents = [_][]const u8{name};
+        for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+            try std.testing.expectError(
+                error.InvalidAgentName,
+                initScriptAlloc(allocator, shell, true, &agents),
+            );
+        }
+    }
+    var long_name: [64]u8 = @splat('x');
+    const long_agents = [_][]const u8{long_name[0..]};
+    try std.testing.expectError(error.InvalidAgentName, initScriptAlloc(allocator, .bash, true, &long_agents));
+    // Mixed valid+invalid list fails before emitting anything.
+    const mixed = [_][]const u8{ "vibe", "bad name" };
+    try std.testing.expectError(error.InvalidAgentName, initScriptAlloc(allocator, .bash, true, &mixed));
+}
+
+test "TRM-CLI-002.I2 initScriptAlloc OOM cleans up on all allocation failures" {
+    // @test(TRM-CLI-002.I5#c54f2008)
+    const agents = [_][]const u8{ "claude", "vibe", "pi" };
+    const Runner = struct {
+        fn run(allocator: std.mem.Allocator, shell: Shell, list: []const []const u8) !void {
+            const script = try initScriptAlloc(allocator, shell, true, list);
+            allocator.free(script);
+        }
+    };
+    for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ shell, &agents });
+    }
+}
+
+test "TRM-CLI-002.I2 shell syntax check: bash -n and fish -n accept dynamic scripts" {
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    const allocator = std.testing.allocator;
+    const agents = [_][]const u8{ "claude", "vibe", "pi" };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const bash_script = try initScriptAlloc(allocator, .bash, true, &agents);
+    defer allocator.free(bash_script);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "init.bash", .data = bash_script });
+    if (findInPath(allocator, "bash")) |bash_path| {
+        defer allocator.free(bash_path);
+        var run = try runShellStdin(allocator, &.{ bash_path, "--noprofile", "--norc", "-n", "init.bash" }, "", tmp.dir, null);
+        defer run.deinit(allocator);
+        try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
+    }
+
+    const fish_script = try initScriptAlloc(allocator, .fish, true, &agents);
+    defer allocator.free(fish_script);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "init.fish", .data = fish_script });
+    if (findInPath(allocator, "fish")) |fish_path| {
+        defer allocator.free(fish_path);
+        var run = try runShellStdin(allocator, &.{ fish_path, "--no-config", "-n", "init.fish" }, "", tmp.dir, null);
+        defer run.deinit(allocator);
+        if (run.exitCode() != 0) std.debug.print("fish -n stderr: {s}\n", .{run.stderr});
+        try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
+    }
+
+    const zsh_script = try initScriptAlloc(allocator, .zsh, true, &agents);
+    defer allocator.free(zsh_script);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "init.zsh", .data = zsh_script });
+    if (findInPath(allocator, "zsh")) |zsh_path| {
+        defer allocator.free(zsh_path);
+        var run = try runShellStdin(allocator, &.{ zsh_path, "-f", "-n", "init.zsh" }, "", tmp.dir, null);
+        defer run.deinit(allocator);
+        if (run.exitCode() != 0) std.debug.print("zsh -n stderr: {s}\n", .{run.stderr});
+        try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
+    }
 }

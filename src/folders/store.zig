@@ -155,7 +155,7 @@ pub const Store = struct {
         const doc = &existing_doc.?;
         if (is_fresh) {
             doc.setSchemaVersionIfMissing(allocator) catch |err| return mapWriteCodecError(err);
-            doc.setAgentIfMissing(allocator, request.agent.literal()) catch |err| return mapWriteCodecError(err);
+            doc.setAgentIfMissing(allocator, request.agent) catch |err| return mapWriteCodecError(err);
             doc.setNameIfMissing(allocator, request.cli_name orelse request.derived_name) catch |err| return mapWriteCodecError(err);
             doc.setWorkspaceIfMissing(allocator, ".") catch |err| return mapWriteCodecError(err);
         }
@@ -457,7 +457,7 @@ test "FLD-STR-001.I1 default local path and envStore seam read missing" {
     const allocator = std.testing.allocator;
     try std.testing.expectEqualStrings("./sbxenv.yaml", default_local_path);
     const req = terminal.cli.WriteLocalRequest{
-        .agent = .claude,
+        .agent = "claude",
         .derived_name = "demo",
         .additional_workspaces = &.{},
     };
@@ -499,7 +499,7 @@ test "FLD-STR-001.S1 adds mapping readOnly true into additionalWorkspaces and pr
     var store = Store{};
     try store.writeLocal(std.testing.io, allocator, .{
         .local_path = local_path,
-        .agent = .claude,
+        .agent = "claude",
         .derived_name = "repo",
         .additional_workspaces = &.{.{ .path = docs_path, .read_only = true }},
     });
@@ -604,7 +604,7 @@ test "FLD-STR-001.E1 atomic write faults leave previous sbxenv intact with no st
         var store = Store{ .hooks = .{ .fault = case.fault } };
         try std.testing.expectError(case.expected, store.writeLocal(std.testing.io, allocator, .{
             .local_path = local_path,
-            .agent = .claude,
+            .agent = "claude",
             .derived_name = "changed",
             .additional_workspaces = &.{.{ .path = data_path }},
         }));
@@ -618,7 +618,7 @@ test "FLD-STR-001.E1 atomic write faults leave previous sbxenv intact with no st
         const es = vtable_store.asEnvStore();
         try std.testing.expectError(error.WriteFailed, es.writeLocal(std.testing.io, allocator, .{
             .local_path = local_path,
-            .agent = .claude,
+            .agent = "claude",
             .derived_name = "changed",
             .additional_workspaces = &.{.{ .path = data_path }},
         }));
@@ -638,7 +638,7 @@ test "FLD-STR-001.E2 malformed local YAML is rejected leaving file untouched" {
     try std.testing.expectError(error.MalformedEnvironment, store.readMerged(std.testing.io, allocator, local_path, null));
     try std.testing.expectError(error.MalformedEnvironment, store.writeLocal(std.testing.io, allocator, .{
         .local_path = local_path,
-        .agent = .claude,
+        .agent = "claude",
         .derived_name = "demo",
         .additional_workspaces = &.{},
     }));
@@ -679,7 +679,7 @@ test "FLD-STR-001.I7 validates host, realpath canonical and container target pat
     for (bad_mounts) |mount| {
         try std.testing.expectError(error.WriteFailed, store.writeLocal(std.testing.io, allocator, .{
             .local_path = local_path,
-            .agent = .claude,
+            .agent = "claude",
             .derived_name = "changed",
             .additional_workspaces = &.{mount},
         }));
@@ -690,7 +690,7 @@ test "FLD-STR-001.I7 validates host, realpath canonical and container target pat
 
     try store.writeLocal(std.testing.io, allocator, .{
         .local_path = local_path,
-        .agent = .claude,
+        .agent = "claude",
         .derived_name = "changed",
         .additional_workspaces = &.{.{ .path = good_path, .target = "/workspace/good" }},
     });
@@ -744,7 +744,7 @@ test "FLD-STR-001.I5 updates preserve header, file name, workspace clone, sectio
     const store = Store{};
     try store.writeLocal(std.testing.io, allocator, .{
         .local_path = local_path,
-        .agent = .claude,
+        .agent = "claude",
         .cli_name = "temporary-cli-name",
         .derived_name = "derived-name",
         .additional_workspaces = &.{.{ .path = extra_path }},
@@ -792,7 +792,7 @@ test "FLD-STR-001.I5 existing template overlay write preserves header and templa
     const store = Store{};
     try store.writeLocal(std.testing.io, allocator, .{
         .local_path = local_path,
-        .agent = .opencode,
+        .agent = "opencode",
         .cli_name = "temporary-name",
         .derived_name = "derived-name",
         .additional_workspaces = &.{.{ .path = extra_path, .read_only = true }},
@@ -860,7 +860,7 @@ test "FLD-STR-001.I1 envStore seam writes fresh local file with defaults and rea
     const es = store.asEnvStore();
     try es.writeLocal(std.testing.io, allocator, .{
         .local_path = local_path,
-        .agent = .claude,
+        .agent = "claude",
         .cli_name = "fresh-name",
         .derived_name = "derived",
         .additional_workspaces = &.{},

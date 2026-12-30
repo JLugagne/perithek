@@ -12,7 +12,7 @@ pub const secrets = @import("secrets");
 
 /// Composition root. Dispatches TRM-IN-001 (agent invocation) and TRM-IN-002
 /// (`init` / `completion` and help/version) via `terminal.cli`.
-/// @implements(TRM-IN-001#f0625cb9)
+/// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
 pub fn main(init: std.process.Init) u8 {
     return terminal.cli.runFromInitWithRunner(init, build_options.version, tui.session.runner());

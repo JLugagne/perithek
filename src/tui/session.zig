@@ -522,7 +522,7 @@ fn runSessionLoop(
 
     var osc_writer = OscWriter{ .fd = request.streams.stdout_fd };
     var osc2_ctl = osc2.Osc2Controller.init(allocator, .{
-        .agent = request.command.agent.literal(),
+        .agent = request.plan.resolved_agent,
         .sandbox = request.plan.resolved_name.slice(),
         .bell_alert = request.host_config.bell_alert,
         .writer = osc_writer.port(),
@@ -590,7 +590,7 @@ fn runSessionLoop(
 
     var bar_state = status_bar.StatusBarState{
         .sandbox_name = request.plan.resolved_name.slice(),
-        .agent_name = request.command.agent.literal(),
+        .agent_name = request.plan.resolved_agent,
         .template_name = null,
         .host_shortcut = request.host_config.host_shortcut,
         .guest_shortcut = request.host_config.guest_shortcut,
@@ -661,7 +661,7 @@ fn runSessionLoop(
             result.exit_code = router.exitCode();
             if (result.exit_code != 0) {
                 result.agent_failed = true;
-                result.agent_name = request.command.agent.literal();
+                result.agent_name = request.plan.resolved_agent;
                 if (!agent_exit_tail_captured) tail.* = .{};
             }
             return result;
@@ -908,7 +908,8 @@ test "SessionRunner hook dispatches via terminal.cli.runCli" {
             const paths = try alloc.alloc([]const u8, 1);
             errdefer alloc.free(paths);
             paths[0] = try alloc.dupe(u8, "./sbxenv.yaml");
-            return .{ .local_exists = true, .env_paths = paths };
+            const agent = try alloc.dupe(u8, "claude");
+            return .{ .local_exists = true, .agent = agent, .env_paths = paths };
         }
 
         fn writeLocalFn(
@@ -963,7 +964,7 @@ test "SessionRunner hook dispatches via terminal.cli.runCli" {
     var pty = try HostPty.open();
     defer pty.deinit();
     var rec = Recording{};
-    const argv = [_][]const u8{ "perithek", "claude", "--name", "hook-box" };
+    const argv = [_][]const u8{ "perithek", "run", "--name", "hook-box" };
     const code = terminal.cli.runCli(allocator, .{
         .io = std.testing.io,
         .streams = .{ .stdin_fd = pty.slave, .stdout_fd = pty.slave, .stderr_fd = pty.slave },

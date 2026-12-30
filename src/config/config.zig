@@ -17,6 +17,8 @@ pub const Error = error{
     DuplicateShortcut,
     InvalidVmShell,
     InvalidTemplatesDir,
+    InvalidAgentName,
+    DuplicateAgentName,
 };
 
 pub const default_host_shortcut = shortcut.Chord{
@@ -31,14 +33,52 @@ pub const default_guest_shortcut = shortcut.Chord{
 
 const max_config_bytes: usize = 1024 * 1024;
 
+const max_agent_name_len: usize = 63;
+
+const default_agents = [_][]const u8{ "claude", "opencode" };
+
+const reserved_shell_keywords = [_][]const u8{
+    "if",       "then",     "else",    "elif",  "fi",     "case",
+    "esac",     "for",      "while",   "until", "do",     "done",
+    "in",       "function", "select",  "time",  "coproc", "begin",
+    "end",      "switch",   "and",     "or",    "not",    "break",
+    "continue", "return",   "exit",    "exec",  "eval",   "command",
+    "builtin",  "source",   "set",     "unset", "export", "local",
+    "readonly", "alias",    "unalias", "cd",    "test",   "true",
+    "false",
+};
+
+fn isReservedShellKeyword(name: []const u8) bool {
+    for (reserved_shell_keywords) |keyword| {
+        if (std.mem.eql(u8, name, keyword)) return true;
+    }
+    return false;
+}
+
+/// Returns whether `name` is a valid shell-safe wrapper agent identifier
+/// (`^[a-zA-Z][a-zA-Z0-9_-]{0,62}$`, excluding `"perithek"` and reserved
+/// POSIX/bash/zsh/fish shell keywords).
+/// @implements(CFG-HST-001.I6#398543fb)
+pub fn isValidShellWrapperAgent(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_agent_name_len) return false;
+    if (!std.ascii.isAlphabetic(name[0])) return false;
+    for (name[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "perithek")) return false;
+    if (isReservedShellKeyword(name)) return false;
+    return true;
+}
+
 pub const HostConfig = struct {
     host_shortcut: shortcut.Chord,
     guest_shortcut: shortcut.Chord,
     bell_alert: bool,
     vm_shell: []u8,
     templates_dir: ?[]u8,
+    agents: []const []const u8,
 
-    /// @implements(CFG-HST-001.I2#7c63cbed)
+    /// @implements(CFG-HST-001.I2#915cc4fe)
     /// @implements(CFG-HST-001.I3#3bbf643d)
     /// @implements(CFG-HST-001.S1#4262e7cf)
     pub fn defaults(allocator: std.mem.Allocator, env: Env) Error!HostConfig {
@@ -48,18 +88,34 @@ pub const HostConfig = struct {
         }
         const shell = try allocator.dupe(u8, "bash");
         errdefer allocator.free(shell);
+        const agents = try allocator.alloc([]const u8, default_agents.len);
+        var filled: usize = 0;
+        errdefer {
+            for (agents[0..filled]) |agent| allocator.free(agent);
+            allocator.free(agents);
+        }
+        for (default_agents, 0..) |name, i| {
+            agents[i] = try allocator.dupe(u8, name);
+            filled = i + 1;
+        }
         return .{
             .host_shortcut = default_host_shortcut,
             .guest_shortcut = default_guest_shortcut,
             .bell_alert = false,
             .vm_shell = shell,
             .templates_dir = templates,
+            .agents = agents,
         };
     }
 
+    /// Frees memory owned by the host configuration.
     pub fn deinit(self: *HostConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.vm_shell);
         if (self.templates_dir) |path| allocator.free(path);
+        if (self.agents.len > 0) {
+            for (self.agents) |agent| allocator.free(agent);
+            allocator.free(self.agents);
+        }
         self.* = undefined;
     }
 };
@@ -99,13 +155,13 @@ fn hasWhitespace(value: []const u8) bool {
     return false;
 }
 
-/// @implements(CFG-HST-001.I6#05980353)
+/// @implements(CFG-HST-001.I6#398543fb)
 fn validateVmShell(value: []const u8) Error!void {
     if (value.len == 0 or hasWhitespace(value)) return error.InvalidVmShell;
     security.input.validateHostPath(value) catch return error.InvalidVmShell;
 }
 
-/// @implements(CFG-HST-001.I6#05980353)
+/// @implements(CFG-HST-001.I6#398543fb)
 fn validateTemplatesDir(value: []const u8) Error!void {
     security.input.validateHostPath(value) catch return error.InvalidTemplatesDir;
 }
@@ -113,12 +169,12 @@ fn validateTemplatesDir(value: []const u8) Error!void {
 /// Parses host JSON config. Unknown keys are rejected so secret values can
 /// never be stored in the host config file.
 ///
-/// @implements(CFG-HST-001#cc93b1d3)
-/// @implements(CFG-HST-001.I2#7c63cbed)
+/// @implements(CFG-HST-001#b6be93f3)
+/// @implements(CFG-HST-001.I2#915cc4fe)
 /// @implements(CFG-HST-001.I4#1882cda2)
 /// @implements(CFG-HST-001.I5#dc6ee189)
-/// @implements(CFG-HST-001.I6#05980353)
-/// @implements(CFG-HST-001.I7#a516032a)
+/// @implements(CFG-HST-001.I6#398543fb)
+/// @implements(CFG-HST-001.I7#707625c5)
 pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!HostConfig {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{
         .duplicate_field_behavior = .@"error",
@@ -139,6 +195,9 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
     var bell: ?bool = null;
     var shell: ?[]const u8 = null;
     var templates: ?[]const u8 = null;
+    var agents_value: ?[]const []const u8 = null;
+    var agents_storage: std.ArrayList([]const u8) = .empty;
+    defer agents_storage.deinit(allocator);
 
     var it = object.iterator();
     while (it.next()) |entry| {
@@ -171,6 +230,23 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
                 .string => |s| s,
                 else => return error.WrongType,
             };
+        } else if (std.mem.eql(u8, key, "agents")) {
+            const array = switch (value) {
+                .array => |arr| arr,
+                else => return error.WrongType,
+            };
+            for (array.items) |item| {
+                const name = switch (item) {
+                    .string => |s| s,
+                    else => return error.WrongType,
+                };
+                if (!isValidShellWrapperAgent(name)) return error.InvalidAgentName;
+                for (agents_storage.items) |existing| {
+                    if (std.mem.eql(u8, existing, name)) return error.DuplicateAgentName;
+                }
+                agents_storage.append(allocator, name) catch return error.OutOfMemory;
+            }
+            agents_value = agents_storage.items;
         } else {
             return error.UnknownKey;
         }
@@ -195,14 +271,29 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
         if (cfg.templates_dir) |old| allocator.free(old);
         cfg.templates_dir = copy;
     }
+    if (agents_value) |value| {
+        const owned = allocator.alloc([]const u8, value.len) catch return error.OutOfMemory;
+        var filled: usize = 0;
+        errdefer {
+            for (owned[0..filled]) |agent| allocator.free(agent);
+            allocator.free(owned);
+        }
+        for (value, 0..) |name, i| {
+            owned[i] = allocator.dupe(u8, name) catch return error.OutOfMemory;
+            filled = i + 1;
+        }
+        for (cfg.agents) |old| allocator.free(old);
+        allocator.free(cfg.agents);
+        cfg.agents = owned;
+    }
 
     if (cfg.host_shortcut.eql(cfg.guest_shortcut)) return error.DuplicateShortcut;
     return cfg;
 }
 
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.E1#15aa43d0)
-/// @implements(CFG-HST-001.S2#d6562ec3)
+/// @implements(CFG-HST-001.E1#5205c55f)
+/// @implements(CFG-HST-001.S2#b33ef902)
 pub fn loadFromPath(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -226,12 +317,12 @@ pub fn loadFromPath(
 /// Non-interactive CLI subcommands must dispatch before calling this loader
 /// (CFG-HST-001.I7).
 ///
-/// @implements(CFG-HST-001#cc93b1d3)
+/// @implements(CFG-HST-001#b6be93f3)
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.I2#7c63cbed)
-/// @implements(CFG-HST-001.I7#a516032a)
+/// @implements(CFG-HST-001.I2#915cc4fe)
+/// @implements(CFG-HST-001.I7#707625c5)
 /// @implements(CFG-HST-001.S1#4262e7cf)
-/// @implements(CFG-HST-001.S2#d6562ec3)
+/// @implements(CFG-HST-001.S2#b33ef902)
 pub fn load(io: std.Io, allocator: std.mem.Allocator, env: Env) Error!HostConfig {
     const path = try resolveConfigPath(allocator, env);
     defer {
@@ -323,7 +414,7 @@ test "CFG-HST-001.I1 loads config from HOME fallback when XDG is empty" {
 }
 
 test "CFG-HST-001.I2 defaults and strict unknown-key rejection" {
-    // @test(CFG-HST-001.I2#7c63cbed)
+    // @test(CFG-HST-001.I2#915cc4fe)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var cfg = try HostConfig.defaults(allocator, env);
@@ -482,7 +573,7 @@ test "CFG-HST-001.I5 property: differently cased duplicates always reject" {
 }
 
 test "CFG-HST-001.I6 validates vm_shell and templates_dir via security path rules" {
-    // @test(CFG-HST-001.I6#05980353)
+    // @test(CFG-HST-001.I6#398543fb)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var good = try parse(
@@ -518,7 +609,7 @@ test "CFG-HST-001.I6 validates vm_shell and templates_dir via security path rule
 }
 
 test "CFG-HST-001.I7 rejects secret-bearing config keys" {
-    // @test(CFG-HST-001.I7#a516032a)
+    // @test(CFG-HST-001.I7#707625c5)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const secret_keys = [_][]const u8{
@@ -554,10 +645,13 @@ test "CFG-HST-001.S1 missing config file loads all defaults" {
     const expected_tpl = try std.fmt.allocPrint(allocator, "{s}/perithek/templates/", .{base});
     defer allocator.free(expected_tpl);
     try std.testing.expectEqualStrings(expected_tpl, cfg.templates_dir.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.agents.len);
+    try std.testing.expectEqualStrings("claude", cfg.agents[0]);
+    try std.testing.expectEqualStrings("opencode", cfg.agents[1]);
 }
 
-test "CFG-HST-001.S2 loads all five configured values from JSON file" {
-    // @test(CFG-HST-001.S2#d6562ec3)
+test "CFG-HST-001.S2 loads all six configured values from JSON file" {
+    // @test(CFG-HST-001.S2#b33ef902)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -570,7 +664,8 @@ test "CFG-HST-001.S2 loads all five configured values from JSON file" {
         \\  "guest_shortcut": "Alt+V",
         \\  "bell_alert": true,
         \\  "vm_shell": "/bin/zsh",
-        \\  "templates_dir": "/opt/tpl"
+        \\  "templates_dir": "/opt/tpl",
+        \\  "agents": ["claude", "vibe", "pi"]
         \\}
         ,
     });
@@ -584,10 +679,14 @@ test "CFG-HST-001.S2 loads all five configured values from JSON file" {
     try std.testing.expect(cfg.bell_alert);
     try std.testing.expectEqualStrings("/bin/zsh", cfg.vm_shell);
     try std.testing.expectEqualStrings("/opt/tpl", cfg.templates_dir.?);
+    try std.testing.expectEqual(@as(usize, 3), cfg.agents.len);
+    try std.testing.expectEqualStrings("claude", cfg.agents[0]);
+    try std.testing.expectEqualStrings("vibe", cfg.agents[1]);
+    try std.testing.expectEqualStrings("pi", cfg.agents[2]);
 }
 
 test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid config" {
-    // @test(CFG-HST-001.E1#15aa43d0)
+    // @test(CFG-HST-001.E1#5205c55f)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -624,6 +723,22 @@ test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid conf
         error.InvalidTemplatesDir,
         parse(allocator, "{\"templates_dir\":\"\"}", env),
     );
+    try std.testing.expectError(
+        error.InvalidAgentName,
+        parse(allocator, "{\"agents\":[\"bad name\"]}", env),
+    );
+    try std.testing.expectError(
+        error.InvalidAgentName,
+        parse(allocator, "{\"agents\":[\"if\"]}", env),
+    );
+    try std.testing.expectError(
+        error.InvalidAgentName,
+        parse(allocator, "{\"agents\":[\"perithek\"]}", env),
+    );
+    try std.testing.expectError(
+        error.DuplicateAgentName,
+        parse(allocator, "{\"agents\":[\"claude\",\"claude\"]}", env),
+    );
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -634,4 +749,151 @@ test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid conf
         error.ConfigUnreadable,
         load(std.testing.io, allocator, .{ .xdg_config_home = base }),
     );
+}
+
+test "CFG-HST-001.I2 default agents and agents JSON parsing" {
+    // @test(CFG-HST-001.I2#915cc4fe)
+    const allocator = std.testing.allocator;
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+
+    var cfg = try HostConfig.defaults(allocator, env);
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), cfg.agents.len);
+    try std.testing.expectEqualStrings("claude", cfg.agents[0]);
+    try std.testing.expectEqualStrings("opencode", cfg.agents[1]);
+
+    var custom = try parse(allocator, "{\"agents\":[\"claude\",\"vibe\",\"pi\"]}", env);
+    defer custom.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), custom.agents.len);
+    try std.testing.expectEqualStrings("claude", custom.agents[0]);
+    try std.testing.expectEqualStrings("vibe", custom.agents[1]);
+    try std.testing.expectEqualStrings("pi", custom.agents[2]);
+
+    // Empty array is valid and emits zero wrappers.
+    var empty = try parse(allocator, "{\"agents\":[]}", env);
+    defer empty.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), empty.agents.len);
+
+    try std.testing.expectError(
+        error.WrongType,
+        parse(allocator, "{\"agents\":\"claude\"}", env),
+    );
+    try std.testing.expectError(
+        error.WrongType,
+        parse(allocator, "{\"agents\":[1]}", env),
+    );
+    try std.testing.expectError(
+        error.WrongType,
+        parse(allocator, "{\"agents\":[null]}", env),
+    );
+    try std.testing.expectError(
+        error.WrongType,
+        parse(allocator, "{\"agents\":{}}", env),
+    );
+}
+
+test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
+    // @test(CFG-HST-001.I6#398543fb)
+    const allocator = std.testing.allocator;
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+
+    const valid = [_][]const u8{
+        "claude", "opencode", "vibe", "pi", "codex", "gemini-2", "a_b", "A1", "Z",
+    };
+    for (valid) |name| {
+        try std.testing.expect(isValidShellWrapperAgent(name));
+        const json = try std.fmt.allocPrint(allocator, "{{\"agents\":[\"{s}\"]}}", .{name});
+        defer allocator.free(json);
+        var cfg = try parse(allocator, json, env);
+        defer cfg.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), cfg.agents.len);
+        try std.testing.expectEqualStrings(name, cfg.agents[0]);
+    }
+
+    var max_buf: [63]u8 = @splat('b');
+    max_buf[0] = 'a';
+    try std.testing.expect(isValidShellWrapperAgent(max_buf[0..]));
+    var too_long_buf: [64]u8 = @splat('b');
+    too_long_buf[0] = 'a';
+    try std.testing.expect(!isValidShellWrapperAgent(too_long_buf[0..]));
+
+    const invalid = [_][]const u8{
+        "",            "1abc",       "-lead",     "has space",
+        "semi;colon",  "slash/name", "dollar$x",  "quote'x",
+        "dot.name",    "colon:name", "tab\tname", "newline\nname",
+        "caf\xc3\xa9", "perithek",   "Perithek",  "if",
+        "then",        "else",       "elif",      "fi",
+        "case",        "esac",       "for",       "while",
+        "until",       "do",         "done",      "in",
+        "function",    "select",     "time",      "coproc",
+        "begin",       "end",        "switch",    "and",
+        "or",          "not",        "break",     "continue",
+        "return",      "exit",       "exec",      "eval",
+        "command",     "builtin",    "source",    "set",
+        "unset",       "export",     "local",     "readonly",
+        "alias",       "unalias",    "cd",        "test",
+        "true",        "false",
+    };
+    for (invalid) |name| {
+        try std.testing.expect(!isValidShellWrapperAgent(name));
+        const json = try std.fmt.allocPrint(allocator, "{{\"agents\":[\"{s}\"]}}", .{name});
+        defer allocator.free(json);
+        // JSON control escapes are not produced by fmt for raw tabs/newlines; skip
+        // raw-control cases that produce invalid JSON (covered by property test).
+        if (std.mem.indexOfAny(u8, name, "\t\n") != null) continue;
+        try std.testing.expectError(error.InvalidAgentName, parse(allocator, json, env));
+    }
+
+    const duplicates = [_][]const u8{
+        "{\"agents\":[\"claude\",\"claude\"]}",
+        "{\"agents\":[\"vibe\",\"claude\",\"vibe\"]}",
+        "{\"agents\":[\"claude\",\"opencode\",\"claude\"]}",
+    };
+    for (duplicates) |json| {
+        try std.testing.expectError(error.DuplicateAgentName, parse(allocator, json, env));
+    }
+}
+
+test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifier rules" {
+    // @test(CFG-HST-001.I6#398543fb)
+    const testutil = @import("testutil");
+    const Runner = struct {
+        fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
+            const alphabet = "abzAZ09_-./;: $'\"\x00\x1b\x7f\xc3\xa9\t\n";
+            var buf: [80]u8 = undefined;
+            const n = rng.intRangeAtMost(usize, 0, 72);
+            for (0..n) |i| buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+            const sample = buf[0..n];
+
+            var expected = sample.len >= 1 and sample.len <= 63;
+            if (expected) {
+                if (!std.ascii.isAlphabetic(sample[0])) expected = false;
+            }
+            if (expected) {
+                for (sample[1..]) |c| {
+                    if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) {
+                        expected = false;
+                        break;
+                    }
+                }
+            }
+            if (expected and (std.mem.eql(u8, sample, "perithek") or std.mem.eql(u8, sample, "if") or std.mem.eql(u8, sample, "then"))) {
+                expected = false;
+            }
+            try std.testing.expectEqual(expected, isValidShellWrapperAgent(sample));
+        }
+    };
+    try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "CFG-HST-001 OOM: parse with agents frees allocations on failure" {
+    // @test(CFG-HST-001.I2#915cc4fe)
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+    const Runner = struct {
+        fn run(allocator: std.mem.Allocator, e: Env) !void {
+            var cfg = try parse(allocator, "{\"agents\":[\"claude\",\"vibe\",\"pi\"],\"bell_alert\":true}", e);
+            defer cfg.deinit(allocator);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{env});
 }
