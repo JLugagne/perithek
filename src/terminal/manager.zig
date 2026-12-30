@@ -1,0 +1,1277 @@
+const std = @import("std");
+const security = @import("security");
+const sandbox = @import("sandbox");
+const pty = @import("pty.zig");
+
+pub const PtyKind = enum { agent, vm };
+pub const Focus = enum { agent, vm, menu, dialog };
+pub const NotificationLevel = enum { info, warning, @"error" };
+
+pub const max_notifications = 16;
+pub const max_notification_len = 512;
+
+pub const Error = pty.Error || error{
+    AgentNotRunning,
+    VmNotRunning,
+    NoActivePty,
+    AgentAlreadyRunning,
+    InvalidSandboxName,
+    InvalidEnvPath,
+    InvalidVmShell,
+    InvalidArgument,
+    InvalidOverlayFocus,
+};
+
+pub const Notification = struct {
+    level: NotificationLevel = .info,
+    len: usize = 0,
+    buf: [max_notification_len]u8 = @splat(0),
+
+    pub fn message(self: *const Notification) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+pub const Context = struct {
+    env_paths: []const []const u8,
+    cli_name: ?[]const u8 = null,
+    sbxenv_name: ?[]const u8 = null,
+    agent: []const u8 = "claude",
+    workdir_basename: []const u8 = "project",
+    agent_args: []const []const u8 = &.{},
+    vm_shell: []const u8 = "bash",
+    sbx_program: []const u8 = "sbx",
+};
+
+pub const OwnedArgv = struct {
+    allocator: std.mem.Allocator,
+    items: [][]const u8 = &.{},
+
+    pub fn deinit(self: *OwnedArgv) void {
+        for (self.items) |item| self.allocator.free(item);
+        if (self.items.len > 0) self.allocator.free(self.items);
+        self.* = undefined;
+    }
+
+    pub fn slice(self: *const OwnedArgv) []const []const u8 {
+        return self.items;
+    }
+};
+
+pub const SpawnRequest = struct {
+    kind: PtyKind,
+    argv: []const []const u8,
+    rows: u16,
+    cols: u16,
+    agent_generation: u64 = 0,
+};
+
+pub const Spawner = struct {
+    ctx: ?*anyopaque = null,
+    spawnFn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request: SpawnRequest) Error!*pty.PtyHandle = null,
+};
+
+pub const HostTerminal = struct {
+    ctx: ?*anyopaque = null,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        restore: *const fn (ctx: ?*anyopaque) void,
+        restoreTitle: *const fn (ctx: ?*anyopaque) void,
+    };
+};
+
+pub const Hooks = struct {
+    event_worker_ctx: ?*anyopaque = null,
+    stop_event_worker: ?*const fn (ctx: ?*anyopaque) void = null,
+    host_terminal: ?HostTerminal = null,
+};
+
+pub const Options = struct {
+    context: Context,
+    rows: u16 = 24,
+    cols: u16 = 80,
+    spawner: Spawner = .{},
+    hooks: Hooks = .{},
+    stderr_fd: ?c_int = 2,
+};
+
+pub const Event = union(enum) {
+    agent_exited: pty.ExitInfo,
+    vm_exited: pty.ExitInfo,
+    vm_fallback_started,
+    vm_failed: pty.ExitInfo,
+};
+
+/// Owns the primary agent PTY and lazy VM console PTY for one environment.
+/// @implements(TRM-PTY-001#176970bc)
+/// @implements(TRM-PTY-002#c00c4f5d)
+pub const Manager = struct {
+    allocator: std.mem.Allocator,
+    options: Options,
+    agent: ?*pty.PtyHandle = null,
+    vm: ?*pty.PtyHandle = null,
+    focus: Focus = .agent,
+    overlay_return: Focus = .agent,
+    agent_generation: u64 = 0,
+    vm_fallback_active: bool = false,
+    vm_input_received: bool = false,
+    notifications: [max_notifications]Notification = @splat(Notification{}),
+    notification_count: usize = 0,
+    event_worker_stopped: bool = false,
+    host_terminal_restored: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, options: Options) Manager {
+        return .{ .allocator = allocator, .options = options };
+    }
+
+    pub fn deinit(self: *Manager) void {
+        if (self.agent) |handle| {
+            handle.deinit();
+            self.agent = null;
+        }
+        if (self.vm) |handle| {
+            handle.deinit();
+            self.vm = null;
+        }
+    }
+
+    /// @implements(TRM-PTY-001.E1#f52d77de)
+    pub fn startup(self: *Manager) Error!void {
+        self.startAgent() catch |err| {
+            self.restoreHostTerminal(false);
+            self.pushNotification(.@"error", startupErrorMessage(err));
+            self.writeStderr(startupErrorMessage(err));
+            return err;
+        };
+    }
+
+    /// @implements(TRM-PTY-001.I1#b33c773e)
+    pub fn startAgent(self: *Manager) Error!void {
+        if (self.agent != null) return error.AgentAlreadyRunning;
+        try self.spawnAgentHandle();
+    }
+
+    /// @implements(TRM-PTY-001.S1#1b4efa8d)
+    /// @implements(TRM-PTY-001.I4#60493f4d)
+    pub fn replaceAgent(self: *Manager) Error!void {
+        if (self.agent) |old| {
+            old.resetVt();
+            _ = old.terminate();
+            old.deinit();
+            self.agent = null;
+        }
+        try self.spawnAgentHandle();
+    }
+
+    fn spawnAgentHandle(self: *Manager) Error!void {
+        var argv = try buildAgentArgv(self.allocator, self.options.context);
+        defer argv.deinit();
+        const handle = try self.spawnPty(.agent, argv.slice());
+        self.agent_generation += 1;
+        self.agent = handle;
+        self.focus = .agent;
+    }
+
+    /// @implements(TRM-PTY-002.I1#2724c628)
+    /// @implements(TRM-PTY-002.S1#c110713d)
+    pub fn guestShortcut(self: *Manager) Error!void {
+        if (self.vm == null) {
+            self.vm_fallback_active = false;
+            self.vm_input_received = false;
+            try self.spawnVmHandle(self.options.context.vm_shell);
+            self.focus = .vm;
+            return;
+        }
+        if (self.focus == .vm) {
+            self.focus = .agent;
+        } else if (self.focus == .agent) {
+            self.focus = .vm;
+        } else {
+            self.overlay_return = .agent;
+        }
+    }
+
+    fn spawnVmHandle(self: *Manager, shell: []const u8) Error!void {
+        var argv = try buildVmArgv(self.allocator, self.options.context, shell);
+        defer argv.deinit();
+        const handle = try self.spawnPty(.vm, argv.slice());
+        self.vm = handle;
+    }
+
+    pub fn sendInput(self: *Manager, bytes: []const u8) Error!void {
+        switch (self.focus) {
+            .agent => {
+                const handle = self.agent orelse return error.NoActivePty;
+                try handle.write(bytes);
+            },
+            .vm => {
+                const handle = self.vm orelse return error.NoActivePty;
+                try handle.write(bytes);
+                self.vm_input_received = true;
+            },
+            .menu, .dialog => return error.NoActivePty,
+        }
+    }
+
+    pub fn resize(self: *Manager, rows: u16, cols: u16) Error!void {
+        self.options.rows = rows;
+        self.options.cols = cols;
+        if (self.agent) |handle| try handle.resize(rows, cols);
+        if (self.vm) |handle| try handle.resize(rows, cols);
+    }
+
+    pub fn tick(self: *Manager) ?Event {
+        if (self.vm) |vm_handle| {
+            if (vm_handle.pollExit()) |info| {
+                var output_buf: [256]u8 = undefined;
+                const snapshot = vm_handle.screen(&output_buf);
+                const copy_len = @min(snapshot.len, output_buf.len);
+                var output_copy: [256]u8 = undefined;
+                @memcpy(output_copy[0..copy_len], snapshot[0..copy_len]);
+                vm_handle.deinit();
+                self.vm = null;
+                return self.handleVmExit(info, output_copy[0..copy_len]);
+            }
+        }
+        if (self.agent) |agent_handle| {
+            if (agent_handle.pollExit()) |info| {
+                agent_handle.deinit();
+                self.agent = null;
+                self.cleanupOnAgentExit();
+                return .{ .agent_exited = info };
+            }
+        }
+        return null;
+    }
+
+    fn handleVmExit(self: *Manager, info: pty.ExitInfo, output_snippet: []const u8) Event {
+        if (info.code == 127 and
+            !self.vm_fallback_active and
+            !self.vm_input_received and
+            !std.mem.eql(u8, self.options.context.vm_shell, "/bin/sh"))
+        {
+            self.vm_fallback_active = true;
+            self.spawnVmHandle("/bin/sh") catch |err| {
+                self.pushVmFailure(info, output_snippet, err);
+                self.returnFocusAfterVmExit();
+                return .{ .vm_failed = info };
+            };
+            self.vm_input_received = false;
+            return .vm_fallback_started;
+        }
+        if (info.code == 125 or info.code == 127) {
+            self.pushVmFailure(info, output_snippet, null);
+            self.returnFocusAfterVmExit();
+            return .{ .vm_failed = info };
+        }
+        self.returnFocusAfterVmExit();
+        return .{ .vm_exited = info };
+    }
+
+    fn returnFocusAfterVmExit(self: *Manager) void {
+        if (self.focus == .vm) {
+            self.focus = .agent;
+        } else if (self.focus == .menu or self.focus == .dialog) {
+            self.overlay_return = .agent;
+        }
+        self.vm_fallback_active = false;
+        self.vm_input_received = false;
+    }
+
+    /// @implements(TRM-PTY-001.I5#d0e4be71)
+    /// @implements(TRM-PTY-001.S2#3dc89ccc)
+    pub fn handleSignal(self: *Manager, signal: std.posix.SIG) pty.ExitInfo {
+        if (self.vm) |vm_handle| {
+            _ = vm_handle.terminate();
+            vm_handle.deinit();
+            self.vm = null;
+        }
+        self.stopEventWorkerOnce();
+        if (self.agent) |agent_handle| {
+            _ = agent_handle.terminate();
+            agent_handle.deinit();
+            self.agent = null;
+        }
+        self.restoreHostTerminal(true);
+        const number: u32 = @backingInt(signal);
+        return .{
+            .code = @intCast(@min(@as(u32, 255), 128 + number)),
+            .signal = number,
+        };
+    }
+
+    fn cleanupOnAgentExit(self: *Manager) void {
+        if (self.vm) |vm_handle| {
+            _ = vm_handle.terminate();
+            vm_handle.deinit();
+            self.vm = null;
+        }
+        self.stopEventWorkerOnce();
+        self.restoreHostTerminal(true);
+        self.vm_fallback_active = false;
+        self.vm_input_received = false;
+    }
+
+    fn stopEventWorkerOnce(self: *Manager) void {
+        if (self.event_worker_stopped) return;
+        self.event_worker_stopped = true;
+        if (self.options.hooks.stop_event_worker) |callback| {
+            callback(self.options.hooks.event_worker_ctx);
+        }
+    }
+
+    fn restoreHostTerminal(self: *Manager, include_title: bool) void {
+        if (self.host_terminal_restored) return;
+        if (self.options.hooks.host_terminal) |host| {
+            host.vtable.restore(host.ctx);
+            if (include_title) host.vtable.restoreTitle(host.ctx);
+            self.host_terminal_restored = true;
+        }
+    }
+
+    pub fn currentFocus(self: *const Manager) Focus {
+        return self.focus;
+    }
+
+    pub fn enterOverlay(self: *Manager, mode: Focus) Error!void {
+        if (mode != .menu and mode != .dialog) return error.InvalidOverlayFocus;
+        self.overlay_return = if (self.focus == .vm) .vm else .agent;
+        self.focus = mode;
+    }
+
+    pub fn exitOverlay(self: *Manager) void {
+        if (self.focus != .menu and self.focus != .dialog) return;
+        self.focus = switch (self.overlay_return) {
+            .vm => .vm,
+            else => .agent,
+        };
+        self.overlay_return = .agent;
+    }
+
+    pub fn overlayReturnTarget(self: *const Manager) Focus {
+        return self.overlay_return;
+    }
+
+    pub fn hasAgent(self: *const Manager) bool {
+        return self.agent != null;
+    }
+
+    pub fn hasVm(self: *const Manager) bool {
+        return self.vm != null;
+    }
+
+    pub fn agentHandle(self: *const Manager) ?*pty.PtyHandle {
+        return self.agent;
+    }
+
+    pub fn vmHandle(self: *const Manager) ?*pty.PtyHandle {
+        return self.vm;
+    }
+
+    pub fn agentScreen(self: *const Manager, dest: []u8) []const u8 {
+        if (self.agent) |handle| return handle.screen(dest);
+        return dest[0..0];
+    }
+
+    pub fn vmScreen(self: *const Manager, dest: []u8) []const u8 {
+        if (self.vm) |handle| return handle.screen(dest);
+        return dest[0..0];
+    }
+
+    pub fn agentGeneration(self: *const Manager) u64 {
+        return self.agent_generation;
+    }
+
+    pub fn notificationCount(self: *const Manager) usize {
+        return self.notification_count;
+    }
+
+    pub fn notificationAt(self: *const Manager, index: usize) ?*const Notification {
+        if (index >= self.notification_count) return null;
+        return &self.notifications[index];
+    }
+
+    pub fn latestNotification(self: *const Manager) ?*const Notification {
+        if (self.notification_count == 0) return null;
+        return &self.notifications[self.notification_count - 1];
+    }
+
+    pub fn startupErrorMessage(err: Error) []const u8 {
+        return switch (err) {
+            error.OpenPtyFailed => "failed to allocate PTY (openpty)",
+            error.ForkFailed => "failed to fork PTY child",
+            else => "failed to start agent PTY",
+        };
+    }
+
+    pub fn startupExitCode(_: Error) u8 {
+        return 1;
+    }
+
+    fn spawnPty(self: *Manager, kind: PtyKind, argv: []const []const u8) Error!*pty.PtyHandle {
+        const request = SpawnRequest{
+            .kind = kind,
+            .argv = argv,
+            .rows = self.options.rows,
+            .cols = self.options.cols,
+            .agent_generation = self.agent_generation,
+        };
+        if (self.options.spawner.spawnFn) |spawn_fn| {
+            return spawn_fn(self.options.spawner.ctx, self.allocator, request);
+        }
+        return pty.PtyHandle.spawn(self.allocator, .{
+            .argv = argv,
+            .rows = self.options.rows,
+            .cols = self.options.cols,
+        });
+    }
+
+    fn pushNotification(self: *Manager, level: NotificationLevel, raw: []const u8) void {
+        const sanitized = security.display.sanitizeUiText(self.allocator, raw) catch return;
+        defer self.allocator.free(sanitized);
+        if (self.notification_count == max_notifications) {
+            std.mem.copyForwards(
+                Notification,
+                self.notifications[0 .. max_notifications - 1],
+                self.notifications[1..max_notifications],
+            );
+            self.notification_count = max_notifications - 1;
+        }
+        var entry = Notification{ .level = level };
+        const n = @min(sanitized.len, max_notification_len);
+        @memcpy(entry.buf[0..n], sanitized[0..n]);
+        entry.len = n;
+        self.notifications[self.notification_count] = entry;
+        self.notification_count += 1;
+    }
+
+    fn pushFormattedNotification(
+        self: *Manager,
+        level: NotificationLevel,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) void {
+        const message = std.fmt.allocPrint(self.allocator, fmt, args) catch return;
+        defer self.allocator.free(message);
+        self.pushNotification(level, message);
+    }
+
+    fn pushVmFailure(self: *Manager, info: pty.ExitInfo, output_snippet: []const u8, spawn_error: ?Error) void {
+        if (spawn_error) |err| {
+            self.pushFormattedNotification(
+                .@"error",
+                "VM console failed (exit {d}): {s}",
+                .{ info.code, @errorName(err) },
+            );
+            return;
+        }
+        var snippet = std.mem.trim(u8, output_snippet, " \t\r\n");
+        if (snippet.len > 200) snippet = snippet[snippet.len - 200 ..];
+        if (snippet.len == 0) {
+            self.pushFormattedNotification(.@"error", "VM console failed (exit {d})", .{info.code});
+        } else {
+            self.pushFormattedNotification(
+                .@"error",
+                "VM console failed (exit {d}): {s}",
+                .{ info.code, snippet },
+            );
+        }
+    }
+
+    fn writeStderr(self: *Manager, message: []const u8) void {
+        const fd = self.options.stderr_fd orelse return;
+        if (fd < 0) return;
+        var offset: usize = 0;
+        while (offset < message.len) {
+            const rc = std.c.write(fd, message[offset..].ptr, message.len - offset);
+            if (rc > 0) {
+                offset += @intCast(rc);
+                continue;
+            }
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            break;
+        }
+        _ = std.c.write(fd, "\n", 1);
+    }
+};
+
+const CommandMode = enum { run, exec_it };
+
+fn appendOwnedArg(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), value: []const u8) Error!void {
+    const copy = try allocator.dupe(u8, value);
+    errdefer allocator.free(copy);
+    try list.append(allocator, copy);
+}
+
+fn buildArgvInternal(
+    allocator: std.mem.Allocator,
+    context: Context,
+    mode: CommandMode,
+    shell: ?[]const u8,
+) Error!OwnedArgv {
+    security.input.validateDirectArgv(context.sbx_program, &.{}) catch return error.InvalidArgument;
+    for (context.env_paths) |path| {
+        security.input.validateHostPath(path) catch return error.InvalidEnvPath;
+    }
+    if (context.agent_args.len > 0) {
+        security.input.validateDirectArgv(context.sbx_program, context.agent_args) catch return error.InvalidArgument;
+    }
+    if (shell) |value| {
+        if (value.len == 0) return error.InvalidVmShell;
+        security.input.validateHostPath(value) catch return error.InvalidVmShell;
+    }
+
+    const resolved = sandbox.naming.resolve(.{
+        .cli_name = context.cli_name,
+        .sbxenv_name = context.sbxenv_name,
+        .agent = context.agent,
+        .workdir_basename = context.workdir_basename,
+    }) catch return error.InvalidSandboxName;
+    const include_name = context.cli_name != null or context.sbxenv_name == null;
+
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |item| allocator.free(item);
+        list.deinit(allocator);
+    }
+
+    try appendOwnedArg(allocator, &list, context.sbx_program);
+    try appendOwnedArg(allocator, &list, "env");
+    switch (mode) {
+        .run => try appendOwnedArg(allocator, &list, "run"),
+        .exec_it => {
+            try appendOwnedArg(allocator, &list, "exec");
+            try appendOwnedArg(allocator, &list, "-it");
+        },
+    }
+    if (include_name) {
+        try appendOwnedArg(allocator, &list, "--name");
+        try appendOwnedArg(allocator, &list, resolved.slice());
+    }
+    for (context.env_paths) |path| {
+        try appendOwnedArg(allocator, &list, path);
+    }
+    switch (mode) {
+        .run => {
+            if (context.agent_args.len > 0) {
+                try appendOwnedArg(allocator, &list, "--");
+                for (context.agent_args) |arg| try appendOwnedArg(allocator, &list, arg);
+            }
+        },
+        .exec_it => {
+            try appendOwnedArg(allocator, &list, "--");
+            try appendOwnedArg(allocator, &list, shell.?);
+        },
+    }
+    return .{
+        .allocator = allocator,
+        .items = try list.toOwnedSlice(allocator),
+    };
+}
+
+/// @implements(TRM-PTY-001.I1#b33c773e)
+pub fn buildAgentArgv(allocator: std.mem.Allocator, context: Context) Error!OwnedArgv {
+    return buildArgvInternal(allocator, context, .run, null);
+}
+
+/// @implements(TRM-PTY-002.I2#266b6802)
+pub fn buildVmArgv(allocator: std.mem.Allocator, context: Context, shell: []const u8) Error!OwnedArgv {
+    return buildArgvInternal(allocator, context, .exec_it, shell);
+}
+
+const test_context = Context{
+    .env_paths = &.{ "first.yaml", "second.yaml" },
+    .sbxenv_name = "demo-env",
+    .agent = "claude",
+    .workdir_basename = "Demo",
+    .agent_args = &.{ "--resume", "--model", "x" },
+    .vm_shell = "bash",
+};
+
+const RecordedSpawn = struct {
+    kind: PtyKind = .agent,
+    argc: usize = 0,
+    argv: [20][96]u8 = @splat(@splat(0)),
+    argv_len: [20]usize = @splat(0),
+    handle: ?*pty.PtyHandle = null,
+
+    fn arg(self: *const RecordedSpawn, index: usize) []const u8 {
+        return self.argv[index][0..self.argv_len[index]];
+    }
+};
+
+const FakeSpawner = struct {
+    spawns: [16]RecordedSpawn = @splat(RecordedSpawn{}),
+    spawn_count: usize = 0,
+    fail_openpty: bool = false,
+    fail_fork: bool = false,
+    next_agent_exit: ?pty.ExitInfo = null,
+    vm_exits: [4]?pty.ExitInfo = .{ null, null, null, null },
+    vm_exit_count: usize = 0,
+
+    fn spawn(ctx: ?*anyopaque, allocator: std.mem.Allocator, request: SpawnRequest) Error!*pty.PtyHandle {
+        const self: *FakeSpawner = @ptrCast(@alignCast(ctx.?));
+        if (self.fail_openpty) return error.OpenPtyFailed;
+        if (self.fail_fork) return error.ForkFailed;
+        if (self.spawn_count >= self.spawns.len) return error.InvalidArgument;
+        const rec = &self.spawns[self.spawn_count];
+        rec.* = .{ .kind = request.kind };
+        rec.argc = @min(request.argv.len, rec.argv.len);
+        for (request.argv[0..rec.argc], 0..) |arg, index| {
+            const n = @min(arg.len, rec.argv[index].len);
+            @memcpy(rec.argv[index][0..n], arg[0..n]);
+            rec.argv_len[index] = n;
+        }
+        const exit_to_use: ?pty.ExitInfo = if (request.kind == .agent) self.next_agent_exit else blk: {
+            const index = self.vm_exit_count;
+            self.vm_exit_count += 1;
+            break :blk if (index < self.vm_exits.len) self.vm_exits[index] else null;
+        };
+        const handle = try pty.PtyHandle.initFake(allocator, exit_to_use);
+        rec.handle = handle;
+        self.spawn_count += 1;
+        return handle;
+    }
+
+    fn countKind(self: *const FakeSpawner, kind: PtyKind) usize {
+        var count: usize = 0;
+        for (self.spawns[0..self.spawn_count]) |item| {
+            if (item.kind == kind) count += 1;
+        }
+        return count;
+    }
+
+    fn lastOf(self: *const FakeSpawner, kind: PtyKind) *const RecordedSpawn {
+        var index = self.spawn_count;
+        while (index > 0) {
+            index -= 1;
+            if (self.spawns[index].kind == kind) return &self.spawns[index];
+        }
+        unreachable;
+    }
+};
+
+const HookEvent = enum { stop_worker, restore, restore_title };
+
+const HookLog = struct {
+    order: [16]HookEvent = undefined,
+    order_len: usize = 0,
+    stop_count: usize = 0,
+    restore_count: usize = 0,
+    title_count: usize = 0,
+    vm_was_null_at_stop: bool = false,
+    agent_was_null_at_restore: bool = false,
+    manager_ptr: ?*Manager = null,
+
+    fn record(self: *HookLog, event: HookEvent) void {
+        if (self.order_len < self.order.len) {
+            self.order[self.order_len] = event;
+            self.order_len += 1;
+        }
+    }
+
+    fn stopWorker(ctx: ?*anyopaque) void {
+        const self: *HookLog = @ptrCast(@alignCast(ctx.?));
+        self.stop_count += 1;
+        self.record(.stop_worker);
+        if (self.manager_ptr) |manager| {
+            self.vm_was_null_at_stop = !manager.hasVm();
+        }
+    }
+
+    fn restore(ctx: ?*anyopaque) void {
+        const self: *HookLog = @ptrCast(@alignCast(ctx.?));
+        self.restore_count += 1;
+        self.record(.restore);
+        if (self.manager_ptr) |manager| {
+            self.agent_was_null_at_restore = !manager.hasAgent() and !manager.hasVm();
+        }
+    }
+
+    fn restoreTitle(ctx: ?*anyopaque) void {
+        const self: *HookLog = @ptrCast(@alignCast(ctx.?));
+        self.title_count += 1;
+        self.record(.restore_title);
+    }
+
+    fn hostTerminal(self: *HookLog) HostTerminal {
+        return .{
+            .ctx = self,
+            .vtable = &struct {
+                const vtable = HostTerminal.VTable{
+                    .restore = HookLog.restore,
+                    .restoreTitle = HookLog.restoreTitle,
+                };
+            }.vtable,
+        };
+    }
+};
+
+fn testSleepMs(ms: u64) void {
+    var req = std.posix.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * std.time.ns_per_ms),
+    };
+    _ = std.c.nanosleep(&req, null);
+}
+
+fn expectArgv(recorded: *const RecordedSpawn, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, recorded.argc);
+    for (expected, 0..) |item, index| {
+        try std.testing.expectEqualStrings(item, recorded.arg(index));
+    }
+}
+
+fn expectArgvItems(actual: []const []const u8, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, 0..) |item, index| {
+        try std.testing.expectEqualStrings(item, actual[index]);
+    }
+}
+
+test "TRM-PTY-001.I1 agent argv uses sbx env run, ordered paths, optional name and agent args" {
+    // @test(TRM-PTY-001.I1#b33c773e)
+    const allocator = std.testing.allocator;
+
+    var cli_named = try buildAgentArgv(allocator, .{
+        .env_paths = &.{ "first.yaml", "second.yaml" },
+        .cli_name = "custom-name",
+        .sbxenv_name = "ignored-yaml",
+        .agent = "claude",
+        .workdir_basename = "Demo",
+        .agent_args = &.{ "--resume", "--model", "x" },
+    });
+    defer cli_named.deinit();
+    const expected_cli = [_][]const u8{
+        "sbx", "env", "run", "--name", "custom-name", "first.yaml", "second.yaml", "--", "--resume", "--model", "x",
+    };
+    try expectArgvItems(cli_named.slice(), &expected_cli);
+    for (cli_named.slice()) |item| {
+        try std.testing.expect(!std.mem.eql(u8, item, "--force"));
+    }
+
+    var derived = try buildAgentArgv(allocator, .{
+        .env_paths = &.{"only.yaml"},
+        .agent = "opencode",
+        .workdir_basename = "My_App",
+    });
+    defer derived.deinit();
+    const expected_derived = [_][]const u8{
+        "sbx", "env", "run", "--name", "opencode-my-app", "only.yaml",
+    };
+    try expectArgvItems(derived.slice(), &expected_derived);
+
+    var merged = try buildAgentArgv(allocator, .{
+        .env_paths = &.{"only.yaml"},
+        .sbxenv_name = "from-yaml",
+        .agent = "claude",
+        .workdir_basename = "demo",
+    });
+    defer merged.deinit();
+    const expected_merged = [_][]const u8{ "sbx", "env", "run", "only.yaml" };
+    try expectArgvItems(merged.slice(), &expected_merged);
+}
+
+test "TRM-PTY-001.I1 startAgent spawns agent PTY with deterministic backend argv" {
+    // @test(TRM-PTY-001.I1#b33c773e)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.agent));
+    try std.testing.expectEqual(@as(usize, 0), spawner.countKind(.vm));
+    try expectArgv(spawner.lastOf(.agent), &.{
+        "sbx", "env", "run", "first.yaml", "second.yaml", "--", "--resume", "--model", "x",
+    });
+}
+
+test "TRM-PTY-001.S1 replaceAgent terminates old handle and starts fresh VT state" {
+    // @integration(TRM-PTY-001.S1#1b4efa8d)
+    // @test(TRM-PTY-001.I4#60493f4d)
+    const allocator = std.testing.allocator;
+    const RealCatSpawner = struct {
+        pids: [4]std.posix.pid_t = .{ 0, 0, 0, 0 },
+        count: usize = 0,
+
+        fn spawn(ctx: ?*anyopaque, alloc: std.mem.Allocator, request: SpawnRequest) Error!*pty.PtyHandle {
+            _ = request;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const handle = try pty.PtyHandle.spawn(alloc, .{ .argv = &.{"/bin/cat"} });
+            self.pids[self.count] = handle.childPid() orelse 0;
+            self.count += 1;
+            return handle;
+        }
+    };
+
+    var spawner = RealCatSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = RealCatSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expectEqual(@as(usize, 1), spawner.count);
+
+    const old_handle = manager.agentHandle().?;
+    try old_handle.write("old-agent-screen\n");
+    var screen_buf: [1024]u8 = undefined;
+    var elapsed: u64 = 0;
+    while (elapsed < 3000) : (elapsed += 10) {
+        if (std.mem.indexOf(u8, manager.agentScreen(&screen_buf), "old-agent-screen") != null) break;
+        testSleepMs(10);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, manager.agentScreen(&screen_buf), "old-agent-screen") != null);
+
+    try manager.replaceAgent();
+    try std.testing.expectEqual(@as(usize, 2), spawner.count);
+    try std.testing.expect(spawner.pids[0] != spawner.pids[1]);
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expect(manager.hasAgent());
+
+    const fresh_screen = manager.agentScreen(&screen_buf);
+    try std.testing.expect(std.mem.indexOf(u8, fresh_screen, "old-agent-screen") == null);
+
+    try manager.agentHandle().?.write("new-agent-screen\n");
+    elapsed = 0;
+    while (elapsed < 3000) : (elapsed += 10) {
+        if (std.mem.indexOf(u8, manager.agentScreen(&screen_buf), "new-agent-screen") != null) break;
+        testSleepMs(10);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, manager.agentScreen(&screen_buf), "new-agent-screen") != null);
+}
+
+test "TRM-PTY-001.S2 normal agent exit cleans VM, stops worker, restores terminal and exits 0" {
+    // @integration(TRM-PTY-001.S2#3dc89ccc)
+    // @test(TRM-PTY-001.I5#d0e4be71)
+    const allocator = std.testing.allocator;
+    var log = HookLog{};
+    var spawner = FakeSpawner{ .next_agent_exit = .{ .code = 0 } };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        .hooks = .{
+            .event_worker_ctx = &log,
+            .stop_event_worker = HookLog.stopWorker,
+            .host_terminal = log.hostTerminal(),
+        },
+    });
+    defer manager.deinit();
+    log.manager_ptr = &manager;
+
+    try manager.startup();
+    try manager.guestShortcut();
+    try std.testing.expect(manager.hasVm());
+
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .agent_exited => |info| try std.testing.expectEqual(@as(u8, 0), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(!manager.hasAgent());
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(@as(usize, 1), log.stop_count);
+    try std.testing.expectEqual(@as(usize, 1), log.restore_count);
+    try std.testing.expectEqual(@as(usize, 1), log.title_count);
+    try std.testing.expect(log.vm_was_null_at_stop);
+    try std.testing.expect(log.agent_was_null_at_restore);
+}
+
+test "TRM-PTY-001.I5 signals terminate VM then worker then agent, restore terminal and exit 128+signal" {
+    // @test(TRM-PTY-001.I5#d0e4be71)
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { signal: std.posix.SIG, code: u8 }{
+        .{ .signal = .INT, .code = 130 },
+        .{ .signal = .TERM, .code = 143 },
+        .{ .signal = .HUP, .code = 129 },
+    };
+    for (cases) |case| {
+        var log = HookLog{};
+        var spawner = FakeSpawner{};
+        var manager = Manager.init(allocator, .{
+            .context = test_context,
+            .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+            .hooks = .{
+                .event_worker_ctx = &log,
+                .stop_event_worker = HookLog.stopWorker,
+                .host_terminal = log.hostTerminal(),
+            },
+        });
+        defer manager.deinit();
+        log.manager_ptr = &manager;
+
+        try manager.startAgent();
+        try manager.guestShortcut();
+        const info = manager.handleSignal(case.signal);
+        try std.testing.expectEqual(case.code, info.code);
+        try std.testing.expect(!manager.hasAgent());
+        try std.testing.expect(!manager.hasVm());
+        try std.testing.expectEqual(@as(usize, 1), log.stop_count);
+        try std.testing.expectEqual(@as(usize, 1), log.restore_count);
+        try std.testing.expectEqual(@as(usize, 1), log.title_count);
+        try std.testing.expect(log.vm_was_null_at_stop);
+        try std.testing.expect(log.agent_was_null_at_restore);
+    }
+}
+
+test "TRM-PTY-001.E1 startup failure restores host terminal, prints concise stderr and exits non-zero" {
+    // @test(TRM-PTY-001.E1#f52d77de)
+    const allocator = std.testing.allocator;
+
+    const Capture = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            spawner: *FakeSpawner,
+            expect_err: Error,
+            expect_stderr: bool,
+        ) !void {
+            var log = HookLog{};
+            var pipe_fds: [2]c_int = .{ -1, -1 };
+            if (expect_stderr) {
+                try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
+            }
+            defer {
+                if (pipe_fds[0] >= 0) _ = std.c.close(pipe_fds[0]);
+                if (pipe_fds[1] >= 0) _ = std.c.close(pipe_fds[1]);
+            }
+            var manager = Manager.init(alloc, .{
+                .context = test_context,
+                .spawner = .{ .ctx = spawner, .spawnFn = FakeSpawner.spawn },
+                .hooks = .{
+                    .event_worker_ctx = &log,
+                    .stop_event_worker = HookLog.stopWorker,
+                    .host_terminal = log.hostTerminal(),
+                },
+                .stderr_fd = if (expect_stderr) pipe_fds[1] else null,
+            });
+            defer manager.deinit();
+
+            try std.testing.expectError(expect_err, manager.startup());
+            try std.testing.expectEqual(@as(usize, 1), log.restore_count);
+            try std.testing.expectEqual(@as(usize, 1), manager.notificationCount());
+            try std.testing.expect(manager.latestNotification() != null);
+            try std.testing.expect(Manager.startupExitCode(expect_err) != 0);
+            try std.testing.expect(Manager.startupErrorMessage(expect_err).len > 0);
+
+            if (expect_stderr) {
+                _ = std.c.close(pipe_fds[1]);
+                pipe_fds[1] = -1;
+                var buf: [256]u8 = undefined;
+                const n = std.c.read(pipe_fds[0], &buf, buf.len);
+                try std.testing.expect(n > 0);
+                const text = buf[0..@intCast(n)];
+                try std.testing.expect(std.mem.indexOf(u8, text, "PTY") != null);
+            }
+        }
+    };
+
+    var openpty_spawner = FakeSpawner{ .fail_openpty = true };
+    try Capture.run(allocator, &openpty_spawner, error.OpenPtyFailed, true);
+
+    var fork_spawner = FakeSpawner{ .fail_fork = true };
+    try Capture.run(allocator, &fork_spawner, error.ForkFailed, false);
+}
+
+test "TRM-PTY-002.I1 no VM console PTY spawns before guest shortcut" {
+    // @test(TRM-PTY-002.I1#2724c628)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expectEqual(@as(usize, 0), spawner.countKind(.vm));
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expect(manager.tick() == null);
+    try std.testing.expectEqual(@as(usize, 0), spawner.countKind(.vm));
+    try manager.guestShortcut();
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+}
+
+test "TRM-PTY-002.S1 guest shortcut lazily spawns VM console PTY and focuses VM" {
+    // @integration(TRM-PTY-002.S1#c110713d)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &.{ "first.yaml", "second.yaml" },
+            .sbxenv_name = "demo-env",
+            .agent = "claude",
+            .workdir_basename = "Demo",
+            .vm_shell = "bash",
+        },
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try manager.guestShortcut();
+    try std.testing.expectEqual(Focus.vm, manager.currentFocus());
+    try std.testing.expect(manager.hasVm());
+    try expectArgv(spawner.lastOf(.vm), &.{
+        "sbx", "env", "exec", "-it", "first.yaml", "second.yaml", "--", "bash",
+    });
+}
+
+test "TRM-PTY-002.I2 VM argv passes --name only when overridden or omitted" {
+    // @test(TRM-PTY-002.I2#266b6802)
+    const allocator = std.testing.allocator;
+
+    var overridden = try buildVmArgv(allocator, .{
+        .env_paths = &.{ "a.yaml", "b.yaml" },
+        .cli_name = "cli-name",
+        .sbxenv_name = "yaml-name",
+        .vm_shell = "bash",
+    }, "zsh");
+    defer overridden.deinit();
+    const expected_override = [_][]const u8{
+        "sbx", "env", "exec", "-it", "--name", "cli-name", "a.yaml", "b.yaml", "--", "zsh",
+    };
+    try expectArgvItems(overridden.slice(), &expected_override);
+
+    var omitted = try buildVmArgv(allocator, .{
+        .env_paths = &.{"./proj"},
+        .agent = "claude",
+        .workdir_basename = "My_App",
+    }, "bash");
+    defer omitted.deinit();
+    const expected_omitted = [_][]const u8{
+        "sbx", "env", "exec", "-it", "--name", "claude-my-app", "./proj", "--", "bash",
+    };
+    try expectArgvItems(omitted.slice(), &expected_omitted);
+
+    var merged = try buildVmArgv(allocator, .{
+        .env_paths = &.{"./proj"},
+        .sbxenv_name = "from-yaml",
+    }, "bash");
+    defer merged.deinit();
+    const expected_merged = [_][]const u8{
+        "sbx", "env", "exec", "-it", "./proj", "--", "bash",
+    };
+    try expectArgvItems(merged.slice(), &expected_merged);
+}
+
+test "TRM-PTY-002.S2 toggling or exiting VM restores agent focus with both screens intact" {
+    // @integration(TRM-PTY-002.S2#27b8ed7d)
+    // @test(TRM-PTY-002.I3#7f692255)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    const agent_handle = manager.agentHandle().?;
+    agent_handle.pushOutput("AGENT-SCREEN");
+    try manager.guestShortcut();
+    const vm_handle = manager.vmHandle().?;
+    vm_handle.pushOutput("VM-SCREEN");
+
+    try manager.guestShortcut();
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+
+    var agent_buf: [256]u8 = undefined;
+    var vm_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("AGENT-SCREEN", manager.agentScreen(&agent_buf));
+    try std.testing.expectEqualStrings("VM-SCREEN", manager.vmScreen(&vm_buf));
+
+    try manager.guestShortcut();
+    try std.testing.expectEqual(Focus.vm, manager.currentFocus());
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+
+    vm_handle.simulateExit(.{ .code = 0 });
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_exited => |info| try std.testing.expectEqual(@as(u8, 0), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqualStrings("AGENT-SCREEN", manager.agentScreen(&agent_buf));
+}
+
+test "TRM-PTY-002.S3 exit 127 before input retries once with /bin/sh and reports failure on second 127" {
+    // @integration(TRM-PTY-002.S3#d847a841)
+    // @test(TRM-PTY-002.I4#f91e54ea)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    spawner.vm_exits[0] = .{ .code = 127 };
+    spawner.vm_exits[1] = null;
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+    try expectArgv(spawner.lastOf(.vm), &.{
+        "sbx", "env", "exec", "-it", "first.yaml", "second.yaml", "--", "bash",
+    });
+
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_fallback_started => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), spawner.countKind(.vm));
+    try std.testing.expectEqual(Focus.vm, manager.currentFocus());
+    try expectArgv(spawner.lastOf(.vm), &.{
+        "sbx", "env", "exec", "-it", "first.yaml", "second.yaml", "--", "/bin/sh",
+    });
+
+    const fallback_handle = manager.vmHandle().?;
+    fallback_handle.simulateExit(.{ .code = 127 });
+    const second_event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (second_event) {
+        .vm_failed => |info| try std.testing.expectEqual(@as(u8, 127), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), spawner.countKind(.vm));
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqual(@as(usize, 1), manager.notificationCount());
+}
+
+test "TRM-PTY-002.I4 exit 127 after host input does not retry /bin/sh" {
+    // @test(TRM-PTY-002.I4#f91e54ea)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    spawner.vm_exits[0] = .{ .code = 127 };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    const vm_handle = manager.vmHandle().?;
+    try manager.sendInput("ls\n");
+    try std.testing.expectEqual(@as(usize, 1), vm_handle.writeCount());
+    var written_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("ls\n", vm_handle.lastWritten(&written_buf));
+
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_failed => |info| try std.testing.expectEqual(@as(u8, 127), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+}
+
+test "TRM-PTY-002.E1 exit 125 skips /bin/sh retry and records sanitized diagnostic" {
+    // @test(TRM-PTY-002.E1#6e26e5d4)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    spawner.vm_exits[0] = .{ .code = 125 };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    const vm_handle = manager.vmHandle().?;
+    vm_handle.pushOutput("\x1b[31mcould not start shell\x07");
+
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_failed => |info| try std.testing.expectEqual(@as(u8, 125), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqual(@as(usize, 1), manager.notificationCount());
+    const notification = manager.latestNotification() orelse return error.TestUnexpectedResult;
+    const message = notification.message();
+    try std.testing.expect(std.mem.indexOf(u8, message, "125") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "could not start shell") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, message, 0x1B) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, message, 0x07) == null);
+}
+
+test "TRM-PTY-002.I5 VM exit returns focus to AGENT and preserves overlay return target" {
+    // @test(TRM-PTY-002.I5#f6796a8b)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+
+    try manager.guestShortcut();
+    manager.vmHandle().?.simulateExit(.{ .code = 0 });
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_exited => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+
+    try manager.guestShortcut();
+    try manager.enterOverlay(.menu);
+    try std.testing.expectEqual(Focus.menu, manager.currentFocus());
+    manager.vmHandle().?.simulateExit(.{ .code = 0 });
+    _ = manager.tick() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Focus.menu, manager.currentFocus());
+    try std.testing.expectEqual(Focus.agent, manager.overlayReturnTarget());
+    try std.testing.expect(!manager.hasVm());
+    manager.exitOverlay();
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+
+    try manager.guestShortcut();
+    try manager.enterOverlay(.dialog);
+    manager.vmHandle().?.simulateExit(.{ .code = 0 });
+    _ = manager.tick() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Focus.dialog, manager.currentFocus());
+    try std.testing.expectEqual(Focus.agent, manager.overlayReturnTarget());
+}
+
+test "TRM-PTY-002.I6 agent reader continues reading into its VT while VM is active" {
+    // @test(TRM-PTY-002.I6#c6d3c4be)
+    const allocator = std.testing.allocator;
+    const RealCatSpawner = struct {
+        fn spawn(_: ?*anyopaque, alloc: std.mem.Allocator, _: SpawnRequest) Error!*pty.PtyHandle {
+            return try pty.PtyHandle.spawn(alloc, .{ .argv = &.{"/bin/cat"} });
+        }
+    };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = null, .spawnFn = RealCatSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    const agent_handle = manager.agentHandle().?;
+    try manager.guestShortcut();
+    try std.testing.expectEqual(Focus.vm, manager.currentFocus());
+
+    try agent_handle.write("agent-while-vm\n");
+    var buf: [1024]u8 = undefined;
+    var elapsed: u64 = 0;
+    while (elapsed < 3000) : (elapsed += 10) {
+        if (std.mem.indexOf(u8, manager.agentScreen(&buf), "agent-while-vm") != null) break;
+        testSleepMs(10);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, manager.agentScreen(&buf), "agent-while-vm") != null);
+
+    try manager.sendInput("vm-echo\n");
+    elapsed = 0;
+    while (elapsed < 3000) : (elapsed += 10) {
+        if (std.mem.indexOf(u8, manager.vmScreen(&buf), "vm-echo") != null) break;
+        testSleepMs(10);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, manager.vmScreen(&buf), "vm-echo") != null);
+}

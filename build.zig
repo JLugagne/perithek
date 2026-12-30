@@ -76,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/terminal/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "security", .module = security_mod },
             .{ .name = "config", .module = config_mod },
@@ -177,7 +178,7 @@ pub fn build(b: *std.Build) void {
         const rel_security = b.createModule(.{ .root_source_file = b.path("src/security/mod.zig"), .target = target, .optimize = .safe });
         const rel_config = b.createModule(.{ .root_source_file = b.path("src/config/mod.zig"), .target = target, .optimize = .safe, .imports = &.{.{ .name = "security", .module = rel_security }} });
         const rel_sandbox = b.createModule(.{ .root_source_file = b.path("src/sandbox/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config } } });
-        const rel_terminal = b.createModule(.{ .root_source_file = b.path("src/terminal/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox } } });
+        const rel_terminal = b.createModule(.{ .root_source_file = b.path("src/terminal/mod.zig"), .target = target, .optimize = .safe, .link_libc = true, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox } } });
         const rel_tui = b.createModule(.{ .root_source_file = b.path("src/tui/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal } } });
         const rel_folders = b.createModule(.{ .root_source_file = b.path("src/folders/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "tui", .module = rel_tui } } });
         const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui } } });
@@ -368,6 +369,9 @@ pub fn build(b: *std.Build) void {
         });
         if (std.mem.eql(u8, spec.name, "testutil")) {
             mod.addOptions("test_options", test_options);
+        }
+        if (std.mem.eql(u8, spec.name, "terminal")) {
+            mod.link_libc = true;
         }
 
         const test_exe = b.addTest(.{
