@@ -1,0 +1,41 @@
+# perithek-template: team.yaml
+schemaVersion: 1
+name: full-demo
+agent: opencode
+workspace:
+  path: .
+  clone: true
+kits:
+  - go
+  - zig
+env:
+  FOO: bar
+ports:
+  - "8080:80"
+mcp:
+  servers:
+    docs:
+      command: docs-mcp
+args:
+  - --verbose
+entrypoint: /bin/bash
+cmd: ["-lc", "echo hi"]
+sandboxOptions:
+  writableEnvFiles: true
+  network: strict
+additionalWorkspaces:
+  - "/host/path"
+  - "/host/path:ro"
+  - "/host/path:/target"
+  - "/host/path:/target:ro"
+  - path: /data
+    target: /workspace/data
+    readOnly: true
+  - path: /docs
+secrets:
+  api:
+    ref: vault://api
+    value: super-secret-value
+  db:
+    command: op read op://vault/db
+    refresh: 1h

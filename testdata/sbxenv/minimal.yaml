@@ -1,0 +1,6 @@
+schemaVersion: 1
+name: demo
+agent: claude
+workspace: .
+sandboxOptions:
+  writableEnvFiles: false

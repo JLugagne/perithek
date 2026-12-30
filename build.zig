@@ -69,6 +69,7 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     const libyaml_dep = b.dependency("libyaml", .{});
     const libyaml_static = buildLibyaml(b, libyaml_dep, target, optimize);
+    const yaml_c_mod = buildYamlC(b, libyaml_dep, target, optimize);
 
     // -------------------------------------------------------------------------
     // Domain modules (Zig enforces acyclic hexagonal boundaries at compile time)
@@ -139,7 +140,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vaxis", .module = vaxis_mod },
         },
     });
-    attachLibyaml(folders_mod, libyaml_dep, libyaml_static);
+    attachLibyaml(folders_mod, libyaml_dep, libyaml_static, yaml_c_mod);
 
     const network_mod = b.createModule(.{
         .root_source_file = b.path("src/network/mod.zig"),
@@ -222,13 +223,14 @@ pub fn build(b: *std.Build) void {
         rel_vaxis.addImport("uucode", rel_uucode);
 
         const rel_libyaml = buildLibyaml(b, libyaml_dep, target, .safe);
+        const rel_yaml_c_mod = buildYamlC(b, libyaml_dep, target, .safe);
         const rel_security = b.createModule(.{ .root_source_file = b.path("src/security/mod.zig"), .target = target, .optimize = .safe });
         const rel_config = b.createModule(.{ .root_source_file = b.path("src/config/mod.zig"), .target = target, .optimize = .safe, .imports = &.{.{ .name = "security", .module = rel_security }} });
         const rel_sandbox = b.createModule(.{ .root_source_file = b.path("src/sandbox/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config } } });
         const rel_terminal = b.createModule(.{ .root_source_file = b.path("src/terminal/mod.zig"), .target = target, .optimize = .safe, .link_libc = true, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "ghostty-vt", .module = rel_ghostty_vt }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_tui = b.createModule(.{ .root_source_file = b.path("src/tui/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_folders = b.createModule(.{ .root_source_file = b.path("src/folders/mod.zig"), .target = target, .optimize = .safe, .link_libc = true, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
-        attachLibyaml(rel_folders, libyaml_dep, rel_libyaml);
+        attachLibyaml(rel_folders, libyaml_dep, rel_libyaml, rel_yaml_c_mod);
         const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui } } });
         const rel_secrets = b.createModule(.{ .root_source_file = b.path("src/secrets/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "folders", .module = rel_folders }, .{ .name = "tui", .module = rel_tui } } });
         const rel_main_mod = b.createModule(.{
@@ -366,6 +368,11 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
             },
+            .fixture_inputs = &.{
+                "testdata/sbxenv/minimal.yaml",
+                "testdata/sbxenv/full.yaml",
+                "testdata/sbxenv/malformed.yaml",
+            },
         },
         .{
             .name = "network",
@@ -427,7 +434,7 @@ pub fn build(b: *std.Build) void {
         }
         if (std.mem.eql(u8, spec.name, "folders")) {
             mod.link_libc = true;
-            attachLibyaml(mod, libyaml_dep, libyaml_static);
+            attachLibyaml(mod, libyaml_dep, libyaml_static, yaml_c_mod);
         }
 
         const test_exe = b.addTest(.{
@@ -510,12 +517,31 @@ fn buildLibyaml(
     });
 }
 
+fn buildYamlC(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const translate_c = b.addTranslateC(.{
+        .root_source_file = dep.path("include/yaml.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate_c.addIncludePath(b.path("src/folders/c_stubs"));
+    translate_c.addIncludePath(dep.path("include"));
+    translate_c.defineCMacro("YAML_DECLARE_STATIC", "1");
+    return translate_c.createModule();
+}
+
 fn attachLibyaml(
     mod: *std.Build.Module,
     dep: *std.Build.Dependency,
     lib: *std.Build.Step.Compile,
+    yaml_c_mod: *std.Build.Module,
 ) void {
     mod.addIncludePath(dep.path("include"));
     mod.addCMacro("YAML_DECLARE_STATIC", "1");
     mod.linkLibrary(lib);
+    mod.addImport("yaml_c", yaml_c_mod);
 }
