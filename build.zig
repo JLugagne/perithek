@@ -151,6 +151,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "config", .module = config_mod },
             .{ .name = "sandbox", .module = sandbox_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "vaxis", .module = vaxis_mod },
         },
     });
 
@@ -163,6 +164,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "sandbox", .module = sandbox_mod },
             .{ .name = "folders", .module = folders_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "vaxis", .module = vaxis_mod },
         },
     });
 
@@ -231,8 +233,8 @@ pub fn build(b: *std.Build) void {
         const rel_tui = b.createModule(.{ .root_source_file = b.path("src/tui/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_folders = b.createModule(.{ .root_source_file = b.path("src/folders/mod.zig"), .target = target, .optimize = .safe, .link_libc = true, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
         attachLibyaml(rel_folders, libyaml_dep, rel_libyaml, rel_yaml_c_mod);
-        const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui } } });
-        const rel_secrets = b.createModule(.{ .root_source_file = b.path("src/secrets/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "folders", .module = rel_folders }, .{ .name = "tui", .module = rel_tui } } });
+        const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
+        const rel_secrets = b.createModule(.{ .root_source_file = b.path("src/secrets/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "folders", .module = rel_folders }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_main_mod = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -383,7 +385,13 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "config", .module = config_mod },
                 .{ .name = "sandbox", .module = sandbox_mod },
                 .{ .name = "tui", .module = tui_mod },
+                .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
+            },
+            .fixture_inputs = &.{
+                "testdata/sbx/json/real_v054_policy_ls.json",
+                "testdata/sbx/json/real_v054_policy_log.json",
+                "testdata/sbx/json/real_v054_approval_ls.json",
             },
         },
         .{
@@ -395,6 +403,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "sandbox", .module = sandbox_mod },
                 .{ .name = "folders", .module = folders_mod },
                 .{ .name = "tui", .module = tui_mod },
+                .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
             },
         },

@@ -1,0 +1,168 @@
+{
+  "rules": [
+    {
+      "id": "default-fs-read-allow-all",
+      "name": "default-fs-read-allow-all",
+      "policy_id": "local-policy",
+      "scope": "global",
+      "applies_to": "all",
+      "resource_type": "filesystem:read",
+      "decision": "allow",
+      "resources": [
+        "**"
+      ],
+      "origin": "local",
+      "layer": "local",
+      "status": "active",
+      "editable": false,
+      "provenance": {
+        "created_via": "default"
+      },
+      "actions": [
+        "fs:mount:read"
+      ]
+    },
+    {
+      "id": "default-fs-write-allow-all",
+      "name": "default-fs-write-allow-all",
+      "policy_id": "local-policy",
+      "scope": "global",
+      "applies_to": "all",
+      "resource_type": "filesystem:write",
+      "decision": "allow",
+      "resources": [
+        "**"
+      ],
+      "origin": "local",
+      "layer": "local",
+      "status": "active",
+      "editable": false,
+      "provenance": {
+        "created_via": "default"
+      },
+      "actions": [
+        "fs:mount:read",
+        "fs:mount:write"
+      ]
+    },
+    {
+      "id": "db5fbe2e-bfa2-454f-9b67-f9527ca2dc8a",
+      "name": "kit:opencode-perithek",
+      "policy_id": "78aa1d1b-9e58-43d7-b321-ed05e5277bb4",
+      "scope": "sandbox:opencode-perithek",
+      "applies_to": "sandbox:opencode-perithek",
+      "resource_type": "network",
+      "decision": "allow",
+      "resources": [
+        "api.anthropic.com:443",
+        "claude.ai:443",
+        "console.anthropic.com:443",
+        "api.business.githubcopilot.com:443",
+        "api.enterprise.githubcopilot.com:443",
+        "api.github.com:443",
+        "api.githubcopilot.com:443",
+        "api.individual.githubcopilot.com:443",
+        "copilot.github.com:443",
+        "github.com:443",
+        "*.githubusercontent.com:443",
+        "raw.githubusercontent.com:443",
+        "codeload.github.com:443",
+        "aiplatform.googleapis.com:443",
+        "generativelanguage.googleapis.com:443",
+        "oauth2.googleapis.com:443",
+        "vertexai.googleapis.com:443",
+        "api.groq.com:443",
+        "api.openai.com:443",
+        "openai.com:443",
+        "auth.openai.com:443",
+        "chatgpt.com:443",
+        "openrouter.ai:443",
+        "api.x.ai:443",
+        "registry.npmjs.org:443",
+        "opencode.ai:443",
+        "*.opencode.ai:443",
+        "deb.debian.org:80",
+        "dhi.io:80"
+      ],
+      "origin": "scoped",
+      "layer": "local",
+      "status": "active",
+      "editable": false,
+      "sandbox_id": "opencode-perithek",
+      "provenance": {
+        "created_via": "provisioned",
+        "source": "sandboxes"
+      },
+      "actions": [
+        "net:connect:tcp"
+      ]
+    },
+    {
+      "id": "ff0d67b1-c7ad-4ffd-9ca6-4a75ff0c83f0",
+      "name": "ff0d67b1-c7ad-4ffd-9ca6-4a75ff0c83f0",
+      "policy_id": "ef9db9ae-d694-498b-b83a-cdb84da495d9",
+      "scope": "sandbox:opencode-perithek",
+      "applies_to": "sandbox:opencode-perithek",
+      "resource_type": "network",
+      "decision": "allow",
+      "resources": [
+        "*"
+      ],
+      "origin": "scoped",
+      "layer": "local",
+      "status": "active",
+      "editable": true,
+      "sandbox_id": "opencode-perithek",
+      "provenance": {
+        "created_via": "added"
+      },
+      "actions": [
+        "net:connect:tcp"
+      ]
+    },
+    {
+      "id": "8b2bd41b-4a8b-489d-96d5-2959576f55a9",
+      "name": "8b2bd41b-4a8b-489d-96d5-2959576f55a9",
+      "policy_id": "ef9db9ae-d694-498b-b83a-cdb84da495d9",
+      "scope": "sandbox:opencode-perithek",
+      "applies_to": "sandbox:opencode-perithek",
+      "resource_type": "network",
+      "decision": "allow",
+      "resources": [
+        "**"
+      ],
+      "origin": "scoped",
+      "layer": "local",
+      "status": "active",
+      "editable": true,
+      "sandbox_id": "opencode-perithek",
+      "provenance": {
+        "created_via": "added"
+      },
+      "actions": [
+        "net:connect:tcp"
+      ]
+    },
+    {
+      "id": "default-deny-all",
+      "name": "default-deny-all",
+      "policy_name": "default-deny-all",
+      "scope": "global",
+      "applies_to": "all",
+      "resource_type": "network",
+      "decision": "deny",
+      "resources": [
+        "**"
+      ],
+      "origin": "local",
+      "layer": "local",
+      "status": "active",
+      "reason": "Implicit fallback when no applicable policy decides the request.",
+      "editable": false,
+      "actions": [
+        "net:connect:tcp",
+        "net:connect:udp"
+      ]
+    }
+  ]
+}

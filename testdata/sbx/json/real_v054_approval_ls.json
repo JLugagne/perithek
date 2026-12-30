@@ -1,0 +1,36 @@
+[
+  {
+    "created_at": "2026-12-28T16:57:43.723350926+01:00",
+    "detail": "Protocol: TCP\nResource type: domain\nno matching allow rule (default deny)",
+    "id": "network:2hrQoMx5hLYKdB3or_fuTFc90I944eusLpUJ90LWje0",
+    "options": [
+      {
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "id": "dismiss",
+        "label": "Dismiss"
+      }
+    ],
+    "sandbox_name": "claude-capsilo",
+    "title": "raw.githubusercontent.com:443"
+  },
+  {
+    "created_at": "2026-12-28T16:57:43.932830996+01:00",
+    "detail": "Protocol: TCP\nResource type: domain\nno matching allow rule (default deny)",
+    "id": "network:rxrNcKnOG64KgoHniARfGhQlKy1yIxtqfTk8X0YSdFw",
+    "options": [
+      {
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "id": "dismiss",
+        "label": "Dismiss"
+      }
+    ],
+    "sandbox_name": "claude-capsilo",
+    "title": "api.github.com:443"
+  }
+]
