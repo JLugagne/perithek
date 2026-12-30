@@ -10,12 +10,16 @@ pub const pty = @import("pty.zig");
 pub const manager = @import("manager.zig");
 pub const vt = @import("vt.zig");
 pub const viewport = @import("viewport.zig");
+pub const shell_init = @import("shell_init.zig");
+pub const cli = @import("cli.zig");
 
 test {
     _ = pty;
     _ = manager;
     _ = vt;
     _ = viewport;
+    _ = shell_init;
+    _ = cli;
 }
 
 test "terminal: module bootstrap smoke test" {

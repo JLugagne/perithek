@@ -10,15 +10,10 @@ pub const folders = @import("folders");
 pub const network = @import("network");
 pub const secrets = @import("secrets");
 
-pub fn main() !void {
-    // Entrypoint wired in S-02/SL-03 & S-02/SL-04 (TRM-IN-001, TRM-IN-002, TRM-IN-003).
-    _ = build_options.version;
-    _ = security.domain_name;
-    _ = config.domain_name;
-    _ = sandbox.domain_name;
-    _ = terminal.domain_name;
-    _ = tui.domain_name;
-    _ = folders.domain_name;
-    _ = network.domain_name;
-    _ = secrets.domain_name;
+/// Composition root. Dispatches TRM-IN-001 (agent invocation) and TRM-IN-002
+/// (`init` / `completion` and help/version) via `terminal.cli`.
+/// @implements(TRM-IN-001#f0625cb9)
+/// @implements(TRM-IN-002#9157cd1b)
+pub fn main(init: std.process.Init) u8 {
+    return terminal.cli.runFromInit(init, build_options.version);
 }
