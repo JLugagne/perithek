@@ -427,6 +427,8 @@ test "CFG-HST-001.I5 rejects duplicate shortcuts after canonical normalization" 
         "{\"host_shortcut\":\"Alt+H\",\"guest_shortcut\":\"alt+h\"}",
         "{\"host_shortcut\":\"CTRL+SPACE\",\"guest_shortcut\":\"ctrl+space\"}",
         "{\"host_shortcut\":\"Shift+F1\",\"guest_shortcut\":\"SHIFT+f1\"}",
+        "{\"host_shortcut\":\"alt+g\"}",
+        "{\"guest_shortcut\":\"alt+h\"}",
     };
     for (duplicates) |json| {
         try std.testing.expectError(error.DuplicateShortcut, parse(allocator, json, env));

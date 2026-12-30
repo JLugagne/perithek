@@ -198,10 +198,16 @@ test "SBX-NAM-001.S3 truncates long basename and trims trailing punctuation" {
     const boundary_base = try std.fmt.allocPrint(allocator, "{s}-tail", .{exact});
     defer allocator.free(boundary_base);
     const trimmed = try resolve(.{ .agent = "claude", .workdir_basename = boundary_base });
-    try std.testing.expect(trimmed.slice().len <= max_len);
+    try std.testing.expectEqual(@as(usize, 62), trimmed.slice().len);
     try std.testing.expect(trimmed.slice()[trimmed.slice().len - 1] != '-');
     try std.testing.expect(trimmed.slice()[trimmed.slice().len - 1] != '.');
     try validate(trimmed.slice());
+
+    const dot_base = try std.fmt.allocPrint(allocator, "{s}.tail", .{exact});
+    defer allocator.free(dot_base);
+    const dot_trimmed = try resolve(.{ .agent = "claude", .workdir_basename = dot_base });
+    try std.testing.expectEqual(@as(usize, 62), dot_trimmed.slice().len);
+    try validate(dot_trimmed.slice());
 }
 
 test "SBX-NAM-001.I1 explicit --name is validated without normalization" {
@@ -315,6 +321,8 @@ test "SBX-NAM-001.I5 validates sandbox name syntax" {
         ".lead",
         "trail.",
         "a..b",
+        "a-.b",
+        "a.-b",
         "a_b",
         "a b",
         "a@b",
@@ -358,9 +366,20 @@ test "SBX-NAM-001.I5 property: random printable names validate iff syntax holds"
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
             const sample = try testutil.randomAdversarialString(allocator, rng, 4);
             defer allocator.free(sample);
-            const expected = referenceValid(sample);
-            const actual = if (validate(sample)) |_| true else |_| false;
-            try std.testing.expectEqual(expected, actual);
+            try std.testing.expectEqual(
+                referenceValid(sample),
+                if (validate(sample)) |_| true else |_| false,
+            );
+
+            const alphabet = "ab01-.A_ ";
+            var buf: [66]u8 = undefined;
+            const len = rng.intRangeAtMost(usize, 0, buf.len);
+            for (0..len) |i| buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+            const synth = buf[0..len];
+            try std.testing.expectEqual(
+                referenceValid(synth),
+                if (validate(synth)) |_| true else |_| false,
+            );
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
