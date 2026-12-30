@@ -549,16 +549,40 @@ fn unlinkPath(path: []const u8) void {
 
 var overlay_counter: std.atomic.Value(u64) = .init(0);
 
+fn sanitizeTempDir(candidate: []const u8) ?[]const u8 {
+    if (candidate.len == 0) return null;
+    if (candidate[0] != '/') return null;
+    const trimmed = std.mem.trimEnd(u8, candidate, "/");
+    if (trimmed.len == 0) return null;
+    security.input.validateHostPath(candidate) catch return null;
+    return trimmed;
+}
+
+fn resolveOverlayTempDir(explicit_dir: ?[]const u8, env_map: ?*const std.process.Environ.Map) []const u8 {
+    if (explicit_dir) |td| {
+        if (sanitizeTempDir(td)) |valid| return valid;
+    }
+    if (env_map) |map| {
+        if (map.get("TMPDIR")) |td| {
+            if (sanitizeTempDir(td)) |valid| return valid;
+        }
+    }
+    return "/tmp";
+}
+
 fn createOverlayFile(
+    io: std.Io,
     allocator: std.mem.Allocator,
     temp_dir: []const u8,
     agent: []const u8,
 ) PrepareError![]u8 {
     const trimmed = std.mem.trimEnd(u8, temp_dir, "/");
-    const base = if (trimmed.len == 0) "/" else trimmed;
+    if (trimmed.len == 0 or trimmed[0] != '/') return error.OverlayCreateFailed;
+    security.input.validateHostPath(trimmed) catch return error.OverlayCreateFailed;
+    const base = trimmed;
     const content = std.fmt.allocPrint(
         allocator,
-        "schemaVersion: \"1\"\nagent: {s}\n",
+        "schemaVersion: \"1\"\nagent: \"{s}\"\n",
         .{agent},
     ) catch return error.OutOfMemory;
     defer allocator.free(content);
@@ -566,11 +590,15 @@ fn createOverlayFile(
     const pid = std.c.getpid();
     var attempts: usize = 0;
     while (attempts < 100) : (attempts += 1) {
+        var random_bytes: [8]u8 = undefined;
+        io.random(&random_bytes);
+        const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
         const counter = overlay_counter.fetchAdd(1, .monotonic);
-        const path = if (std.mem.eql(u8, base, "/"))
-            std.fmt.allocPrint(allocator, "/perithek-agent-{d}-{d}.yaml", .{ pid, counter }) catch return error.OutOfMemory
-        else
-            std.fmt.allocPrint(allocator, "{s}/perithek-agent-{d}-{d}.yaml", .{ base, pid, counter }) catch return error.OutOfMemory;
+        const path = std.fmt.allocPrint(
+            allocator,
+            "{s}/perithek-agent-{d}-{d}-{s}.yaml",
+            .{ base, pid, counter, random_hex[0..] },
+        ) catch return error.OutOfMemory;
         errdefer allocator.free(path);
         security.input.validateHostPath(path) catch return error.OverlayCreateFailed;
 
@@ -756,10 +784,6 @@ pub fn prepareEnvironment(
         }
         break :blk declared;
     };
-    const need_overlay = if (options.command.agent) |raw_agent|
-        (if (snapshot.agent) |declared| !std.mem.eql(u8, declared, raw_agent) else true)
-    else
-        false;
     const resolved_agent = allocator.dupe(u8, resolved_source) catch return error.OutOfMemory;
     errdefer allocator.free(resolved_agent);
 
@@ -887,6 +911,11 @@ pub fn prepareEnvironment(
         return error.EnvPathsMissing;
     }
 
+    const need_overlay = if (options.command.agent) |raw_agent|
+        (if (snapshot.agent) |declared| !std.mem.eql(u8, declared, raw_agent) else true)
+    else
+        false;
+
     var overlay_path: ?[]u8 = null;
     errdefer if (overlay_path) |path| {
         unlinkPath(path);
@@ -894,11 +923,8 @@ pub fn prepareEnvironment(
     };
 
     if (need_overlay) {
-        const temp_dir = if (options.temp_dir) |td|
-            (if (td.len > 0) td else "/tmp")
-        else
-            "/tmp";
-        const overlay = try createOverlayFile(allocator, temp_dir, resolved_agent);
+        const temp_dir = resolveOverlayTempDir(options.temp_dir, null);
+        const overlay = try createOverlayFile(options.io, allocator, temp_dir, resolved_agent);
         overlay_path = overlay;
 
         const old_len = snapshot.env_paths.len;
@@ -939,18 +965,44 @@ pub const SessionError = error{
 
 fn tcGetAttr(fd: c_int, term: *std.posix.termios) bool {
     if (builtin.os.tag == .linux) {
-        const rc = std.os.linux.tcgetattr(fd, term);
-        return std.os.linux.errno(rc) == .SUCCESS;
+        while (true) {
+            const rc = std.os.linux.tcgetattr(fd, term);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return true,
+                .INTR => continue,
+                else => return false,
+            }
+        }
     }
-    return std.c.tcgetattr(fd, term) == 0;
+    while (true) {
+        const rc = std.c.tcgetattr(fd, term);
+        switch (std.c.errno(rc)) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
 }
 
 fn tcSetAttr(fd: c_int, action: std.posix.TCSA, term: *const std.posix.termios) bool {
     if (builtin.os.tag == .linux) {
-        const rc = std.os.linux.tcsetattr(fd, action, term);
-        return std.os.linux.errno(rc) == .SUCCESS;
+        while (true) {
+            const rc = std.os.linux.tcsetattr(fd, action, term);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return true,
+                .INTR => continue,
+                else => return false,
+            }
+        }
     }
-    return std.c.tcsetattr(fd, action, term) == 0;
+    while (true) {
+        const rc = std.c.tcsetattr(fd, action, term);
+        switch (std.c.errno(rc)) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
 }
 
 /// Pure POSIX cfmakeraw-equivalent termios transformation for the host terminal.
@@ -974,14 +1026,8 @@ pub fn rawTermios(original: std.posix.termios) std.posix.termios {
     raw.cflag.PARENB = false;
     raw.cflag.CSIZE = .CS8;
     raw.cflag.CREAD = true;
-    const vmin_idx: usize = switch (builtin.os.tag) {
-        .linux => 6,
-        else => 16,
-    };
-    const vtime_idx: usize = switch (builtin.os.tag) {
-        .linux => 5,
-        else => 17,
-    };
+    const vmin_idx: usize = @backingInt(std.posix.V.MIN);
+    const vtime_idx: usize = @backingInt(std.posix.V.TIME);
     raw.cc[vmin_idx] = 1;
     raw.cc[vtime_idx] = 0;
     return raw;
@@ -1539,17 +1585,7 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
             const backend = ctx.backend orelse cli_sbx.asBackend();
             const store = ctx.env_store orelse defaultEnvStore();
 
-            const temp_dir: ?[]const u8 = blk: {
-                if (ctx.temp_dir) |td| {
-                    if (td.len > 0) break :blk td;
-                }
-                if (ctx.env_map) |map| {
-                    if (map.get("TMPDIR")) |td| {
-                        if (td.len > 0) break :blk td;
-                    }
-                }
-                break :blk null;
-            };
+            const temp_dir = resolveOverlayTempDir(ctx.temp_dir, ctx.env_map);
 
             var plan = prepareEnvironment(allocator, .{
                 .io = ctx.io,
@@ -3467,14 +3503,8 @@ test "TRM-CLI-001.I2 rawTermios disables canonical/echo/ISIG/OPOST and sets CS8 
     try std.testing.expect(raw.cflag.CSIZE == .CS8);
     try std.testing.expect(raw.cflag.CREAD);
 
-    const vmin_idx: usize = switch (builtin.os.tag) {
-        .linux => 6,
-        else => 16,
-    };
-    const vtime_idx: usize = switch (builtin.os.tag) {
-        .linux => 5,
-        else => 17,
-    };
+    const vmin_idx: usize = @backingInt(std.posix.V.MIN);
+    const vtime_idx: usize = @backingInt(std.posix.V.TIME);
     try std.testing.expectEqual(@as(std.c.cc_t, 1), raw.cc[vmin_idx]);
     try std.testing.expectEqual(@as(std.c.cc_t, 0), raw.cc[vtime_idx]);
 
@@ -4747,7 +4777,7 @@ test "TRM-CLI-001.I7 and S3 CLI agent differing from sbxenv writes 0600 overlay 
 
     const overlay_bytes = try tmp.dir.readFileAlloc(std.testing.io, overlay_path, allocator, .limited(65536));
     defer allocator.free(overlay_bytes);
-    try std.testing.expectEqualStrings("schemaVersion: \"1\"\nagent: opencode\n", overlay_bytes);
+    try std.testing.expectEqualStrings("schemaVersion: \"1\"\nagent: \"opencode\"\n", overlay_bytes);
     const st = try tmp.dir.statFile(std.testing.io, overlay_path, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
@@ -4765,6 +4795,147 @@ test "TRM-CLI-001.I7 and S3 CLI agent differing from sbxenv writes 0600 overlay 
     defer allocator.free(overlay_dup);
     plan.deinit(allocator);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, overlay_dup, .{}));
+}
+
+test "TRM-CLI-001.I1 and I7 overlay double-quotes YAML-special agent names" {
+    // @test(TRM-CLI-001.I1#6a3c97dd)
+    // @test(TRM-CLI-001.I7#202fadd4)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "tmp_overlays");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const temp_dir = try std.fmt.allocPrint(allocator, "{s}/tmp_overlays", .{root_buf[0..root_n]});
+    defer allocator.free(temp_dir);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root_buf[0..root_n]});
+    defer allocator.free(local_path);
+
+    const special_names = [_][]const u8{ "true", "null", "123" };
+    for (special_names) |name| {
+        var store = FakeEnvStore{ .local_exists = true };
+        store.setAgent("claude");
+        store.setEnvPaths(&.{local_path});
+
+        var plan = try prepareEnvironment(allocator, .{
+            .io = std.testing.io,
+            .base_dir = tmp.dir,
+            .local_path = local_path,
+            .command = .{ .agent = name },
+            .workdir_basename = "proj",
+            .store = store.asStore(),
+            .temp_dir = temp_dir,
+        });
+        defer plan.deinit(allocator);
+        try std.testing.expect(plan.overlay_path != null);
+        const overlay_path = plan.overlay_path.?;
+        const overlay_bytes = try tmp.dir.readFileAlloc(std.testing.io, overlay_path, allocator, .limited(65536));
+        defer allocator.free(overlay_bytes);
+        const expected = try std.fmt.allocPrint(
+            allocator,
+            "schemaVersion: \"1\"\nagent: \"{s}\"\n",
+            .{name},
+        );
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, overlay_bytes);
+    }
+}
+
+test "TRM-CLI-001.I7 initializing absent sbxenv.yaml with --agent does not create overlay" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "tmp_overlays");
+    try tmp.dir.createDirPath(std.testing.io, "extra");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const temp_dir = try std.fmt.allocPrint(allocator, "{s}/tmp_overlays", .{root_buf[0..root_n]});
+    defer allocator.free(temp_dir);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root_buf[0..root_n]});
+    defer allocator.free(local_path);
+    const extra_abs = try std.fmt.allocPrint(allocator, "{s}/extra", .{root_buf[0..root_n]});
+    defer allocator.free(extra_abs);
+
+    const Case = struct {
+        folders: []const []const u8,
+        expect_mounts: usize,
+    };
+    const cases = [_]Case{
+        .{ .folders = &.{}, .expect_mounts = 0 },
+        .{ .folders = &.{extra_abs}, .expect_mounts = 1 },
+    };
+    for (cases) |case| {
+        var store = FakeEnvStore{ .local_exists = false };
+        var fake_backend = FakeListBackend{ .ls_json = "[]" };
+        var plan = try prepareEnvironment(allocator, .{
+            .io = std.testing.io,
+            .base_dir = tmp.dir,
+            .local_path = local_path,
+            .command = .{ .agent = "vibe", .folders = case.folders },
+            .workdir_basename = "proj",
+            .store = store.asStore(),
+            .backend = fake_backend.asBackend(),
+            .temp_dir = temp_dir,
+        });
+        defer plan.deinit(allocator);
+
+        try std.testing.expectEqual(@as(usize, 1), store.write_calls);
+        try std.testing.expect(store.local_exists);
+        try std.testing.expectEqual(case.expect_mounts, store.stored_mounts_len);
+        try std.testing.expectEqualStrings("vibe", plan.resolved_agent);
+        try std.testing.expectEqualStrings("vibe", plan.snapshot.agent.?);
+        try std.testing.expect(plan.overlay_path == null);
+        try std.testing.expectEqual(@as(usize, 1), plan.snapshot.env_paths.len);
+        try std.testing.expectEqualStrings(local_path, plan.snapshot.env_paths[0]);
+    }
+}
+
+test "TRM-CLI-001.I7 malformed or root TMPDIR falls back to /tmp and overlay cleans up" {
+    // @test(TRM-CLI-001.I7#202fadd4)
+    const allocator = std.testing.allocator;
+    const malformed = [_][]const u8{
+        "",    "relative/tmp", ".",           "/",
+        "///", "/tmp\x00bad",  "/tmp\x1bbad", "-tmp",
+    };
+    for (malformed) |bad| {
+        var map = try std.testing.environ.createMap(allocator);
+        defer map.deinit();
+        try map.put("TMPDIR", bad);
+        try std.testing.expectEqualStrings("/tmp", resolveOverlayTempDir(null, &map));
+    }
+
+    var valid_map = try std.testing.environ.createMap(allocator);
+    defer valid_map.deinit();
+    try valid_map.put("TMPDIR", "/var/tmp/");
+    try std.testing.expectEqualStrings("/var/tmp", resolveOverlayTempDir(null, &valid_map));
+    try std.testing.expectEqualStrings("/custom", resolveOverlayTempDir("/custom/", &valid_map));
+
+    var bad_map = try std.testing.environ.createMap(allocator);
+    defer bad_map.deinit();
+    try bad_map.put("TMPDIR", "/");
+    const temp_dir = resolveOverlayTempDir(null, &bad_map);
+    try std.testing.expectEqualStrings("/tmp", temp_dir);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
+    store.setEnvPaths(&.{"./sbxenv.yaml"});
+    var plan = try prepareEnvironment(allocator, .{
+        .io = std.testing.io,
+        .base_dir = tmp.dir,
+        .command = .{ .agent = "opencode" },
+        .workdir_basename = "proj",
+        .store = store.asStore(),
+        .temp_dir = temp_dir,
+    });
+    const overlay_path = plan.overlay_path.?;
+    try std.testing.expect(std.mem.startsWith(u8, overlay_path, "/tmp/perithek-agent-"));
+    const overlay_dup = try allocator.dupe(u8, overlay_path);
+    defer allocator.free(overlay_dup);
+    plan.deinit(allocator);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, overlay_dup, .{}));
 }
 
 test "TRM-CLI-001.I7 overlay skipped when CLI agent matches merged sbxenv.yaml" {

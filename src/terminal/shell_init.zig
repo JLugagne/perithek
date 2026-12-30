@@ -12,6 +12,7 @@ pub const Shell = enum {
 pub const InitError = error{
     OutOfMemory,
     InvalidAgentName,
+    DuplicateAgentName,
 };
 
 /// Usage text printed to stderr on shell init/completion argument errors.
@@ -308,8 +309,12 @@ pub fn initScriptAlloc(
     wrappers: bool,
     agents: []const []const u8,
 ) InitError![]u8 {
+    var seen_agents: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_agents.deinit(allocator);
     for (agents) |agent| {
         if (!config.config.isValidShellWrapperAgent(agent)) return error.InvalidAgentName;
+        if (seen_agents.contains(agent)) return error.DuplicateAgentName;
+        seen_agents.put(allocator, agent, {}) catch return error.OutOfMemory;
     }
     if (!wrappers) {
         return allocator.dupe(u8, completionScript(shell)) catch return error.OutOfMemory;
@@ -1222,6 +1227,45 @@ test "TRM-CLI-002.I2 initScriptAlloc rejects invalid agent names defense-in-dept
     // Mixed valid+invalid list fails before emitting anything.
     const mixed = [_][]const u8{ "vibe", "bad name" };
     try std.testing.expectError(error.InvalidAgentName, initScriptAlloc(allocator, .bash, true, &mixed));
+}
+
+test "TRM-CLI-002.I2 initScriptAlloc rejects zsh and fish reserved keywords" {
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    const allocator = std.testing.allocator;
+    const keywords = [_][]const u8{
+        "repeat", "foreach", "nocorrect", "argparse", "read", "status", "string",
+    };
+    for (keywords) |name| {
+        const agents = [_][]const u8{name};
+        for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+            try std.testing.expectError(
+                error.InvalidAgentName,
+                initScriptAlloc(allocator, shell, true, &agents),
+            );
+        }
+    }
+}
+
+test "TRM-CLI-002.I2 initScriptAlloc rejects duplicate agent names defense-in-depth" {
+    // @test(TRM-CLI-002.I2#5abb9da5)
+    const allocator = std.testing.allocator;
+    const duplicate_sets = [_][]const []const u8{
+        &.{ "claude", "claude" },
+        &.{ "vibe", "pi", "vibe" },
+        &.{ "claude", "opencode", "claude" },
+    };
+    for (duplicate_sets) |agents| {
+        for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
+            try std.testing.expectError(
+                error.DuplicateAgentName,
+                initScriptAlloc(allocator, shell, true, agents),
+            );
+            try std.testing.expectError(
+                error.DuplicateAgentName,
+                initScriptAlloc(allocator, shell, false, agents),
+            );
+        }
+    }
 }
 
 test "TRM-CLI-002.I2 initScriptAlloc OOM cleans up on all allocation failures" {

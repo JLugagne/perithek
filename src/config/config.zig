@@ -38,14 +38,15 @@ const max_agent_name_len: usize = 63;
 const default_agents = [_][]const u8{ "claude", "opencode" };
 
 const reserved_shell_keywords = [_][]const u8{
-    "if",       "then",     "else",    "elif",  "fi",     "case",
-    "esac",     "for",      "while",   "until", "do",     "done",
-    "in",       "function", "select",  "time",  "coproc", "begin",
-    "end",      "switch",   "and",     "or",    "not",    "break",
-    "continue", "return",   "exit",    "exec",  "eval",   "command",
-    "builtin",  "source",   "set",     "unset", "export", "local",
-    "readonly", "alias",    "unalias", "cd",    "test",   "true",
-    "false",
+    "if",       "then",     "else",    "elif",      "fi",       "case",
+    "esac",     "for",      "while",   "until",     "do",       "done",
+    "in",       "function", "select",  "time",      "coproc",   "begin",
+    "end",      "switch",   "and",     "or",        "not",      "break",
+    "continue", "return",   "exit",    "exec",      "eval",     "command",
+    "builtin",  "source",   "set",     "unset",     "export",   "local",
+    "readonly", "alias",    "unalias", "cd",        "test",     "true",
+    "false",    "repeat",   "foreach", "nocorrect", "argparse", "read",
+    "status",   "string",
 };
 
 fn isReservedShellKeyword(name: []const u8) bool {
@@ -198,6 +199,8 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
     var agents_value: ?[]const []const u8 = null;
     var agents_storage: std.ArrayList([]const u8) = .empty;
     defer agents_storage.deinit(allocator);
+    var seen_agents: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_agents.deinit(allocator);
 
     var it = object.iterator();
     while (it.next()) |entry| {
@@ -241,9 +244,8 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
                     else => return error.WrongType,
                 };
                 if (!isValidShellWrapperAgent(name)) return error.InvalidAgentName;
-                for (agents_storage.items) |existing| {
-                    if (std.mem.eql(u8, existing, name)) return error.DuplicateAgentName;
-                }
+                if (seen_agents.contains(name)) return error.DuplicateAgentName;
+                seen_agents.put(allocator, name, {}) catch return error.OutOfMemory;
                 agents_storage.append(allocator, name) catch return error.OutOfMemory;
             }
             agents_value = agents_storage.items;
@@ -832,7 +834,9 @@ test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
         "command",     "builtin",    "source",    "set",
         "unset",       "export",     "local",     "readonly",
         "alias",       "unalias",    "cd",        "test",
-        "true",        "false",
+        "true",        "false",      "repeat",    "foreach",
+        "nocorrect",   "argparse",   "read",      "status",
+        "string",
     };
     for (invalid) |name| {
         try std.testing.expect(!isValidShellWrapperAgent(name));
@@ -854,15 +858,50 @@ test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
     }
 }
 
+test "CFG-HST-001.I6 rejects zsh and fish reserved keywords" {
+    // @test(CFG-HST-001.I6#398543fb)
+    const allocator = std.testing.allocator;
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+    const keywords = [_][]const u8{
+        "repeat", "foreach", "nocorrect", "argparse", "read", "status", "string",
+    };
+    for (keywords) |name| {
+        try std.testing.expect(!isValidShellWrapperAgent(name));
+        const json = try std.fmt.allocPrint(allocator, "{{\"agents\":[\"{s}\"]}}", .{name});
+        defer allocator.free(json);
+        try std.testing.expectError(error.InvalidAgentName, parse(allocator, json, env));
+    }
+}
+
 test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifier rules" {
     // @test(CFG-HST-001.I6#398543fb)
     const testutil = @import("testutil");
     const Runner = struct {
-        fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
-            const alphabet = "abzAZ09_-./;: $'\"\x00\x1b\x7f\xc3\xa9\t\n";
+        var reserved_hits: usize = 0;
+        var perithek_hits: usize = 0;
+
+        fn check(_: std.mem.Allocator, rng: std.Random, iter: u32) !void {
+            const alphabet = "abzAZ09_-./;: $'\"\x00\x1b\x7f\xc3\xa9\t\nfreptinhougk";
             var buf: [80]u8 = undefined;
-            const n = rng.intRangeAtMost(usize, 0, 72);
-            for (0..n) |i| buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+            var n: usize = undefined;
+            const mode: u8 = @intCast(iter % 4);
+            if (mode == 0) {
+                const keyword = reserved_shell_keywords[(iter / 4) % reserved_shell_keywords.len];
+                @memcpy(buf[0..keyword.len], keyword);
+                n = keyword.len;
+                reserved_hits += 1;
+            } else if (mode == 1) {
+                const perithek_forms = [_][]const u8{ "perithek", "Perithek", "PERITHEK" };
+                const form = perithek_forms[(iter / 4) % perithek_forms.len];
+                @memcpy(buf[0..form.len], form);
+                n = form.len;
+                perithek_hits += 1;
+            } else {
+                n = rng.intRangeAtMost(usize, 0, 72);
+                for (0..n) |i| {
+                    buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+                }
+            }
             const sample = buf[0..n];
 
             var expected = sample.len >= 1 and sample.len <= 63;
@@ -877,13 +916,23 @@ test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifie
                     }
                 }
             }
-            if (expected and (std.mem.eql(u8, sample, "perithek") or std.mem.eql(u8, sample, "if") or std.mem.eql(u8, sample, "then"))) {
-                expected = false;
+            if (expected and std.ascii.eqlIgnoreCase(sample, "perithek")) expected = false;
+            if (expected) {
+                for (reserved_shell_keywords) |keyword| {
+                    if (std.mem.eql(u8, sample, keyword)) {
+                        expected = false;
+                        break;
+                    }
+                }
             }
             try std.testing.expectEqual(expected, isValidShellWrapperAgent(sample));
         }
     };
+    Runner.reserved_hits = 0;
+    Runner.perithek_hits = 0;
     try testutil.forAll(testutil.default_seed, Runner.check);
+    try std.testing.expect(Runner.reserved_hits > 0);
+    try std.testing.expect(Runner.perithek_hits > 0);
 }
 
 test "CFG-HST-001 OOM: parse with agents frees allocations on failure" {
