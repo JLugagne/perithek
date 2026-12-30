@@ -10,7 +10,7 @@ watches:
   - ".githooks/**"
   - ".github/workflows/**"
 hash_mode: raw
-code_hash: sha256:18666bc5137fa389542ae1ea4c5b0c9156693f031cfd5f43f1572982b729ebc1
+code_hash: sha256:8e2ed654f8fee33c89034a69a3af6c2f7de5322288dc0b6e40f8af96cd6b2af8
 ---
 
 # Perithek — Tooling, Docker, Shared Cache, CI & Hooks
@@ -20,7 +20,7 @@ Build, test, lint, coverage, release, and hook checks share one persistent Zig c
 ## Pinned Toolchain & Docker
 
 - `.zig-version` pins the Zig release (verified against `build.zig.zon` by `scripts/lint-zig.sh`).
-- `build.zig.zon` pins `ghostty` (`vt-1.1.0`) and `libvaxis` (`v0.6.0`); `build.zig` sets `.external_uucode = true` on `vaxis` and imports Ghostty's singleton `uucode` module into `vaxis` (mirrored for `ReleaseSafe` builds) to avoid colliding module roots. `terminal` sets `link_libc = true` and imports `ghostty-vt` + `vaxis`; `tui` imports `vaxis`.
+- `build.zig.zon` pins `ghostty` (`vt-1.1.0`), `libvaxis` (`v0.6.0`), and `libyaml` (`0.2.5`, `TDR-0003`); `build.zig` sets `.external_uucode = true` on `vaxis` to share Ghostty's singleton `uucode` module, and compiles `libyaml` statically via `buildLibyaml` + `b.addTranslateC` (`yaml_c`, no C stubs) in both default and `ReleaseSafe` graphs. `terminal` sets `link_libc = true` and imports `ghostty-vt` + `vaxis`; `tui` imports `vaxis`; `folders` sets `link_libc = true`, imports `vaxis`, and attaches `libyaml`/`yaml_c` via `attachLibyaml`.
 - `docker/Dockerfile` defines `toolchain` (pinned Zig + libc), `test` (`git`, `jq`, `python3`, `shellcheck`, `util-linux`), and `coverage` (`kcov`).
 - `docker/compose.yaml` exposes `test`, `test-fresh`, `check`, `fmt-check`, `release`, `coverage`, and `shell` services running as host UID:GID (`HOST_UID`/`HOST_GID`).
 - `scripts/zig-run.sh` uses native `zig` when matching `.zig-version`, or auto-builds and runs `perithek-zig-test:<version>` otherwise.
@@ -29,7 +29,7 @@ Build, test, lint, coverage, release, and hook checks share one persistent Zig c
 
 - Host cache root: `${PERITHEK_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/perithek}` (`zig-global/`, `zig-local/`, `kcov/`).
 - Every run (main repo and every `.worktrees/<S-NN>-<SL-NN>` worktree) mounts `$PWD` to canonical `/workspace` and mounts `zig-global` / `zig-local` to `/cache/zig-global` and `/cache/zig-local`.
-- `build.zig` defines isolated per-domain test steps (`test-testutil`, `test-security` .. `test-secrets`, `test-integration`) with `has_side_effects = false`, skipping unchanged compilation and test runs; `sandbox` declares `testdata/sbx/help/` and `testdata/sbx/json/` as `fixture_inputs`. Use `scripts/test.sh --fresh` (`-Dforce-test=true`) for uncached close-out runs.
+- `build.zig` defines isolated per-domain test steps (`test-testutil`, `test-security` .. `test-secrets`, `test-integration`) with `has_side_effects = false`, skipping unchanged compilation and test runs; `sandbox` declares `testdata/sbx/help/` and `testdata/sbx/json/` and `folders` declares `testdata/sbxenv/{minimal,full,malformed}.yaml` as `fixture_inputs`. Use `scripts/test.sh --fresh` (`-Dforce-test=true`) for uncached close-out runs.
 
 ## CI, Releases & One-Line Install
 

@@ -11,12 +11,12 @@ watches:
   - "build.zig.zon"
   - "Makefile"
 hash_mode: paths
-code_hash: sha256:ab521b8999223e29a29b8533758b8d95e2d84e7dbb575efd4d8a736d306f49c8
+code_hash: sha256:593a7242edc775f0c998d598e707764c29814db9ca90cec28c01f8800bfb4b1e
 ---
 
 # Perithek — Project Index
 
-Native Zig host terminal wrapper around Docker Sandboxes (`sbx`) with `libghostty-vt` VT emulation and `libvaxis` TUI (`docs/specs/`, `docs/ui-specs/`).
+Native Zig host terminal wrapper around Docker Sandboxes (`sbx`) with `libghostty-vt` VT emulation, `libvaxis` TUI, and `libyaml` `sbxenv.yaml` codec (`docs/specs/`, `docs/ui-specs/`).
 
 ## Routing Table
 
