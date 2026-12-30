@@ -7,10 +7,10 @@ const Allocator = std.mem.Allocator;
 /// Recorded fixture bytes used by the deterministic fake backend.
 pub const Fixtures = struct {
     ls_json: []const u8 = "[]",
-    policy_log_json: []const u8 = "{\"allowed\":[],\"blocked\":[]}",
-    policy_ls_json: []const u8 = "{\"policies\":[]}",
-    approvals_json: []const u8 = "{\"approvals\":[]}",
-    secrets_json: []const u8 = "{\"secrets\":[]}",
+    policy_log_json: []const u8 = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+    policy_ls_json: []const u8 = "{\"rules\":[]}",
+    approvals_json: []const u8 = "[]",
+    secrets_json: []const u8 = "{\"secrets\":[],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}",
     events_json: []const u8 = "",
 };
 
@@ -112,7 +112,7 @@ pub const FakeSbxBackend = struct {
     fn loadNetworkLog(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.NetworkLogEntry) {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         self.network_log_loads += 1;
-        _ = sandbox;
+        copySlice(&self.last_sandbox_buf, &self.last_sandbox_len, sandbox);
         if (self.maybeForcedError()) |err| return .{ .err = err };
         const items = parsers.parsePolicyLog(allocator, self.fixtures.policy_log_json) catch |err| return .{ .err = mapParseError(err) };
         return .{ .ok = items };
@@ -121,7 +121,7 @@ pub const FakeSbxBackend = struct {
     fn listPolicies(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.PolicyRule) {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         self.policy_list_calls += 1;
-        _ = sandbox;
+        copySlice(&self.last_sandbox_buf, &self.last_sandbox_len, sandbox);
         if (self.maybeForcedError()) |err| return .{ .err = err };
         const items = parsers.parsePolicyLs(allocator, self.fixtures.policy_ls_json) catch |err| return .{ .err = mapParseError(err) };
         return .{ .ok = items };
@@ -148,7 +148,7 @@ pub const FakeSbxBackend = struct {
     fn listSecrets(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.SecretEntry) {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         self.secret_lists += 1;
-        _ = sandbox;
+        copySlice(&self.last_sandbox_buf, &self.last_sandbox_len, sandbox);
         if (self.maybeForcedError()) |err| return .{ .err = err };
         const items = parsers.parseSecretLs(allocator, self.fixtures.secrets_json) catch |err| return .{ .err = mapParseError(err) };
         return .{ .ok = items };
@@ -238,9 +238,18 @@ pub const FakeSbxBackend = struct {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         self.event_stream_calls += 1;
         if (self.maybeForcedError()) |err| return .{ .err = err };
-        const events = parsers.parseEvents(allocator, self.fixtures.events_json) catch |err| return .{ .err = mapParseError(err) };
-        defer backend.freeItems(backend.Event, allocator, events);
-        for (events) |*event| callback.on_event(callback.ctx, event);
+        var lines = std.mem.splitScalar(u8, self.fixtures.events_json, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            var event = parsers.parseEventLine(allocator, trimmed) catch |err| {
+                if (err == error.OutOfMemory) return .{ .err = mapParseError(err) };
+                if (callback.on_malformed) |on_malformed| on_malformed(callback.ctx);
+                continue;
+            };
+            defer event.deinit(allocator);
+            callback.on_event(callback.ctx, &event);
+        }
         return .{ .ok = {} };
     }
 
@@ -298,7 +307,8 @@ test "SBX-BCK-001.S1 fixture fake supports network log, approval response, and s
     try std.testing.expectEqual(backend.Decision.allow, log[0].decision);
     try std.testing.expectEqualStrings("registry.npmjs.org", log[1].host);
     try std.testing.expectEqual(backend.Decision.deny, log[1].decision);
-    try std.testing.expectEqual(@as(u64, 3), log[1].request_count);
+    try std.testing.expectEqual(@as(u64, 3), log[1].count);
+    try std.testing.expectEqualStrings("claude-demo", fake.lastSandbox());
 
     switch (sx.respondApproval(std.testing.allocator, "apr-123", "opt-allow-once")) {
         .ok => {},
@@ -312,13 +322,78 @@ test "SBX-BCK-001.S1 fixture fake supports network log, approval response, and s
         .err => return error.TestUnexpectedResult,
     };
     defer backend.freeItems(backend.SecretEntry, std.testing.allocator, secrets);
-    try std.testing.expectEqual(@as(usize, 3), secrets.len);
-    try std.testing.expectEqualStrings("github", secrets[0].service);
-    try std.testing.expectEqualStrings("command", secrets[1].mode);
-    try std.testing.expectEqualStrings("anthropic", secrets[1].service);
+    try std.testing.expectEqual(@as(usize, 4), secrets.len);
+    try std.testing.expectEqualStrings("openrouter", secrets[0].name);
+    try std.testing.expectEqualStrings("command", secrets[1].kind);
+    try std.testing.expectEqualStrings("anthropic", secrets[1].name);
+    try std.testing.expect(secrets[3].custom);
+    try std.testing.expectEqualStrings("claude-demo", fake.lastSandbox());
 
     try std.testing.expectEqual(@as(usize, 0), fake.process_launches);
     try std.testing.expectEqual(@as(usize, 1), fake.network_log_loads);
     try std.testing.expectEqual(@as(usize, 1), fake.approval_responses);
     try std.testing.expectEqual(@as(usize, 1), fake.secret_lists);
+}
+
+test "SBX-BCK-001.I2 fake streamEvents matches CLI malformed and blank line handling" {
+    // @test(SBX-BCK-001.I2#da6dd14e)
+    const events_fixture =
+        "\n" ++
+        "{\"id\":\"evt-1\",\"type\":\"sandbox.lifecycle\",\"sandbox_name\":\"claude-demo\",\"data\":{}}\n" ++
+        "not-json\n" ++
+        "   \r\n" ++
+        "{\"id\":\"evt-2\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"api.example.com\"}}\n";
+    var fake = FakeSbxBackend.init(.{ .events_json = events_fixture });
+    const Collector = struct {
+        events: usize = 0,
+        malformed: usize = 0,
+        last_type: [64]u8 = @splat(0),
+        last_type_len: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, event: *const backend.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.events += 1;
+            const n = @min(event.event_type.len, self.last_type.len);
+            @memcpy(self.last_type[0..n], event.event_type[0..n]);
+            self.last_type_len = n;
+        }
+        fn onMalformed(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.malformed += 1;
+        }
+    };
+    var collector = Collector{};
+    switch (fake.asBackend().streamEvents(std.testing.allocator, .{ .ctx = &collector, .on_event = Collector.onEvent, .on_malformed = Collector.onMalformed })) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), collector.events);
+    try std.testing.expectEqual(@as(usize, 1), collector.malformed);
+    try std.testing.expectEqualStrings("network.blocked", collector.last_type[0..collector.last_type_len]);
+}
+
+test "SBX-BCK-001.I2 fake records last sandbox for log, policies and secrets" {
+    // @test(SBX-BCK-001.I2#da6dd14e)
+    var fake = FakeSbxBackend.init(.{});
+    const sx = fake.asBackend();
+
+    const log = switch (sx.loadNetworkLog(std.testing.allocator, "sandbox-alpha")) {
+        .ok => |items| items,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer backend.freeItems(backend.NetworkLogEntry, std.testing.allocator, log);
+    try std.testing.expectEqualStrings("sandbox-alpha", fake.lastSandbox());
+
+    const policies = switch (sx.listPolicies(std.testing.allocator, "sandbox-beta")) {
+        .ok => |items| items,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer backend.freeItems(backend.PolicyRule, std.testing.allocator, policies);
+    try std.testing.expectEqualStrings("sandbox-beta", fake.lastSandbox());
+
+    const secrets = switch (sx.listSecrets(std.testing.allocator, "sandbox-gamma")) {
+        .ok => |items| items,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer backend.freeItems(backend.SecretEntry, std.testing.allocator, secrets);
+    try std.testing.expectEqualStrings("sandbox-gamma", fake.lastSandbox());
 }

@@ -1,16 +1,27 @@
 [
   {
     "name": "claude-demo",
+    "id": "sbx-123",
     "agent": "claude",
     "status": "running",
-    "workspace": "/work/demo",
-    "ports": ["8080:80"]
+    "workspaces": ["/work/demo", "/work/shared"],
+    "ports": [
+      {
+        "host_ip": "127.0.0.1",
+        "host_port": 8080,
+        "sandbox_port": 80,
+        "protocol": "tcp",
+        "url": "http://localhost:8080",
+        "name": "web"
+      }
+    ]
   },
   {
     "name": "opencode-api-dev",
+    "id": "sbx-456",
     "agent": "opencode",
     "status": "stopped",
-    "workspace": "/work/api",
-    "ports": []
+    "workspaces": null,
+    "ports": null
   }
 ]

@@ -1,34 +1,37 @@
 {
-  "sandbox": "claude-demo",
+  "updated_at": "2026-12-29T10:00:10Z",
   "allowed": [
     {
       "host": "api.example.com",
-      "protocol": "tcp",
-      "port": 443,
+      "sandbox_id": "sbx-123",
+      "proxy_type": "mitm",
       "rule": "allow api.example.com",
-      "proxy": "mitm",
+      "reason": "matched allow rule",
       "count": 12,
-      "timestamp": "2026-12-29T10:00:00Z"
+      "first_seen": "2026-12-29T09:55:00Z",
+      "last_seen": "2026-12-29T10:00:00Z"
     }
   ],
   "blocked": [
     {
       "host": "registry.npmjs.org",
-      "protocol": "tcp",
-      "port": 443,
+      "sandbox_id": "sbx-123",
+      "proxy_type": "connect",
       "rule": "default deny",
-      "proxy": "connect",
+      "reason": "blocked by default deny",
       "count": 3,
-      "timestamp": "2026-12-29T10:00:05Z"
+      "first_seen": "2026-12-29T09:58:00Z",
+      "last_seen": "2026-12-29T10:00:05Z"
     },
     {
       "host": "ads.example.com",
-      "protocol": "udp",
-      "port": 53,
+      "sandbox_id": "sbx-456",
+      "proxy_type": "dns",
       "rule": "deny ads.example.com",
-      "proxy": "dns",
+      "reason": "matched deny rule",
       "count": 1,
-      "timestamp": "2026-12-29T10:00:09Z"
+      "first_seen": "2026-12-29T10:00:09Z",
+      "last_seen": "2026-12-29T10:00:09Z"
     }
   ]
 }

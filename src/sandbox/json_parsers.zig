@@ -36,15 +36,13 @@ fn optionalString(obj: ObjectMap, key: []const u8) ParseError!?[]const u8 {
     };
 }
 
-fn optionalStringAlias(obj: ObjectMap, keys: []const []const u8) ParseError!?[]const u8 {
-    for (keys) |key| {
-        if (try optionalString(obj, key)) |value| return value;
-    }
-    return null;
-}
-
-fn requiredStringAlias(obj: ObjectMap, keys: []const []const u8) ParseError![]const u8 {
-    return (try optionalStringAlias(obj, keys)) orelse error.MissingField;
+fn optionalBool(obj: ObjectMap, key: []const u8) ParseError!?bool {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .null => null,
+        .bool => |flag| flag,
+        else => error.InvalidFieldType,
+    };
 }
 
 fn optionalInteger(obj: ObjectMap, key: []const u8) ParseError!?i64 {
@@ -69,6 +67,14 @@ fn asObject(value: Value) ParseError!ObjectMap {
     };
 }
 
+fn arrayItems(value: Value, null_is_empty: bool) ParseError![]const Value {
+    return switch (value) {
+        .array => |array| array.items,
+        .null => if (null_is_empty) &.{} else error.InvalidFieldType,
+        else => error.InvalidFieldType,
+    };
+}
+
 fn rootArray(root: Value, preferred_key: []const u8, alias: ?[]const u8) ParseError![]const Value {
     return switch (root) {
         .array => |array| array.items,
@@ -79,10 +85,7 @@ fn rootArray(root: Value, preferred_key: []const u8, alias: ?[]const u8) ParseEr
                 }
                 return error.MissingField;
             };
-            return switch (value) {
-                .array => |array| array.items,
-                else => error.InvalidFieldType,
-            };
+            return arrayItems(value, true);
         },
         else => error.InvalidFieldType,
     };
@@ -95,6 +98,70 @@ fn dupe(allocator: Allocator, text: []const u8) ParseError![]u8 {
 fn dupeOptional(allocator: Allocator, text: ?[]const u8) ParseError!?[]u8 {
     if (text) |value| return try dupe(allocator, value);
     return null;
+}
+
+fn freeStringArray(allocator: Allocator, items: [][]u8) void {
+    for (items) |item| allocator.free(item);
+    if (items.len > 0) allocator.free(items);
+}
+
+fn dupeStringArrayFromValue(allocator: Allocator, value: Value) ParseError![][]u8 {
+    switch (value) {
+        .null => return &.{},
+        .array => |array| {
+            var list: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (list.items) |item| allocator.free(item);
+                list.deinit(allocator);
+            }
+            for (array.items) |item| {
+                const text = switch (item) {
+                    .string => |value_text| value_text,
+                    else => return error.InvalidFieldType,
+                };
+                const copy = try dupe(allocator, text);
+                errdefer allocator.free(copy);
+                try list.append(allocator, copy);
+            }
+            if (list.items.len == 0) {
+                list.deinit(allocator);
+                return &.{};
+            }
+            return list.toOwnedSlice(allocator) catch error.OutOfMemory;
+        },
+        else => return error.InvalidFieldType,
+    }
+}
+
+fn optionalStringArray(allocator: Allocator, obj: ObjectMap, key: []const u8) ParseError![][]u8 {
+    const value = obj.get(key) orelse return &.{};
+    return dupeStringArrayFromValue(allocator, value);
+}
+
+fn requiredStringArray(allocator: Allocator, obj: ObjectMap, key: []const u8) ParseError![][]u8 {
+    const value = obj.get(key) orelse return error.MissingField;
+    return dupeStringArrayFromValue(allocator, value);
+}
+
+fn parsePublishedPort(allocator: Allocator, value: Value) ParseError!backend.PublishedPort {
+    const obj = try asObject(value);
+    const host_ip = try dupeOptional(allocator, try optionalString(obj, "host_ip"));
+    errdefer if (host_ip) |text| allocator.free(text);
+    const protocol = try dupeOptional(allocator, try optionalString(obj, "protocol"));
+    errdefer if (protocol) |text| allocator.free(text);
+    const url = try dupeOptional(allocator, try optionalString(obj, "url"));
+    errdefer if (url) |text| allocator.free(text);
+    const name = try dupeOptional(allocator, try optionalString(obj, "name"));
+    errdefer if (name) |text| allocator.free(text);
+
+    return .{
+        .host_ip = host_ip,
+        .host_port = try optionalPort(obj, "host_port"),
+        .sandbox_port = try optionalPort(obj, "sandbox_port"),
+        .protocol = protocol,
+        .url = url,
+        .name = name,
+    };
 }
 
 /// @implements(SBX-BCK-001.I8#09c0ac24)
@@ -113,46 +180,60 @@ pub fn parseLs(allocator: Allocator, input: []const u8) ParseError![]backend.San
         const obj = try asObject(entry);
         const name = try dupe(allocator, try requiredString(obj, "name"));
         errdefer allocator.free(name);
+        const id = try dupeOptional(allocator, try optionalString(obj, "id"));
+        errdefer if (id) |value| allocator.free(value);
         const agent = try dupe(allocator, try requiredString(obj, "agent"));
         errdefer allocator.free(agent);
         const status = try dupe(allocator, try requiredString(obj, "status"));
         errdefer allocator.free(status);
-        const workspace = try dupeOptional(allocator, try optionalString(obj, "workspace"));
+        const workspaces = try optionalStringArray(allocator, obj, "workspaces");
+        errdefer freeStringArray(allocator, workspaces);
+        const workspace = if (try optionalString(obj, "workspace")) |legacy|
+            try dupe(allocator, legacy)
+        else if (workspaces.len > 0)
+            try dupe(allocator, workspaces[0])
+        else
+            null;
         errdefer if (workspace) |value| allocator.free(value);
 
-        var ports: std.ArrayList([]u8) = .empty;
+        var parsed_ports: std.ArrayList(backend.PublishedPort) = .empty;
         errdefer {
-            for (ports.items) |port| allocator.free(port);
-            ports.deinit(allocator);
+            for (parsed_ports.items) |*port| port.deinit(allocator);
+            parsed_ports.deinit(allocator);
         }
         if (obj.get("ports")) |ports_value| {
-            switch (ports_value) {
-                .null => {},
-                .array => |array| {
-                    for (array.items) |port_value| {
-                        const port_text = switch (port_value) {
-                            .string => |text| text,
-                            else => return error.InvalidFieldType,
-                        };
-                        try ports.append(allocator, try dupe(allocator, port_text));
-                    }
-                },
-                else => return error.InvalidFieldType,
+            const port_entries = try arrayItems(ports_value, true);
+            for (port_entries) |port_value| {
+                var port = try parsePublishedPort(allocator, port_value);
+                errdefer port.deinit(allocator);
+                try parsed_ports.append(allocator, port);
             }
         }
+        const owned_ports: []backend.PublishedPort = if (parsed_ports.items.len == 0) blk: {
+            parsed_ports.deinit(allocator);
+            break :blk &.{};
+        } else parsed_ports.toOwnedSlice(allocator) catch return error.OutOfMemory;
+        errdefer {
+            for (owned_ports) |*port| port.deinit(allocator);
+            if (owned_ports.len > 0) allocator.free(owned_ports);
+        }
 
-        const owned_ports = ports.toOwnedSlice(allocator) catch return error.OutOfMemory;
-        errdefer allocator.free(owned_ports);
         try result.append(allocator, .{
             .name = name,
+            .id = id,
             .agent = agent,
             .status = status,
             .workspace = workspace,
+            .workspaces = workspaces,
             .ports = owned_ports,
         });
     }
 
-    return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
 fn parseNetworkLogEntry(allocator: Allocator, entry: Value, decision: ?backend.Decision) ParseError!backend.NetworkLogEntry {
@@ -166,28 +247,46 @@ fn parseNetworkLogEntry(allocator: Allocator, entry: Value, decision: ?backend.D
 
     const host = try dupe(allocator, try requiredString(obj, "host"));
     errdefer allocator.free(host);
+    const sandbox_id = try dupeOptional(allocator, try optionalString(obj, "sandbox_id"));
+    errdefer if (sandbox_id) |value| allocator.free(value);
+    const proxy_type = try dupeOptional(allocator, try optionalString(obj, "proxy_type"));
+    errdefer if (proxy_type) |value| allocator.free(value);
     const rule = try dupeOptional(allocator, try optionalString(obj, "rule"));
     errdefer if (rule) |value| allocator.free(value);
-    const proxy = try dupeOptional(allocator, try optionalString(obj, "proxy"));
-    errdefer if (proxy) |value| allocator.free(value);
-    const protocol = try dupeOptional(allocator, try optionalString(obj, "protocol"));
-    errdefer if (protocol) |value| allocator.free(value);
-    const timestamp = try dupeOptional(allocator, try optionalString(obj, "timestamp"));
-    errdefer if (timestamp) |value| allocator.free(value);
-    const count_value = (try optionalInteger(obj, "count")) orelse
-        (try optionalInteger(obj, "request_count")) orelse 0;
+    const reason = try dupeOptional(allocator, try optionalString(obj, "reason"));
+    errdefer if (reason) |value| allocator.free(value);
+    const first_seen = try dupeOptional(allocator, try optionalString(obj, "first_seen"));
+    errdefer if (first_seen) |value| allocator.free(value);
+    const last_seen = try dupeOptional(allocator, try optionalString(obj, "last_seen"));
+    errdefer if (last_seen) |value| allocator.free(value);
+    const count_value = (try optionalInteger(obj, "count")) orelse 0;
     if (count_value < 0) return error.InvalidFieldType;
 
     return .{
         .host = host,
         .decision = resolved_decision,
+        .sandbox_id = sandbox_id,
+        .proxy_type = proxy_type,
         .rule = rule,
-        .proxy = proxy,
-        .protocol = protocol,
-        .port = try optionalPort(obj, "port"),
-        .request_count = @intCast(count_value),
-        .timestamp = timestamp,
+        .reason = reason,
+        .count = @intCast(count_value),
+        .first_seen = first_seen,
+        .last_seen = last_seen,
     };
+}
+
+fn appendPolicyLogEntries(
+    allocator: Allocator,
+    result: *std.ArrayList(backend.NetworkLogEntry),
+    value: Value,
+    decision: ?backend.Decision,
+) ParseError!void {
+    const entries = try arrayItems(value, true);
+    for (entries) |entry| {
+        var parsed_entry = try parseNetworkLogEntry(allocator, entry, decision);
+        errdefer parsed_entry.deinit(allocator);
+        try result.append(allocator, parsed_entry);
+    }
 }
 
 /// @implements(SBX-BCK-001.I8#09c0ac24)
@@ -204,36 +303,26 @@ pub fn parsePolicyLog(allocator: Allocator, input: []const u8) ParseError![]back
     switch (parsed.value) {
         .array => |array| {
             for (array.items) |entry| {
-                try result.append(allocator, try parseNetworkLogEntry(allocator, entry, null));
+                var parsed_entry = try parseNetworkLogEntry(allocator, entry, null);
+                errdefer parsed_entry.deinit(allocator);
+                try result.append(allocator, parsed_entry);
             }
         },
         .object => |obj| {
             const allowed_value = obj.get("allowed");
             const blocked_value = obj.get("blocked");
             if (allowed_value == null and blocked_value == null) return error.MissingField;
-            if (allowed_value) |value| {
-                const entries = switch (value) {
-                    .array => |array| array.items,
-                    else => return error.InvalidFieldType,
-                };
-                for (entries) |entry| {
-                    try result.append(allocator, try parseNetworkLogEntry(allocator, entry, .allow));
-                }
-            }
-            if (blocked_value) |value| {
-                const entries = switch (value) {
-                    .array => |array| array.items,
-                    else => return error.InvalidFieldType,
-                };
-                for (entries) |entry| {
-                    try result.append(allocator, try parseNetworkLogEntry(allocator, entry, .deny));
-                }
-            }
+            if (allowed_value) |value| try appendPolicyLogEntries(allocator, &result, value, .allow);
+            if (blocked_value) |value| try appendPolicyLogEntries(allocator, &result, value, .deny);
         },
         else => return error.InvalidFieldType,
     }
 
-    return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
 fn validateDecision(text: []const u8) ParseError!void {
@@ -241,12 +330,27 @@ fn validateDecision(text: []const u8) ParseError!void {
     return error.InvalidFieldType;
 }
 
+fn parsePolicyProvenance(allocator: Allocator, obj: ObjectMap) ParseError!?backend.PolicyProvenance {
+    const value = obj.get("provenance") orelse return null;
+    return switch (value) {
+        .null => null,
+        .object => |prov_obj| blk: {
+            var prov = backend.PolicyProvenance{};
+            errdefer prov.deinit(allocator);
+            prov.created_via = try dupeOptional(allocator, try optionalString(prov_obj, "created_via"));
+            prov.source = try dupeOptional(allocator, try optionalString(prov_obj, "source"));
+            break :blk prov;
+        },
+        else => error.InvalidFieldType,
+    };
+}
+
 /// @implements(SBX-BCK-001.I8#09c0ac24)
 pub fn parsePolicyLs(allocator: Allocator, input: []const u8) ParseError![]backend.PolicyRule {
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
 
-    const entries = try rootArray(parsed.value, "policies", "rules");
+    const entries = try rootArray(parsed.value, "rules", "policies");
     var result: std.ArrayList(backend.PolicyRule) = .empty;
     errdefer {
         for (result.items) |*item| item.deinit(allocator);
@@ -258,40 +362,55 @@ pub fn parsePolicyLs(allocator: Allocator, input: []const u8) ParseError![]backe
         const decision = try dupe(allocator, try requiredString(obj, "decision"));
         errdefer allocator.free(decision);
         try validateDecision(decision);
-        const resource = try dupe(allocator, try requiredString(obj, "resource"));
-        errdefer allocator.free(resource);
-        const rule_type = try dupe(allocator, try requiredString(obj, "type"));
-        errdefer allocator.free(rule_type);
-        const policy = try dupeOptional(allocator, try optionalString(obj, "policy"));
-        errdefer if (policy) |value| allocator.free(value);
-        const policy_id = try dupeOptional(allocator, try optionalStringAlias(obj, &.{ "policyId", "policy_id" }));
+        const resource_type = try dupe(allocator, try requiredString(obj, "resource_type"));
+        errdefer allocator.free(resource_type);
+        const resources = try requiredStringArray(allocator, obj, "resources");
+        errdefer freeStringArray(allocator, resources);
+        const id = try dupeOptional(allocator, try optionalString(obj, "id"));
+        errdefer if (id) |value| allocator.free(value);
+        const policy_id = try dupeOptional(allocator, try optionalString(obj, "policy_id"));
         errdefer if (policy_id) |value| allocator.free(value);
-        const rule_id = try dupeOptional(allocator, try optionalStringAlias(obj, &.{ "ruleId", "rule_id" }));
-        errdefer if (rule_id) |value| allocator.free(value);
-        const source = try dupeOptional(allocator, try optionalString(obj, "source"));
-        errdefer if (source) |value| allocator.free(value);
+        const policy_name = try dupeOptional(allocator, try optionalString(obj, "policy_name"));
+        errdefer if (policy_name) |value| allocator.free(value);
         const scope = try dupeOptional(allocator, try optionalString(obj, "scope"));
         errdefer if (scope) |value| allocator.free(value);
-        const sandbox = try dupeOptional(allocator, try optionalString(obj, "sandbox"));
-        errdefer if (sandbox) |value| allocator.free(value);
-        const protocol = try dupeOptional(allocator, try optionalString(obj, "protocol"));
-        errdefer if (protocol) |value| allocator.free(value);
+        const applies_to = try dupeOptional(allocator, try optionalString(obj, "applies_to"));
+        errdefer if (applies_to) |value| allocator.free(value);
+        const origin = try dupeOptional(allocator, try optionalString(obj, "origin"));
+        errdefer if (origin) |value| allocator.free(value);
+        const layer = try dupeOptional(allocator, try optionalString(obj, "layer"));
+        errdefer if (layer) |value| allocator.free(value);
+        const status = try dupeOptional(allocator, try optionalString(obj, "status"));
+        errdefer if (status) |value| allocator.free(value);
+        const sandbox_id = try dupeOptional(allocator, try optionalString(obj, "sandbox_id"));
+        errdefer if (sandbox_id) |value| allocator.free(value);
+        var provenance = try parsePolicyProvenance(allocator, obj);
+        errdefer if (provenance) |*value| value.deinit(allocator);
+        const editable = (try optionalBool(obj, "editable")) orelse false;
 
         try result.append(allocator, .{
-            .policy = policy,
+            .id = id,
             .policy_id = policy_id,
-            .rule_id = rule_id,
-            .decision = decision,
-            .resource = resource,
-            .rule_type = rule_type,
-            .source = source,
+            .policy_name = policy_name,
             .scope = scope,
-            .sandbox = sandbox,
-            .protocol = protocol,
+            .applies_to = applies_to,
+            .resource_type = resource_type,
+            .decision = decision,
+            .resources = resources,
+            .origin = origin,
+            .layer = layer,
+            .status = status,
+            .editable = editable,
+            .sandbox_id = sandbox_id,
+            .provenance = provenance,
         });
     }
 
-    return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
 /// @implements(SBX-BCK-001.I8#09c0ac24)
@@ -310,20 +429,17 @@ pub fn parseApprovalLs(allocator: Allocator, input: []const u8) ParseError![]bac
         const obj = try asObject(entry);
         const id = try dupe(allocator, try requiredString(obj, "id"));
         errdefer allocator.free(id);
-        const sandbox = try dupe(allocator, try requiredString(obj, "sandbox"));
-        errdefer allocator.free(sandbox);
-        const request_type = try dupeOptional(allocator, try optionalString(obj, "type"));
-        errdefer if (request_type) |value| allocator.free(value);
-        const title = try dupeOptional(allocator, try optionalString(obj, "title"));
-        errdefer if (title) |value| allocator.free(value);
-        const created_at = try dupeOptional(allocator, try optionalStringAlias(obj, &.{ "createdAt", "created_at" }));
+        const title = try dupe(allocator, try requiredString(obj, "title"));
+        errdefer allocator.free(title);
+        const detail = try dupeOptional(allocator, try optionalString(obj, "detail"));
+        errdefer if (detail) |value| allocator.free(value);
+        const sandbox_name = try dupeOptional(allocator, try optionalString(obj, "sandbox_name"));
+        errdefer if (sandbox_name) |value| allocator.free(value);
+        const created_at = try dupeOptional(allocator, try optionalString(obj, "created_at"));
         errdefer if (created_at) |value| allocator.free(value);
 
         const options_value = obj.get("options") orelse return error.MissingField;
-        const option_entries = switch (options_value) {
-            .array => |array| array.items,
-            else => return error.InvalidFieldType,
-        };
+        const option_entries = try arrayItems(options_value, true);
         var options: std.ArrayList(backend.ApprovalOption) = .empty;
         errdefer {
             for (options.items) |*option| option.deinit(allocator);
@@ -335,25 +451,141 @@ pub fn parseApprovalLs(allocator: Allocator, input: []const u8) ParseError![]bac
             errdefer allocator.free(option_id);
             const label = try dupe(allocator, try requiredString(option_obj, "label"));
             errdefer allocator.free(label);
-            const kind = try dupeOptional(allocator, try optionalStringAlias(option_obj, &.{ "kind", "action" })) orelse
-                try dupe(allocator, "unknown");
-            errdefer allocator.free(kind);
-            try options.append(allocator, .{ .id = option_id, .label = label, .kind = kind });
+            try options.append(allocator, .{ .id = option_id, .label = label });
         }
-        const owned_options = options.toOwnedSlice(allocator) catch return error.OutOfMemory;
-        errdefer allocator.free(owned_options);
+        const owned_options: []backend.ApprovalOption = if (options.items.len == 0) blk: {
+            options.deinit(allocator);
+            break :blk &.{};
+        } else options.toOwnedSlice(allocator) catch return error.OutOfMemory;
+        errdefer {
+            for (owned_options) |*option| option.deinit(allocator);
+            if (owned_options.len > 0) allocator.free(owned_options);
+        }
 
         try result.append(allocator, .{
             .id = id,
-            .sandbox = sandbox,
-            .request_type = request_type,
             .title = title,
+            .detail = detail,
+            .sandbox_name = sandbox_name,
             .created_at = created_at,
             .options = owned_options,
         });
     }
 
-    return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+fn parseSecretEntry(allocator: Allocator, value: Value) ParseError!backend.SecretEntry {
+    const obj = try asObject(value);
+    const name = try dupe(allocator, try requiredString(obj, "name"));
+    errdefer allocator.free(name);
+    const kind = try dupeOptional(allocator, try optionalString(obj, "kind")) orelse
+        try dupe(allocator, "static");
+    errdefer allocator.free(kind);
+    const scope = try dupeOptional(allocator, try optionalString(obj, "scope"));
+    errdefer if (scope) |text| allocator.free(text);
+    const type_name = try dupeOptional(allocator, try optionalString(obj, "type"));
+    errdefer if (type_name) |text| allocator.free(text);
+    const source = try dupeOptional(allocator, try optionalString(obj, "source"));
+    errdefer if (source) |text| allocator.free(text);
+    const refresh = try dupeOptional(allocator, try optionalString(obj, "refresh"));
+    errdefer if (refresh) |text| allocator.free(text);
+    const secret_type = try dupeOptional(allocator, try optionalString(obj, "secret_type"));
+    errdefer if (secret_type) |text| allocator.free(text);
+    const created_at = try dupeOptional(allocator, try optionalString(obj, "created_at"));
+    errdefer if (created_at) |text| allocator.free(text);
+    const username = try dupeOptional(allocator, try optionalString(obj, "username"));
+    errdefer if (username) |text| allocator.free(text);
+    const hosts = try optionalStringArray(allocator, obj, "hosts");
+    errdefer freeStringArray(allocator, hosts);
+    const env = try dupeOptional(allocator, try optionalString(obj, "env"));
+    errdefer if (env) |text| allocator.free(text);
+    const placeholder = try dupeOptional(allocator, try optionalString(obj, "placeholder"));
+    errdefer if (placeholder) |text| allocator.free(text);
+
+    return .{
+        .name = name,
+        .kind = kind,
+        .scope = scope,
+        .type_name = type_name,
+        .source = source,
+        .refresh = refresh,
+        .secret_type = secret_type,
+        .created_at = created_at,
+        .username = username,
+        .hosts = hosts,
+        .env = env,
+        .placeholder = placeholder,
+        .targets = &.{},
+        .custom = false,
+    };
+}
+
+fn duplicateString(source: ?[]const u8, allocator: Allocator) ParseError!?[]u8 {
+    if (source) |text| {
+        if (text.len == 0) return null;
+        return try dupe(allocator, text);
+    }
+    return null;
+}
+
+fn parseCustomSecretName(allocator: Allocator, obj: ObjectMap) ParseError![]u8 {
+    if (try duplicateString(try optionalString(obj, "name"), allocator)) |name| return name;
+    if (try duplicateString(try optionalString(obj, "placeholder"), allocator)) |name| return name;
+    if (try duplicateString(try optionalString(obj, "env"), allocator)) |name| return name;
+    if (obj.get("targets")) |targets_value| {
+        const targets = try arrayItems(targets_value, true);
+        if (targets.len > 0) {
+            const first = switch (targets[0]) {
+                .string => |text| text,
+                else => return error.InvalidFieldType,
+            };
+            if (first.len > 0) return try dupe(allocator, first);
+        }
+    }
+    return try dupe(allocator, "custom-secret");
+}
+
+fn parseCustomSecretEntry(allocator: Allocator, value: Value) ParseError!backend.SecretEntry {
+    const obj = try asObject(value);
+    const name = try parseCustomSecretName(allocator, obj);
+    errdefer allocator.free(name);
+    const kind = try dupeOptional(allocator, try optionalString(obj, "kind")) orelse
+        try dupe(allocator, "static");
+    errdefer allocator.free(kind);
+    const scope = try dupeOptional(allocator, try optionalString(obj, "scope"));
+    errdefer if (scope) |text| allocator.free(text);
+    const source = try dupeOptional(allocator, try optionalString(obj, "source"));
+    errdefer if (source) |text| allocator.free(text);
+    const refresh = try dupeOptional(allocator, try optionalString(obj, "refresh"));
+    errdefer if (refresh) |text| allocator.free(text);
+    const env = try dupeOptional(allocator, try optionalString(obj, "env"));
+    errdefer if (env) |text| allocator.free(text);
+    const placeholder = try dupeOptional(allocator, try optionalString(obj, "placeholder"));
+    errdefer if (placeholder) |text| allocator.free(text);
+    const targets = try optionalStringArray(allocator, obj, "targets");
+    errdefer freeStringArray(allocator, targets);
+
+    return .{
+        .name = name,
+        .kind = kind,
+        .scope = scope,
+        .type_name = null,
+        .source = source,
+        .refresh = refresh,
+        .secret_type = null,
+        .created_at = null,
+        .username = null,
+        .hosts = &.{},
+        .env = env,
+        .placeholder = placeholder,
+        .targets = targets,
+        .custom = true,
+    };
 }
 
 /// @implements(SBX-BCK-001.I8#09c0ac24)
@@ -361,45 +593,50 @@ pub fn parseSecretLs(allocator: Allocator, input: []const u8) ParseError![]backe
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
 
-    const entries = try rootArray(parsed.value, "secrets", null);
     var result: std.ArrayList(backend.SecretEntry) = .empty;
     errdefer {
         for (result.items) |*item| item.deinit(allocator);
         result.deinit(allocator);
     }
 
-    for (entries) |entry| {
-        const obj = try asObject(entry);
-        const kind = try dupe(allocator, try requiredString(obj, "kind"));
-        errdefer allocator.free(kind);
-        const name = (try optionalString(obj, "service")) orelse
-            (try optionalString(obj, "name")) orelse return error.MissingField;
-        const service = try dupe(allocator, name);
-        errdefer allocator.free(service);
-        const mode = try dupeOptional(allocator, try optionalString(obj, "mode")) orelse
-            try dupe(allocator, "static");
-        errdefer allocator.free(mode);
-        const scope = try dupeOptional(allocator, try optionalString(obj, "scope"));
-        errdefer if (scope) |value| allocator.free(value);
-        const sandbox = try dupeOptional(allocator, try optionalString(obj, "sandbox"));
-        errdefer if (sandbox) |value| allocator.free(value);
-        const refresh = try dupeOptional(allocator, try optionalString(obj, "refresh"));
-        errdefer if (refresh) |value| allocator.free(value);
-        const command = try dupeOptional(allocator, try optionalString(obj, "command"));
-        errdefer if (command) |value| allocator.free(value);
-
-        try result.append(allocator, .{
-            .service = service,
-            .kind = kind,
-            .mode = mode,
-            .scope = scope,
-            .sandbox = sandbox,
-            .refresh = refresh,
-            .command = command,
-        });
+    var secret_entries: []const Value = &.{};
+    var custom_entries: []const Value = &.{};
+    switch (parsed.value) {
+        .array => |array| {
+            secret_entries = array.items;
+        },
+        .object => |obj| {
+            const secrets_value = obj.get("secrets") orelse return error.MissingField;
+            secret_entries = try arrayItems(secrets_value, true);
+            if (obj.get("custom_secrets")) |custom_value| {
+                custom_entries = try arrayItems(custom_value, true);
+            }
+            if (obj.get("shadowed_services")) |shadowed_value| {
+                _ = try arrayItems(shadowed_value, true);
+            }
+            if (try optionalInteger(obj, "env_only_count")) |count| {
+                if (count < 0) return error.InvalidFieldType;
+            }
+        },
+        else => return error.InvalidFieldType,
     }
 
-    return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    for (secret_entries) |entry| {
+        var secret_entry = try parseSecretEntry(allocator, entry);
+        errdefer secret_entry.deinit(allocator);
+        try result.append(allocator, secret_entry);
+    }
+    for (custom_entries) |entry| {
+        var custom_entry = try parseCustomSecretEntry(allocator, entry);
+        errdefer custom_entry.deinit(allocator);
+        try result.append(allocator, custom_entry);
+    }
+
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
 /// @implements(SBX-BCK-001.I8#09c0ac24)
@@ -413,30 +650,58 @@ pub fn parseEventLine(allocator: Allocator, line: []const u8) ParseError!backend
     const obj = try asObject(parsed.value);
     const event_type = try dupe(allocator, try requiredString(obj, "type"));
     errdefer allocator.free(event_type);
-    const sandbox = try dupe(allocator, try requiredString(obj, "sandbox"));
-    errdefer allocator.free(sandbox);
+    const sandbox_name = try dupeOptional(allocator, try optionalString(obj, "sandbox_name"));
+    errdefer if (sandbox_name) |value| allocator.free(value);
+    const sandbox_id = try dupeOptional(allocator, try optionalString(obj, "sandbox_id"));
+    errdefer if (sandbox_id) |value| allocator.free(value);
     const id = try dupeOptional(allocator, try optionalString(obj, "id"));
     errdefer if (id) |value| allocator.free(value);
     const action = try dupeOptional(allocator, try optionalString(obj, "action"));
     errdefer if (action) |value| allocator.free(value);
-    const host = try dupeOptional(allocator, try optionalString(obj, "host"));
-    errdefer if (host) |value| allocator.free(value);
-    const message = try dupeOptional(allocator, try optionalString(obj, "message"));
-    errdefer if (message) |value| allocator.free(value);
     const timestamp = try dupeOptional(allocator, try optionalString(obj, "timestamp"));
     errdefer if (timestamp) |value| allocator.free(value);
-    const protocol = try dupeOptional(allocator, try optionalString(obj, "protocol"));
+    const created_at = try dupeOptional(allocator, try optionalString(obj, "created_at"));
+    errdefer if (created_at) |value| allocator.free(value);
+
+    const seq_value = try optionalInteger(obj, "seq");
+    if (seq_value) |value| {
+        if (value < 0) return error.InvalidFieldType;
+    }
+    const seq: ?u64 = if (seq_value) |value| @intCast(value) else null;
+
+    var host: ?[]u8 = null;
+    errdefer if (host) |value| allocator.free(value);
+    var message: ?[]u8 = null;
+    errdefer if (message) |value| allocator.free(value);
+    var protocol: ?[]u8 = null;
     errdefer if (protocol) |value| allocator.free(value);
+    var port: ?u16 = null;
+
+    if (obj.get("data")) |data_value| {
+        switch (data_value) {
+            .null => {},
+            .object => |data| {
+                host = try dupeOptional(allocator, try optionalString(data, "host"));
+                message = try dupeOptional(allocator, try optionalString(data, "message"));
+                protocol = try dupeOptional(allocator, try optionalString(data, "protocol"));
+                port = try optionalPort(data, "port");
+            },
+            else => return error.InvalidFieldType,
+        }
+    }
 
     return .{
         .event_type = event_type,
-        .sandbox = sandbox,
+        .sandbox_name = sandbox_name,
+        .sandbox_id = sandbox_id,
         .id = id,
         .action = action,
         .host = host,
         .message = message,
         .timestamp = timestamp,
-        .port = try optionalPort(obj, "port"),
+        .created_at = created_at,
+        .seq = seq,
+        .port = port,
         .protocol = protocol,
     };
 }
@@ -455,11 +720,16 @@ pub fn parseEvents(allocator: Allocator, input: []const u8) ParseError![]backend
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
-        const event = parseEventLine(allocator, trimmed) catch |err| return err;
+        var event = try parseEventLine(allocator, trimmed);
+        errdefer event.deinit(allocator);
         try result.append(allocator, event);
     }
 
-    return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
 fn readFixture(allocator: Allocator, path: []const u8) ![]u8 {
@@ -476,13 +746,24 @@ test "SBX-BCK-001.I8 parses sbx ls fixture" {
 
     try std.testing.expectEqual(@as(usize, 2), items.len);
     try std.testing.expectEqualStrings("claude-demo", items[0].name);
+    try std.testing.expectEqualStrings("sbx-123", items[0].id.?);
     try std.testing.expectEqualStrings("claude", items[0].agent);
     try std.testing.expectEqualStrings("running", items[0].status);
     try std.testing.expectEqualStrings("/work/demo", items[0].workspace.?);
+    try std.testing.expectEqual(@as(usize, 2), items[0].workspaces.len);
+    try std.testing.expectEqualStrings("/work/shared", items[0].workspaces[1]);
     try std.testing.expectEqual(@as(usize, 1), items[0].ports.len);
-    try std.testing.expectEqualStrings("8080:80", items[0].ports[0]);
+    try std.testing.expectEqualStrings("127.0.0.1", items[0].ports[0].host_ip.?);
+    try std.testing.expectEqual(@as(?u16, 8080), items[0].ports[0].host_port);
+    try std.testing.expectEqual(@as(?u16, 80), items[0].ports[0].sandbox_port);
+    try std.testing.expectEqualStrings("tcp", items[0].ports[0].protocol.?);
+    try std.testing.expectEqualStrings("http://localhost:8080", items[0].ports[0].url.?);
+    try std.testing.expectEqualStrings("web", items[0].ports[0].name.?);
     try std.testing.expectEqualStrings("opencode-api-dev", items[1].name);
     try std.testing.expectEqualStrings("stopped", items[1].status);
+    try std.testing.expect(items[1].workspace == null);
+    try std.testing.expectEqual(@as(usize, 0), items[1].workspaces.len);
+    try std.testing.expectEqual(@as(usize, 0), items[1].ports.len);
 }
 
 test "SBX-BCK-001.I8 parses sbx policy log fixture" {
@@ -496,15 +777,18 @@ test "SBX-BCK-001.I8 parses sbx policy log fixture" {
     try std.testing.expectEqual(@as(usize, 3), items.len);
     try std.testing.expectEqualStrings("api.example.com", items[0].host);
     try std.testing.expectEqual(backend.Decision.allow, items[0].decision);
-    try std.testing.expectEqual(@as(?u16, 443), items[0].port);
-    try std.testing.expectEqual(@as(u64, 12), items[0].request_count);
-    try std.testing.expectEqualStrings("mitm", items[0].proxy.?);
+    try std.testing.expectEqualStrings("sbx-123", items[0].sandbox_id.?);
+    try std.testing.expectEqualStrings("mitm", items[0].proxy_type.?);
+    try std.testing.expectEqualStrings("allow api.example.com", items[0].rule.?);
+    try std.testing.expectEqualStrings("matched allow rule", items[0].reason.?);
+    try std.testing.expectEqual(@as(u64, 12), items[0].count);
+    try std.testing.expectEqualStrings("2026-12-29T09:55:00Z", items[0].first_seen.?);
+    try std.testing.expectEqualStrings("2026-12-29T10:00:00Z", items[0].last_seen.?);
     try std.testing.expectEqualStrings("registry.npmjs.org", items[1].host);
     try std.testing.expectEqual(backend.Decision.deny, items[1].decision);
-    try std.testing.expectEqual(@as(u64, 3), items[1].request_count);
+    try std.testing.expectEqual(@as(u64, 3), items[1].count);
     try std.testing.expectEqualStrings("ads.example.com", items[2].host);
     try std.testing.expectEqual(backend.Decision.deny, items[2].decision);
-    try std.testing.expectEqualStrings("udp", items[2].protocol.?);
 }
 
 test "SBX-BCK-001.I8 parses sbx policy ls fixture" {
@@ -516,14 +800,25 @@ test "SBX-BCK-001.I8 parses sbx policy ls fixture" {
     defer backend.freeItems(backend.PolicyRule, std.testing.allocator, items);
 
     try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqualStrings("rule-42", items[0].id.?);
+    try std.testing.expectEqualStrings("local", items[0].policy_id.?);
+    try std.testing.expectEqualStrings("local", items[0].policy_name.?);
+    try std.testing.expectEqualStrings("sandbox", items[0].scope.?);
+    try std.testing.expectEqualStrings("claude-demo", items[0].applies_to.?);
+    try std.testing.expectEqualStrings("network", items[0].resource_type);
     try std.testing.expectEqualStrings("deny", items[0].decision);
-    try std.testing.expectEqualStrings("api.example.com", items[0].resource);
-    try std.testing.expectEqualStrings("network", items[0].rule_type);
-    try std.testing.expectEqualStrings("rule-42", items[0].rule_id.?);
-    try std.testing.expectEqualStrings("claude-demo", items[0].sandbox.?);
+    try std.testing.expectEqual(@as(usize, 2), items[0].resources.len);
+    try std.testing.expectEqualStrings("api.example.com", items[0].resources[0]);
+    try std.testing.expectEqualStrings("cdn.example.com", items[0].resources[1]);
+    try std.testing.expectEqualStrings("added", items[0].provenance.?.created_via.?);
+    try std.testing.expectEqualStrings("sbx policy deny network", items[0].provenance.?.source.?);
+    try std.testing.expect(items[0].editable);
+    try std.testing.expectEqualStrings("sbx-123", items[0].sandbox_id.?);
     try std.testing.expectEqualStrings("allow", items[1].decision);
-    try std.testing.expectEqualStrings("**.example.com", items[1].resource);
+    try std.testing.expectEqualStrings("**.example.com", items[1].resources[0]);
     try std.testing.expectEqualStrings("global", items[1].scope.?);
+    try std.testing.expect(!items[1].editable);
+    try std.testing.expect(items[1].provenance == null);
 }
 
 test "SBX-BCK-001.I8 parses sbx policy approval ls fixture" {
@@ -534,19 +829,20 @@ test "SBX-BCK-001.I8 parses sbx policy approval ls fixture" {
     const items = try parseApprovalLs(std.testing.allocator, input);
     defer backend.freeItems(backend.ApprovalRequest, std.testing.allocator, items);
 
-    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expectEqual(@as(usize, 2), items.len);
     try std.testing.expectEqualStrings("apr-123", items[0].id);
-    try std.testing.expectEqualStrings("claude-demo", items[0].sandbox);
-    try std.testing.expectEqualStrings("network", items[0].request_type.?);
+    try std.testing.expectEqualStrings("Allow network access to api.example.com", items[0].title);
+    try std.testing.expectEqualStrings("claude-demo", items[0].sandbox_name.?);
+    try std.testing.expect(std.mem.indexOf(u8, items[0].detail.?, "api.example.com") != null);
     try std.testing.expectEqual(@as(usize, 3), items[0].options.len);
     try std.testing.expectEqualStrings("opt-allow-once", items[0].options[0].id);
     try std.testing.expectEqualStrings("Allow once", items[0].options[0].label);
-    try std.testing.expectEqualStrings("grant", items[0].options[0].kind);
     try std.testing.expectEqualStrings("opt-dismiss", items[0].options[2].id);
-    try std.testing.expectEqualStrings("dismiss", items[0].options[2].kind);
+    try std.testing.expectEqualStrings("opencode-api-dev", items[1].sandbox_name.?);
+    try std.testing.expect(items[1].detail == null);
 }
 
-test "SBX-BCK-001.I8 parses sbx secret ls fixture" {
+test "SBX-BCK-001.I8 parses sbx secret ls fixture including custom secrets" {
     // @test(SBX-BCK-001.I8#09c0ac24)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/secret_ls.json");
     defer std.testing.allocator.free(input);
@@ -554,15 +850,29 @@ test "SBX-BCK-001.I8 parses sbx secret ls fixture" {
     const items = try parseSecretLs(std.testing.allocator, input);
     defer backend.freeItems(backend.SecretEntry, std.testing.allocator, items);
 
-    try std.testing.expectEqual(@as(usize, 3), items.len);
-    try std.testing.expectEqualStrings("github", items[0].service);
-    try std.testing.expectEqualStrings("static", items[0].mode);
-    try std.testing.expectEqualStrings("anthropic", items[1].service);
-    try std.testing.expectEqualStrings("command", items[1].mode);
-    try std.testing.expectEqualStrings("/usr/bin/gh auth token", items[1].command.?);
+    try std.testing.expectEqual(@as(usize, 4), items.len);
+    try std.testing.expectEqualStrings("openrouter", items[0].name);
+    try std.testing.expectEqualStrings("static", items[0].kind);
+    try std.testing.expectEqualStrings("service", items[0].type_name.?);
+    try std.testing.expectEqualStrings("global", items[0].scope.?);
+    try std.testing.expect(!items[0].custom);
+    try std.testing.expectEqualStrings("anthropic", items[1].name);
+    try std.testing.expectEqualStrings("command", items[1].kind);
+    try std.testing.expectEqualStrings("/usr/bin/op read op://Private/Anthropic/api-key", items[1].source.?);
     try std.testing.expectEqualStrings("30m", items[1].refresh.?);
-    try std.testing.expectEqualStrings("custom-api-token", items[2].service);
-    try std.testing.expectEqualStrings("custom", items[2].kind);
+    try std.testing.expectEqual(@as(usize, 2), items[1].hosts.len);
+    try std.testing.expectEqualStrings("api.anthropic.com", items[1].hosts[0]);
+    try std.testing.expectEqualStrings("openai", items[2].name);
+    try std.testing.expectEqualStrings("oauth", items[2].type_name.?);
+    try std.testing.expectEqualStrings("sbx_custom_placeholder", items[3].name);
+    try std.testing.expect(items[3].custom);
+    try std.testing.expectEqualStrings("command", items[3].kind);
+    try std.testing.expectEqualStrings("/usr/bin/gh auth token", items[3].source.?);
+    try std.testing.expectEqualStrings("1h", items[3].refresh.?);
+    try std.testing.expectEqualStrings("API_TOKEN", items[3].env.?);
+    try std.testing.expectEqualStrings("sbx_custom_placeholder", items[3].placeholder.?);
+    try std.testing.expectEqual(@as(usize, 1), items[3].targets.len);
+    try std.testing.expectEqualStrings("api.example.com", items[3].targets[0]);
 }
 
 test "SBX-BCK-001.I8 parses sbx events fixture line by line" {
@@ -573,15 +883,56 @@ test "SBX-BCK-001.I8 parses sbx events fixture line by line" {
     const items = try parseEvents(std.testing.allocator, input);
     defer backend.freeItems(backend.Event, std.testing.allocator, items);
 
-    try std.testing.expectEqual(@as(usize, 4), items.len);
+    try std.testing.expectEqual(@as(usize, 5), items.len);
     try std.testing.expectEqualStrings("evt-1", items[0].id.?);
     try std.testing.expectEqualStrings("sandbox.lifecycle", items[0].event_type);
     try std.testing.expectEqualStrings("created", items[0].action.?);
+    try std.testing.expectEqualStrings("claude-demo", items[0].sandbox_name.?);
+    try std.testing.expectEqual(@as(?u64, 1), items[0].seq);
+    try std.testing.expectEqualStrings("evt-2", items[1].id.?);
     try std.testing.expectEqualStrings("network.blocked", items[1].event_type);
-    try std.testing.expectEqualStrings("claude-demo", items[1].sandbox);
+    try std.testing.expectEqualStrings("sbx-123", items[1].sandbox_id.?);
     try std.testing.expectEqualStrings("registry.npmjs.org", items[1].host.?);
     try std.testing.expectEqual(@as(?u16, 443), items[1].port);
+    try std.testing.expectEqualStrings("tcp", items[1].protocol.?);
+    try std.testing.expectEqualStrings("blocked by default deny", items[1].message.?);
+    try std.testing.expectEqualStrings("2026-12-29T10:00:05Z", items[1].created_at.?);
     try std.testing.expectEqualStrings("approval.opened", items[3].event_type);
+    try std.testing.expect(items[3].action != null);
+    try std.testing.expectEqualStrings("daemon.started", items[4].event_type);
+    try std.testing.expect(items[4].sandbox_name == null);
+    try std.testing.expect(items[4].host == null);
+}
+
+test "SBX-BCK-001.I8 parsers treat Go null slices as empty" {
+    // @test(SBX-BCK-001.I8#09c0ac24)
+    const allocator = std.testing.allocator;
+
+    const ls_items = try parseLs(allocator, "[{\"name\":\"s\",\"agent\":\"a\",\"status\":\"stopped\",\"workspaces\":null,\"ports\":null}]");
+    defer backend.freeItems(backend.SandboxInfo, allocator, ls_items);
+    try std.testing.expectEqual(@as(usize, 0), ls_items[0].workspaces.len);
+    try std.testing.expectEqual(@as(usize, 0), ls_items[0].ports.len);
+
+    const log_items = try parsePolicyLog(allocator, "{\"updated_at\":null,\"allowed\":null,\"blocked\":null}");
+    defer backend.freeItems(backend.NetworkLogEntry, allocator, log_items);
+    try std.testing.expectEqual(@as(usize, 0), log_items.len);
+
+    const policy_items = try parsePolicyLs(allocator, "{\"rules\":[{\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":null}]}");
+    defer backend.freeItems(backend.PolicyRule, allocator, policy_items);
+    try std.testing.expectEqual(@as(usize, 0), policy_items[0].resources.len);
+
+    const approval_items = try parseApprovalLs(allocator, "[{\"id\":\"a\",\"title\":\"t\",\"options\":null}]");
+    defer backend.freeItems(backend.ApprovalRequest, allocator, approval_items);
+    try std.testing.expectEqual(@as(usize, 0), approval_items[0].options.len);
+
+    const secret_items = try parseSecretLs(allocator, "{\"secrets\":null,\"custom_secrets\":null,\"shadowed_services\":null,\"env_only_count\":0}");
+    defer backend.freeItems(backend.SecretEntry, allocator, secret_items);
+    try std.testing.expectEqual(@as(usize, 0), secret_items.len);
+
+    var event = try parseEventLine(allocator, "{\"type\":\"daemon.started\",\"data\":null}");
+    defer event.deinit(allocator);
+    try std.testing.expect(event.sandbox_name == null);
+    try std.testing.expect(event.host == null);
 }
 
 test "SBX-BCK-001.E2 malformed JSON returns parse error without leaking" {
@@ -618,20 +969,30 @@ test "SBX-BCK-001.E2 missing required fields return MissingField" {
 
     try std.testing.expectError(error.MissingField, parsePolicyLog(std.testing.allocator, "{}"));
     try std.testing.expectError(error.MissingField, parsePolicyLs(std.testing.allocator, "{}"));
-    try std.testing.expectError(error.MissingField, parseApprovalLs(std.testing.allocator, "{\"approvals\":[{\"id\":\"a\",\"sandbox\":\"s\"}]}"));
-    try std.testing.expectError(error.MissingField, parsePolicyLs(std.testing.allocator, "[{\"decision\":\"allow\",\"type\":\"network\"}]"));
+    try std.testing.expectError(error.MissingField, parsePolicyLs(std.testing.allocator, "[{\"decision\":\"allow\"}]"));
+    try std.testing.expectError(error.MissingField, parseApprovalLs(std.testing.allocator, "{\"approvals\":[{\"id\":\"a\",\"sandbox_name\":\"s\"}]}"));
+    try std.testing.expectError(error.MissingField, parseApprovalLs(std.testing.allocator, "[{\"id\":\"a\",\"title\":\"t\"}]"));
+    try std.testing.expectError(error.MissingField, parseSecretLs(std.testing.allocator, "{\"secrets\":[{\"scope\":\"global\"}]}"));
 }
 
 test "SBX-BCK-001.E2 invalid field types return InvalidFieldType" {
     // @test(SBX-BCK-001.E2#f1627030)
     try std.testing.expectError(error.InvalidFieldType, parseLs(std.testing.allocator, "{\"sandboxes\":42}"));
     try std.testing.expectError(error.InvalidFieldType, parseLs(std.testing.allocator, "[{\"name\":1,\"agent\":\"claude\",\"status\":\"running\"}]"));
+    try std.testing.expectError(error.InvalidFieldType, parseLs(std.testing.allocator, "[{\"name\":\"s\",\"agent\":\"claude\",\"status\":\"running\",\"ports\":\"bad\"}]"));
+    try std.testing.expectError(error.InvalidFieldType, parseLs(std.testing.allocator, "[{\"name\":\"s\",\"agent\":\"claude\",\"status\":\"running\",\"ports\":[{\"host_port\":\"bad\"}]}]"));
     try std.testing.expectError(error.InvalidFieldType, parsePolicyLog(std.testing.allocator, "{\"allowed\":\"bad\"}"));
-    try std.testing.expectError(error.InvalidFieldType, parsePolicyLog(std.testing.allocator, "{\"blocked\":[{\"host\":\"x\",\"port\":99999}]}"));
-    try std.testing.expectError(error.InvalidFieldType, parsePolicyLs(std.testing.allocator, "[{\"decision\":\"maybe\",\"resource\":\"h\",\"type\":\"network\"}]"));
-    try std.testing.expectError(error.InvalidFieldType, parseApprovalLs(std.testing.allocator, "{\"approvals\":[{\"id\":\"a\",\"sandbox\":\"s\",\"options\":{}}]}"));
-    try std.testing.expectError(error.InvalidFieldType, parseSecretLs(std.testing.allocator, "{\"secrets\":[{\"kind\":7}]}"));
-    try std.testing.expectError(error.InvalidFieldType, parseEventLine(std.testing.allocator, "{\"type\":\"x\",\"sandbox\":1}"));
+    try std.testing.expectError(error.InvalidFieldType, parsePolicyLog(std.testing.allocator, "{\"blocked\":[{\"host\":\"x\",\"count\":\"bad\"}]}"));
+    try std.testing.expectError(error.InvalidFieldType, parsePolicyLog(std.testing.allocator, "{\"blocked\":[{\"host\":\"x\",\"count\":-1}]}"));
+    try std.testing.expectError(error.InvalidFieldType, parsePolicyLs(std.testing.allocator, "[{\"decision\":\"maybe\",\"resource_type\":\"network\",\"resources\":[\"h\"]}]"));
+    try std.testing.expectError(error.InvalidFieldType, parsePolicyLs(std.testing.allocator, "[{\"decision\":\"allow\",\"resource_type\":\"network\",\"resources\":\"h\"}]"));
+    try std.testing.expectError(error.InvalidFieldType, parsePolicyLs(std.testing.allocator, "[{\"decision\":\"allow\",\"resource_type\":\"network\",\"resources\":[],\"editable\":\"yes\"}]"));
+    try std.testing.expectError(error.InvalidFieldType, parseApprovalLs(std.testing.allocator, "[{\"id\":\"a\",\"title\":\"t\",\"options\":{}}]"));
+    try std.testing.expectError(error.InvalidFieldType, parseSecretLs(std.testing.allocator, "{\"secrets\":[{\"name\":7}]}"));
+    try std.testing.expectError(error.InvalidFieldType, parseSecretLs(std.testing.allocator, "{\"secrets\":[{\"name\":\"x\",\"hosts\":\"bad\"}]}"));
+    try std.testing.expectError(error.InvalidFieldType, parseSecretLs(std.testing.allocator, "{\"secrets\":[],\"custom_secrets\":42}"));
+    try std.testing.expectError(error.InvalidFieldType, parseEventLine(std.testing.allocator, "{\"type\":\"x\",\"sandbox_name\":1}"));
+    try std.testing.expectError(error.InvalidFieldType, parseEventLine(std.testing.allocator, "{\"type\":\"x\",\"data\":{\"port\":99999}}"));
 }
 
 test "SBX-BCK-001.E2 parsers never crash on deterministic adversarial input" {
@@ -675,4 +1036,36 @@ test "SBX-BCK-001.E2 parsers never crash on deterministic adversarial input" {
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "SBX-BCK-001.E2 parsers free partial allocations on OOM" {
+    // @test(SBX-BCK-001.E2#f1627030)
+    const Impl = struct {
+        fn run(allocator: Allocator) !void {
+            const ls_json = "[{\"name\":\"claude-demo\",\"id\":\"sbx-123\",\"agent\":\"claude\",\"status\":\"running\",\"workspaces\":[\"/work/demo\",\"/work/shared\"],\"ports\":[{\"host_ip\":\"127.0.0.1\",\"host_port\":8080,\"sandbox_port\":80,\"protocol\":\"tcp\",\"url\":\"http://localhost:8080\",\"name\":\"web\"}]}]";
+            const ls_items = try parseLs(allocator, ls_json);
+            backend.freeItems(backend.SandboxInfo, allocator, ls_items);
+
+            const log_json = "{\"updated_at\":\"2026-12-29T10:00:00Z\",\"allowed\":[{\"host\":\"api.example.com\",\"sandbox_id\":\"sbx-123\",\"proxy_type\":\"mitm\",\"rule\":\"allow\",\"reason\":\"ok\",\"count\":2,\"first_seen\":\"a\",\"last_seen\":\"b\"}],\"blocked\":[{\"host\":\"ads.example.com\",\"count\":1}]}";
+            const log_items = try parsePolicyLog(allocator, log_json);
+            backend.freeItems(backend.NetworkLogEntry, allocator, log_items);
+
+            const policy_json = "{\"rules\":[{\"id\":\"rule-42\",\"policy_id\":\"local\",\"policy_name\":\"local\",\"scope\":\"sandbox\",\"applies_to\":\"claude-demo\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"api.example.com\",\"cdn.example.com\"],\"origin\":\"local\",\"layer\":\"user\",\"status\":\"active\",\"editable\":true,\"sandbox_id\":\"sbx-123\",\"provenance\":{\"created_via\":\"added\",\"source\":\"cli\"}}]}";
+            const policy_items = try parsePolicyLs(allocator, policy_json);
+            backend.freeItems(backend.PolicyRule, allocator, policy_items);
+
+            const approval_json = "[{\"id\":\"apr-1\",\"title\":\"Allow\",\"detail\":\"detail\",\"sandbox_name\":\"claude-demo\",\"created_at\":\"2026-12-29T10:00:00Z\",\"options\":[{\"id\":\"opt-1\",\"label\":\"Allow once\"},{\"id\":\"opt-2\",\"label\":\"Dismiss\"}]}]";
+            const approval_items = try parseApprovalLs(allocator, approval_json);
+            backend.freeItems(backend.ApprovalRequest, allocator, approval_items);
+
+            const secret_json = "{\"secrets\":[{\"scope\":\"global\",\"type\":\"service\",\"name\":\"openrouter\",\"kind\":\"static\",\"secret\":\"(stored)\"},{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"anthropic\",\"kind\":\"command\",\"source\":\"/usr/bin/helper\",\"refresh\":\"30m\",\"hosts\":[\"api.anthropic.com\"]}],\"custom_secrets\":[{\"scope\":\"sandbox\",\"targets\":[\"api.example.com\"],\"env\":\"API_TOKEN\",\"placeholder\":\"ph\",\"kind\":\"command\",\"source\":\"/usr/bin/gh token\",\"refresh\":\"1h\"}],\"shadowed_services\":[],\"env_only_count\":0}";
+            const secret_items = try parseSecretLs(allocator, secret_json);
+            backend.freeItems(backend.SecretEntry, allocator, secret_items);
+
+            const events_json = "{\"id\":\"evt-1\",\"type\":\"network.blocked\",\"action\":\"blocked\",\"timestamp\":\"t\",\"created_at\":\"c\",\"seq\":1,\"sandbox_id\":\"sbx-123\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"registry.npmjs.org\",\"port\":443,\"protocol\":\"tcp\",\"message\":\"blocked\"}}\n";
+            const event_items = try parseEvents(allocator, events_json);
+            backend.freeItems(backend.Event, allocator, event_items);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }

@@ -6,6 +6,9 @@ const parsers = @import("json_parsers.zig");
 
 const Allocator = std.mem.Allocator;
 
+const max_captured_output: usize = 4 * 1024 * 1024;
+const max_event_stderr: usize = 65536;
+
 pub const SpawnFailure = enum {
     missing_executable,
     spawn_failed,
@@ -246,12 +249,12 @@ pub const CliSbxBackend = struct {
         security.input.validateServiceName(service) catch return .{ .err = invalidArgument() };
         security.input.validateSandboxName(options.sandbox) catch return .{ .err = invalidArgument() };
         if (options.command) |command| {
-            if (command.len == 0 or secret != null) return .{ .err = invalidArgument() };
+            if (command.len == 0 or secret != null or !validSecretCommand(command)) return .{ .err = invalidArgument() };
         } else if (secret == null) {
             return .{ .err = invalidArgument() };
         }
         if (options.refresh) |refresh| {
-            if (refresh.len == 0 or options.command == null) return .{ .err = invalidArgument() };
+            if (refresh.len == 0 or options.command == null or !validSecretRefresh(refresh)) return .{ .err = invalidArgument() };
         }
         const argv = buildSecretSetArgv(allocator, self.options.program, service, options) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
@@ -397,14 +400,38 @@ pub const CliSbxBackend = struct {
             .stdout = .pipe,
             .stderr = .pipe,
         }) catch |err| return .{ .err = mapSpawnFailure(err) };
-        defer child.kill(self.io);
+
+        var stderr_buffer: ?[]u8 = null;
+        var drain_future: ?std.Io.Future(void) = null;
+        var drain = StderrDrain{
+            .file = child.stderr.?,
+            .io = self.io,
+            .buffer = &.{},
+        };
+        defer {
+            child.kill(self.io);
+            if (drain_future) |*future| _ = future.cancel(self.io);
+            if (stderr_buffer) |bytes| allocator.free(bytes);
+        }
+
+        const owned_stderr = allocator.alloc(u8, max_event_stderr) catch return .{ .err = ioFailed() };
+        stderr_buffer = owned_stderr;
+        drain.buffer = owned_stderr;
+
+        if (self.io.concurrent(StderrDrain.run, .{&drain})) |future| {
+            drain_future = future;
+        } else |err| switch (err) {
+            error.ConcurrencyUnavailable => {},
+        }
 
         var line_buffer: [65536]u8 = undefined;
         var stdout_reader = child.stdout.?.readerStreaming(self.io, &line_buffer);
         while (true) {
             const maybe_line = stdout_reader.interface.takeDelimiter('\n') catch return .{ .err = ioFailed() };
             const line = maybe_line orelse break;
-            var event = parsers.parseEventLine(allocator, line) catch |err| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            var event = parsers.parseEventLine(allocator, trimmed) catch |err| {
                 if (err == error.OutOfMemory) return .{ .err = ioFailed() };
                 if (callback.on_malformed) |on_malformed| on_malformed(callback.ctx);
                 continue;
@@ -413,10 +440,11 @@ pub const CliSbxBackend = struct {
             callback.on_event(callback.ctx, &event);
         }
 
-        var stderr_buffer: [4096]u8 = undefined;
-        var stderr_reader = child.stderr.?.readerStreaming(self.io, &stderr_buffer);
-        const stderr_bytes = stderr_reader.interface.allocRemaining(allocator, .limited(65536)) catch return .{ .err = ioFailed() };
-        defer allocator.free(stderr_bytes);
+        if (drain_future) |*future| {
+            future.await(self.io);
+        } else {
+            StderrDrain.run(&drain);
+        }
 
         const term = child.wait(self.io) catch return .{ .err = .{ .kind = .spawn_failed } };
         if (!term.success()) {
@@ -426,9 +454,10 @@ pub const CliSbxBackend = struct {
                     .exited => |code| code,
                     else => null,
                 },
-                .stderr = sanitizeStderr(allocator, stderr_bytes),
+                .stderr = sanitizeStderr(allocator, owned_stderr[0..drain.len]),
             } };
         }
+        if (drain.read_failed) return .{ .err = ioFailed() };
         return .{ .ok = {} };
     }
 
@@ -450,6 +479,59 @@ pub const CliSbxBackend = struct {
         .streamEvents = streamEvents,
     };
 };
+
+const StderrDrain = struct {
+    file: std.Io.File,
+    io: std.Io,
+    buffer: []u8,
+    len: usize = 0,
+    read_failed: bool = false,
+
+    fn run(self: *StderrDrain) void {
+        var read_buffer: [4096]u8 = undefined;
+        var scratch: [4096]u8 = undefined;
+        var reader = self.file.readerStreaming(self.io, &read_buffer);
+        while (true) {
+            const count = reader.interface.readSliceShort(&scratch) catch {
+                self.read_failed = true;
+                return;
+            };
+            if (count == 0) return;
+            const room = self.buffer.len - self.len;
+            if (room == 0) continue;
+            const copied = @min(room, count);
+            @memcpy(self.buffer[self.len..][0..copied], scratch[0..copied]);
+            self.len += copied;
+        }
+    }
+};
+
+fn hasSecretControl(value: []const u8) bool {
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        const byte = value[i];
+        if (byte < 0x20 or byte == 0x7F) return true;
+        if (byte == 0xC2 and i + 1 < value.len) {
+            const next = value[i + 1];
+            if (next >= 0x80 and next <= 0x9F) return true;
+        }
+    }
+    return false;
+}
+
+fn validSecretCommand(command: []const u8) bool {
+    if (command.len == 0 or command[0] == '-') return false;
+    return !hasSecretControl(command);
+}
+
+fn validSecretRefresh(refresh: []const u8) bool {
+    if (refresh.len == 0 or refresh[0] == '-') return false;
+    if (hasSecretControl(refresh)) return false;
+    for (refresh) |byte| {
+        if (byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0B or byte == 0x0C) return false;
+    }
+    return true;
+}
 
 fn mapSpawnFailure(err: anyerror) backend.BackendError {
     return .{ .kind = switch (err) {
@@ -480,6 +562,7 @@ fn spawnRun(allocator: Allocator, io: std.Io, request: RunRequest) RawResult {
     }
 
     if (request.stdin_secret) |secret| {
+        defer secret.wipe();
         var child = std.process.spawn(io, .{
             .argv = request.argv,
             .stdin = .pipe,
@@ -506,10 +589,15 @@ fn spawnRun(allocator: Allocator, io: std.Io, request: RunRequest) RawResult {
         defer multi_reader.deinit();
 
         while (true) {
-            _ = multi_reader.fill(64, .none) catch |err| switch (err) {
+            _ = multi_reader.fill(4096, .none) catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => return .{ .spawn_failure = .spawn_failed },
             };
+            if (multi_reader.reader(0).bufferedLen() > max_captured_output or
+                multi_reader.reader(1).bufferedLen() > max_captured_output)
+            {
+                return .{ .spawn_failure = .spawn_failed };
+            }
         }
         multi_reader.checkAnyError() catch return .{ .spawn_failure = .spawn_failed };
 
@@ -529,7 +617,11 @@ fn spawnRun(allocator: Allocator, io: std.Io, request: RunRequest) RawResult {
         };
     }
 
-    const result = std.process.run(allocator, io, .{ .argv = request.argv }) catch |err| return switch (err) {
+    const result = std.process.run(allocator, io, .{
+        .argv = request.argv,
+        .stdout_limit = .limited(max_captured_output),
+        .stderr_limit = .limited(max_captured_output),
+    }) catch |err| return switch (err) {
         error.FileNotFound => .{ .spawn_failure = .missing_executable },
         else => .{ .spawn_failure = .spawn_failed },
     };
@@ -765,12 +857,17 @@ fn expectOwnedArgv(allocator: Allocator, actual: []const []const u8, expected: [
     }
 }
 
-fn expectHelpContains(allocator: Allocator, name: []const u8, needle: []const u8) !void {
+fn expectHelpContainsAll(allocator: Allocator, name: []const u8, needles: []const []const u8) !void {
     const path = try std.fmt.allocPrint(allocator, "testdata/sbx/help/{s}.txt", .{name});
     defer allocator.free(path);
     const content = try readFixture(allocator, path);
     defer allocator.free(content);
-    try std.testing.expect(std.mem.indexOf(u8, content, needle) != null);
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, content, needle) == null) {
+            std.debug.print("help fixture {s} is missing {s}\n", .{ name, needle });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "SBX-BCK-001.I3 non-interactive read commands pass --no-input as separate argv entries" {
@@ -778,10 +875,10 @@ test "SBX-BCK-001.I3 non-interactive read commands pass --no-input as separate a
     // @test(SBX-BCK-001.I4#938bcf80)
     // @test(SBX-BCK-001.I8#09c0ac24)
     const allocator = std.testing.allocator;
-    try expectHelpContains(allocator, "ls", "sbx ls");
-    try expectHelpContains(allocator, "events", "sbx events");
-    try expectHelpContains(allocator, "policy-log", "sbx policy log");
-    try expectHelpContains(allocator, "policy-ls", "sbx policy ls");
+    try expectHelpContainsAll(allocator, "ls", &.{ "sbx ls", "--no-input", "--json" });
+    try expectHelpContainsAll(allocator, "events", &.{ "sbx events", "--no-input", "--json" });
+    try expectHelpContainsAll(allocator, "policy-log", &.{ "sbx policy log", "--no-input", "--json" });
+    try expectHelpContainsAll(allocator, "policy-ls", &.{ "sbx policy ls", "--no-input", "--json" });
 
     const ls = try buildLsArgv(allocator, "sbx");
     defer allocator.free(ls);
@@ -814,9 +911,9 @@ test "SBX-BCK-001.I6 policy mutation commands use direct argv and strict validat
     // @test(SBX-BCK-001.I3#78dc2c7e)
     // @test(SBX-BCK-001.I8#09c0ac24)
     const allocator = std.testing.allocator;
-    try expectHelpContains(allocator, "policy-allow-network", "sbx policy allow network");
-    try expectHelpContains(allocator, "policy-deny-network", "sbx policy deny network");
-    try expectHelpContains(allocator, "policy-rm-network", "sbx policy rm network");
+    try expectHelpContainsAll(allocator, "policy-allow-network", &.{ "sbx policy allow network", "--no-input", "--sandbox" });
+    try expectHelpContainsAll(allocator, "policy-deny-network", &.{ "sbx policy deny network", "--no-input", "--sandbox" });
+    try expectHelpContainsAll(allocator, "policy-rm-network", &.{ "sbx policy rm network", "--no-input", "--force", "--sandbox", "--id", "--resource" });
 
     const allow = try buildPolicyAllowNetworkArgv(allocator, "sbx", "my-sbx", "api.example.com");
     defer allocator.free(allow);
@@ -856,11 +953,11 @@ test "SBX-BCK-001.I7 approval and secret commands match sbx CLI contracts" {
     // @test(SBX-BCK-001.I3#78dc2c7e)
     // @test(SBX-BCK-001.I8#09c0ac24)
     const allocator = std.testing.allocator;
-    try expectHelpContains(allocator, "policy-approval-ls", "sbx policy approval ls");
-    try expectHelpContains(allocator, "policy-approval-respond", "sbx policy approval respond");
-    try expectHelpContains(allocator, "secret-ls", "sbx secret ls");
-    try expectHelpContains(allocator, "secret-set", "sbx secret set");
-    try expectHelpContains(allocator, "secret-rm", "sbx secret rm");
+    try expectHelpContainsAll(allocator, "policy-approval-ls", &.{ "sbx policy approval ls", "--no-input", "--json" });
+    try expectHelpContainsAll(allocator, "policy-approval-respond", &.{ "sbx policy approval respond", "--no-input", "--option" });
+    try expectHelpContainsAll(allocator, "secret-ls", &.{ "sbx secret ls", "--no-input", "--sandbox", "--json" });
+    try expectHelpContainsAll(allocator, "secret-set", &.{ "sbx secret set", "--no-input", "--sandbox", "--force", "--command", "--refresh" });
+    try expectHelpContainsAll(allocator, "secret-rm", &.{ "sbx secret rm", "--no-input", "--sandbox", "--force" });
 
     const approvals = try buildApprovalLsArgv(allocator, "sbx");
     defer allocator.free(approvals);
@@ -931,9 +1028,9 @@ test "SBX-BCK-001.I5 interactive env commands omit --no-input and --force on run
     // @test(SBX-BCK-001.I4#938bcf80)
     // @test(SBX-BCK-001.I8#09c0ac24)
     const allocator = std.testing.allocator;
-    try expectHelpContains(allocator, "env-run", "sbx env run");
-    try expectHelpContains(allocator, "env-exec", "sbx env exec");
-    try expectHelpContains(allocator, "env-rm", "sbx env rm");
+    try expectHelpContainsAll(allocator, "env-run", &.{ "sbx env run", "-- ARG" });
+    try expectHelpContainsAll(allocator, "env-exec", &.{ "sbx env exec", "-it" });
+    try expectHelpContainsAll(allocator, "env-rm", &.{ "sbx env rm", "--no-input", "--force" });
 
     const rm = try buildEnvRmArgv(allocator, "sbx", &.{ "template.yaml", "./sbxenv.yaml" });
     defer allocator.free(rm);
@@ -1039,7 +1136,7 @@ test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {
         .err => return error.TestUnexpectedResult,
     };
     defer backend.freeItems(backend.ApprovalRequest, allocator, approvals);
-    try std.testing.expectEqual(@as(usize, 1), approvals.len);
+    try std.testing.expectEqual(@as(usize, 2), approvals.len);
     try expectCapturedArgv(&capture, &.{ "sbx", "policy", "approval", "ls", "--no-input", "--json" });
 
     capture.response_stdout = secrets_json;
@@ -1048,7 +1145,7 @@ test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {
         .err => return error.TestUnexpectedResult,
     };
     defer backend.freeItems(backend.SecretEntry, allocator, secrets);
-    try std.testing.expectEqual(@as(usize, 3), secrets.len);
+    try std.testing.expectEqual(@as(usize, 4), secrets.len);
     try expectCapturedArgv(&capture, &.{ "sbx", "secret", "ls", "--no-input", "--sandbox", "claude-demo", "--json" });
 
     const Collector = struct {
@@ -1076,9 +1173,9 @@ test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {
         .err => return error.TestUnexpectedResult,
     }
     try expectCapturedArgv(&capture, &.{ "sbx", "events", "--no-input", "--json" });
-    try std.testing.expectEqual(@as(usize, 4), collector.events);
+    try std.testing.expectEqual(@as(usize, 5), collector.events);
     try std.testing.expectEqual(@as(usize, 0), collector.malformed);
-    try std.testing.expectEqualStrings("approval.opened", collector.last_type_buf[0..collector.last_type_len]);
+    try std.testing.expectEqualStrings("daemon.started", collector.last_type_buf[0..collector.last_type_len]);
 }
 
 test "SBX-BCK-001.I8 mutation CLI calls dispatch exact argv through SbxBackend" {
@@ -1200,11 +1297,36 @@ test "SBX-BCK-001.I8 secret set pipes stdin, omits secret from argv, and wipes t
     }
     try std.testing.expect(rejected.isWiped());
 
-    var missing_value = secret_buf.DefaultSecretBuffer.init();
-    defer missing_value.deinit();
     switch (sx.setSecret(allocator, "github", .{ .sandbox = "claude-demo" }, null)) {
         .ok => return error.TestUnexpectedResult,
         .err => |err| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, err.kind),
+    }
+
+    const invalid_commands = [_][]const u8{
+        "-leading",
+        "cmd\x00nul",
+        "cmd\x1b[31mcontrol",
+        "cmd\xC2\x80c1",
+    };
+    for (invalid_commands) |command| {
+        switch (sx.setSecret(allocator, "github", .{ .sandbox = "claude-demo", .command = command, .refresh = "30m" }, null)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |err| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, err.kind),
+        }
+    }
+    const invalid_refreshes = [_][]const u8{
+        "-30m",
+        "30 m",
+        "30\tm",
+        "30\nm",
+        "30m\x7f",
+        "30m\xC2\x9F",
+    };
+    for (invalid_refreshes) |refresh| {
+        switch (sx.setSecret(allocator, "github", .{ .sandbox = "claude-demo", .command = "gh auth token", .refresh = refresh }, null)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |err| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, err.kind),
+        }
     }
 }
 
@@ -1234,8 +1356,26 @@ test "SBX-BCK-001.S2 policy allow network succeeds through direct execution with
     // @test(SBX-BCK-001.S2#f4184a09)
     // @test(SBX-BCK-001.I3#78dc2c7e)
     // @test(SBX-BCK-001.I6#d901d867)
-    var live = CliSbxBackend.init(std.testing.io, .{ .program = "/bin/true" });
-    switch (live.asBackend().allowNetwork(std.testing.allocator, "my-sbx", "api.example.com")) {
+    const allocator = std.testing.allocator;
+    const argv = try buildPolicyAllowNetworkArgv(allocator, "/bin/echo", "my-sbx", "api.example.com");
+    defer allocator.free(argv);
+    var raw = spawnRun(allocator, std.testing.io, .{ .argv = argv });
+    defer raw.deinit(allocator);
+    try std.testing.expectEqual(@as(?SpawnFailure, null), raw.spawn_failure);
+    try std.testing.expectEqual(@as(?u8, 0), raw.exit_code);
+    try std.testing.expectEqualStrings(
+        "policy allow network --no-input --sandbox my-sbx api.example.com\n",
+        raw.stdout.?,
+    );
+
+    const literal_argv = [_][]const u8{ "/bin/echo", "literal $(echo nope)", "a;b", "*" };
+    var literal = spawnRun(allocator, std.testing.io, .{ .argv = &literal_argv });
+    defer literal.deinit(allocator);
+    try std.testing.expectEqual(@as(?SpawnFailure, null), literal.spawn_failure);
+    try std.testing.expectEqualStrings("literal $(echo nope) a;b *\n", literal.stdout.?);
+
+    var live = CliSbxBackend.init(std.testing.io, .{ .program = "/bin/echo" });
+    switch (live.asBackend().allowNetwork(allocator, "my-sbx", "api.example.com")) {
         .ok => {},
         .err => |err| {
             std.debug.print("unexpected live backend error: {s}\n", .{@tagName(err.kind)});
@@ -1369,4 +1509,152 @@ test "SBX-BCK-001.E2 malformed and missing-field CLI output maps to structured p
         .err => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(@as(usize, 1), live_collector.malformed);
+}
+
+test "SBX-BCK-001.E1 secret buffer is wiped on spawn and submission failures" {
+    // @test(SBX-BCK-001.E1#1088669e)
+    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I7#b41e6b4b)
+    const allocator = std.testing.allocator;
+
+    var secret = secret_buf.DefaultSecretBuffer.init();
+    defer secret.deinit();
+
+    try secret.set("tok_spawn_failure_secret");
+    const missing_argv = [_][]const u8{"sbx-perithek-missing-executable"};
+    var raw = spawnRun(allocator, std.testing.io, .{ .argv = &missing_argv, .stdin_secret = &secret });
+    defer raw.deinit(allocator);
+    try std.testing.expectEqual(@as(?SpawnFailure, .missing_executable), raw.spawn_failure);
+    try std.testing.expect(secret.isWiped());
+
+    try secret.set("tok_broken_pipe_secret");
+    var closed_child: std.process.Child = undefined;
+    var sink_ctx = StdinSinkContext{ .child = &closed_child, .io = std.testing.io, .closed = true };
+    try std.testing.expectError(error.SecretSubmissionFailed, secret.submit(.{
+        .ctx = &sink_ctx,
+        .writeFn = stdinSinkWrite,
+        .closeFn = stdinSinkClose,
+    }));
+    try std.testing.expect(secret.isWiped());
+
+    var capture = TestCapture{ .spawn_failure = .secret_submission_failed };
+    var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
+    try secret.set("tok_set_secret_failure");
+    switch (cli.asBackend().setSecret(allocator, "github", .{ .sandbox = "claude-demo" }, &secret)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |err| try std.testing.expectEqual(backend.ErrorKind.secret_submission_failed, err.kind),
+    }
+    try std.testing.expect(secret.isWiped());
+}
+
+test "SBX-BCK-001.I8 spawnRun bounds stdout and stderr accumulation" {
+    // @test(SBX-BCK-001.I8#09c0ac24)
+    const allocator = std.testing.allocator;
+    var secret = secret_buf.DefaultSecretBuffer.init();
+    defer secret.deinit();
+    try secret.set("bounded_secret_value");
+
+    const yes_argv = [_][]const u8{"/usr/bin/yes"};
+    var stdout_raw = spawnRun(allocator, std.testing.io, .{ .argv = &yes_argv, .stdin_secret = &secret });
+    defer stdout_raw.deinit(allocator);
+    try std.testing.expectEqual(@as(?SpawnFailure, .spawn_failed), stdout_raw.spawn_failure);
+    try std.testing.expect(secret.isWiped());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stderr_script =
+        \\#!/usr/bin/perl
+        \\use strict;
+        \\use warnings;
+        \\print STDERR "E" x 5000000;
+        \\exit 0;
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "stderr_flood.pl", .data = stderr_script });
+    try tmp.dir.setFilePermissions(
+        std.testing.io,
+        "stderr_flood.pl",
+        std.Io.File.Permissions.fromMode(0o755),
+        .{ .follow_symlinks = true },
+    );
+    const script_path = try std.fmt.allocPrint(allocator, "{s}/{s}/stderr_flood.pl", .{
+        std.testing.TmpDir.parent_dir_path,
+        tmp.sub_path[0..],
+    });
+    defer allocator.free(script_path);
+    try secret.set("bounded_stderr_secret");
+    const script_argv = [_][]const u8{script_path};
+    var stderr_raw = spawnRun(allocator, std.testing.io, .{ .argv = &script_argv, .stdin_secret = &secret });
+    defer stderr_raw.deinit(allocator);
+    try std.testing.expectEqual(@as(?SpawnFailure, .spawn_failed), stderr_raw.spawn_failure);
+    try std.testing.expect(secret.isWiped());
+}
+
+test "SBX-BCK-001.I8 live streamEvents drains stderr, caps it, skips blank lines and keeps exit status" {
+    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I4#938bcf80)
+    // @test(SBX-BCK-001.E1#1088669e)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fail_script =
+        \\#!/usr/bin/perl
+        \\use strict;
+        \\use warnings;
+        \\print STDERR "E" x 200000;
+        \\print "\n";
+        \\print '{"id":"evt-1","type":"network.blocked","sandbox_name":"claude-demo","data":{"host":"api.example.com","port":443,"protocol":"tcp","message":"ok"}}';
+        \\print "\n";
+        \\print "not-json\n";
+        \\print '{"id":"evt-2","type":"sandbox.lifecycle","sandbox_name":"claude-demo"}';
+        \\print "\n";
+        \\exit 3;
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "emit_events.pl", .data = fail_script });
+    try tmp.dir.setFilePermissions(
+        std.testing.io,
+        "emit_events.pl",
+        std.Io.File.Permissions.fromMode(0o755),
+        .{ .follow_symlinks = true },
+    );
+    const script_path = try std.fmt.allocPrint(allocator, "{s}/{s}/emit_events.pl", .{
+        std.testing.TmpDir.parent_dir_path,
+        tmp.sub_path[0..],
+    });
+    defer allocator.free(script_path);
+
+    const Collector = struct {
+        valid: usize = 0,
+        malformed: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, _: *const backend.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.valid += 1;
+        }
+        fn onMalformed(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.malformed += 1;
+        }
+    };
+    var collector = Collector{};
+    var live = CliSbxBackend.init(std.testing.io, .{ .program = script_path });
+    switch (live.asBackend().streamEvents(allocator, .{
+        .ctx = &collector,
+        .on_event = Collector.onEvent,
+        .on_malformed = Collector.onMalformed,
+    })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |err| {
+            var owned = err;
+            defer owned.deinit(allocator);
+            try std.testing.expectEqual(backend.ErrorKind.non_zero_exit, owned.kind);
+            try std.testing.expectEqual(@as(?u8, 3), owned.exit_code);
+            const stderr = owned.sanitizedStderr();
+            try std.testing.expectEqual(@as(usize, 65536), stderr.len);
+            for (stderr) |byte| try std.testing.expectEqual(@as(u8, 'E'), byte);
+        },
+    }
+    try std.testing.expectEqual(@as(usize, 2), collector.valid);
+    try std.testing.expectEqual(@as(usize, 1), collector.malformed);
 }

@@ -1,26 +1,38 @@
 {
-  "sandbox": "claude-demo",
-  "policies": [
+  "rules": [
     {
-      "policy": "local",
-      "policyId": "local",
-      "ruleId": "rule-42",
-      "type": "network",
-      "decision": "deny",
-      "resource": "api.example.com",
-      "source": "local",
+      "id": "rule-42",
+      "policy_id": "local",
+      "policy_name": "local",
       "scope": "sandbox",
-      "sandbox": "claude-demo",
-      "protocol": "tcp"
+      "applies_to": "claude-demo",
+      "resource_type": "network",
+      "decision": "deny",
+      "resources": ["api.example.com", "cdn.example.com"],
+      "origin": "local",
+      "layer": "user",
+      "status": "active",
+      "editable": true,
+      "sandbox_id": "sbx-123",
+      "provenance": {
+        "created_via": "added",
+        "source": "sbx policy deny network"
+      }
     },
     {
-      "policy": "default",
-      "policyId": "default",
-      "type": "network",
+      "id": "rule-7",
+      "policy_id": "default",
+      "policy_name": "default",
+      "scope": "global",
+      "applies_to": "*",
+      "resource_type": "network",
       "decision": "allow",
-      "resource": "**.example.com",
-      "source": "default",
-      "scope": "global"
+      "resources": ["**.example.com"],
+      "origin": "default",
+      "layer": "default",
+      "status": "active",
+      "editable": false,
+      "sandbox_id": ""
     }
   ]
 }

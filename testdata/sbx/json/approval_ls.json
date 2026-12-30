@@ -1,28 +1,35 @@
-{
-  "approvals": [
-    {
-      "id": "apr-123",
-      "sandbox": "claude-demo",
-      "type": "network",
-      "title": "Allow network access to api.example.com",
-      "createdAt": "2026-12-29T10:01:00Z",
-      "options": [
-        {
-          "id": "opt-allow-once",
-          "label": "Allow once",
-          "kind": "grant"
-        },
-        {
-          "id": "opt-allow-persist",
-          "label": "Allow for this sandbox",
-          "kind": "grant"
-        },
-        {
-          "id": "opt-dismiss",
-          "label": "Dismiss",
-          "kind": "dismiss"
-        }
-      ]
-    }
-  ]
-}
+[
+  {
+    "id": "apr-123",
+    "title": "Allow network access to api.example.com",
+    "detail": "Sandbox claude-demo requested access to api.example.com over tcp port 443",
+    "sandbox_name": "claude-demo",
+    "created_at": "2026-12-29T10:01:00Z",
+    "options": [
+      {
+        "id": "opt-allow-once",
+        "label": "Allow once"
+      },
+      {
+        "id": "opt-allow-persist",
+        "label": "Allow for this sandbox"
+      },
+      {
+        "id": "opt-dismiss",
+        "label": "Dismiss"
+      }
+    ]
+  },
+  {
+    "id": "apr-456",
+    "title": "Allow host mount",
+    "sandbox_name": "opencode-api-dev",
+    "created_at": "2026-12-29T10:02:00Z",
+    "options": [
+      {
+        "id": "opt-approve",
+        "label": "Approve"
+      }
+    ]
+  }
+]

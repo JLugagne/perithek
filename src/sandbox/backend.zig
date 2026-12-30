@@ -55,19 +55,40 @@ pub fn Outcome(comptime T: type) type {
     };
 }
 
+pub const PublishedPort = struct {
+    host_ip: ?[]u8 = null,
+    host_port: ?u16 = null,
+    sandbox_port: ?u16 = null,
+    protocol: ?[]u8 = null,
+    url: ?[]u8 = null,
+    name: ?[]u8 = null,
+
+    pub fn deinit(self: *PublishedPort, allocator: std.mem.Allocator) void {
+        if (self.host_ip) |value| allocator.free(value);
+        if (self.protocol) |value| allocator.free(value);
+        if (self.url) |value| allocator.free(value);
+        if (self.name) |value| allocator.free(value);
+    }
+};
+
 pub const SandboxInfo = struct {
     name: []u8,
+    id: ?[]u8 = null,
     agent: []u8,
     status: []u8,
     workspace: ?[]u8 = null,
-    ports: [][]u8 = &.{},
+    workspaces: [][]u8 = &.{},
+    ports: []PublishedPort = &.{},
 
     pub fn deinit(self: *SandboxInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
+        if (self.id) |value| allocator.free(value);
         allocator.free(self.agent);
         allocator.free(self.status);
         if (self.workspace) |workspace| allocator.free(workspace);
-        for (self.ports) |port| allocator.free(port);
+        for (self.workspaces) |item| allocator.free(item);
+        if (self.workspaces.len > 0) allocator.free(self.workspaces);
+        for (self.ports) |*port| port.deinit(allocator);
         if (self.ports.len > 0) allocator.free(self.ports);
     }
 };
@@ -77,73 +98,92 @@ pub const Decision = enum { allow, deny };
 pub const NetworkLogEntry = struct {
     host: []u8,
     decision: Decision,
+    sandbox_id: ?[]u8 = null,
+    proxy_type: ?[]u8 = null,
     rule: ?[]u8 = null,
-    proxy: ?[]u8 = null,
-    protocol: ?[]u8 = null,
-    port: ?u16 = null,
-    request_count: u64 = 0,
-    timestamp: ?[]u8 = null,
+    reason: ?[]u8 = null,
+    count: u64 = 0,
+    first_seen: ?[]u8 = null,
+    last_seen: ?[]u8 = null,
 
     pub fn deinit(self: *NetworkLogEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.host);
+        if (self.sandbox_id) |value| allocator.free(value);
+        if (self.proxy_type) |value| allocator.free(value);
         if (self.rule) |value| allocator.free(value);
-        if (self.proxy) |value| allocator.free(value);
-        if (self.protocol) |value| allocator.free(value);
-        if (self.timestamp) |value| allocator.free(value);
+        if (self.reason) |value| allocator.free(value);
+        if (self.first_seen) |value| allocator.free(value);
+        if (self.last_seen) |value| allocator.free(value);
+    }
+};
+
+pub const PolicyProvenance = struct {
+    created_via: ?[]u8 = null,
+    source: ?[]u8 = null,
+
+    pub fn deinit(self: *PolicyProvenance, allocator: std.mem.Allocator) void {
+        if (self.created_via) |value| allocator.free(value);
+        if (self.source) |value| allocator.free(value);
     }
 };
 
 pub const PolicyRule = struct {
-    policy: ?[]u8 = null,
+    id: ?[]u8 = null,
     policy_id: ?[]u8 = null,
-    rule_id: ?[]u8 = null,
-    decision: []u8,
-    resource: []u8,
-    rule_type: []u8,
-    source: ?[]u8 = null,
+    policy_name: ?[]u8 = null,
     scope: ?[]u8 = null,
-    sandbox: ?[]u8 = null,
-    protocol: ?[]u8 = null,
+    applies_to: ?[]u8 = null,
+    resource_type: []u8,
+    decision: []u8,
+    resources: [][]u8 = &.{},
+    origin: ?[]u8 = null,
+    layer: ?[]u8 = null,
+    status: ?[]u8 = null,
+    editable: bool = false,
+    sandbox_id: ?[]u8 = null,
+    provenance: ?PolicyProvenance = null,
 
     pub fn deinit(self: *PolicyRule, allocator: std.mem.Allocator) void {
-        if (self.policy) |value| allocator.free(value);
+        if (self.id) |value| allocator.free(value);
         if (self.policy_id) |value| allocator.free(value);
-        if (self.rule_id) |value| allocator.free(value);
-        allocator.free(self.decision);
-        allocator.free(self.resource);
-        allocator.free(self.rule_type);
-        if (self.source) |value| allocator.free(value);
+        if (self.policy_name) |value| allocator.free(value);
         if (self.scope) |value| allocator.free(value);
-        if (self.sandbox) |value| allocator.free(value);
-        if (self.protocol) |value| allocator.free(value);
+        if (self.applies_to) |value| allocator.free(value);
+        allocator.free(self.resource_type);
+        allocator.free(self.decision);
+        for (self.resources) |value| allocator.free(value);
+        if (self.resources.len > 0) allocator.free(self.resources);
+        if (self.origin) |value| allocator.free(value);
+        if (self.layer) |value| allocator.free(value);
+        if (self.status) |value| allocator.free(value);
+        if (self.sandbox_id) |value| allocator.free(value);
+        if (self.provenance) |*value| value.deinit(allocator);
     }
 };
 
 pub const ApprovalOption = struct {
     id: []u8,
     label: []u8,
-    kind: []u8,
 
     pub fn deinit(self: *ApprovalOption, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
         allocator.free(self.label);
-        allocator.free(self.kind);
     }
 };
 
 pub const ApprovalRequest = struct {
     id: []u8,
-    sandbox: []u8,
-    request_type: ?[]u8 = null,
-    title: ?[]u8 = null,
+    title: []u8,
+    detail: ?[]u8 = null,
+    sandbox_name: ?[]u8 = null,
     created_at: ?[]u8 = null,
     options: []ApprovalOption,
 
     pub fn deinit(self: *ApprovalRequest, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
-        allocator.free(self.sandbox);
-        if (self.request_type) |value| allocator.free(value);
-        if (self.title) |value| allocator.free(value);
+        allocator.free(self.title);
+        if (self.detail) |value| allocator.free(value);
+        if (self.sandbox_name) |value| allocator.free(value);
         if (self.created_at) |value| allocator.free(value);
         for (self.options) |*option| option.deinit(allocator);
         if (self.options.len > 0) allocator.free(self.options);
@@ -151,44 +191,64 @@ pub const ApprovalRequest = struct {
 };
 
 pub const SecretEntry = struct {
-    service: []u8,
+    name: []u8,
     kind: []u8,
-    mode: []u8,
     scope: ?[]u8 = null,
-    sandbox: ?[]u8 = null,
+    type_name: ?[]u8 = null,
+    source: ?[]u8 = null,
     refresh: ?[]u8 = null,
-    command: ?[]u8 = null,
+    secret_type: ?[]u8 = null,
+    created_at: ?[]u8 = null,
+    username: ?[]u8 = null,
+    hosts: [][]u8 = &.{},
+    env: ?[]u8 = null,
+    placeholder: ?[]u8 = null,
+    targets: [][]u8 = &.{},
+    custom: bool = false,
 
     pub fn deinit(self: *SecretEntry, allocator: std.mem.Allocator) void {
-        allocator.free(self.service);
+        allocator.free(self.name);
         allocator.free(self.kind);
-        allocator.free(self.mode);
         if (self.scope) |value| allocator.free(value);
-        if (self.sandbox) |value| allocator.free(value);
+        if (self.type_name) |value| allocator.free(value);
+        if (self.source) |value| allocator.free(value);
         if (self.refresh) |value| allocator.free(value);
-        if (self.command) |value| allocator.free(value);
+        if (self.secret_type) |value| allocator.free(value);
+        if (self.created_at) |value| allocator.free(value);
+        if (self.username) |value| allocator.free(value);
+        for (self.hosts) |value| allocator.free(value);
+        if (self.hosts.len > 0) allocator.free(self.hosts);
+        if (self.env) |value| allocator.free(value);
+        if (self.placeholder) |value| allocator.free(value);
+        for (self.targets) |value| allocator.free(value);
+        if (self.targets.len > 0) allocator.free(self.targets);
     }
 };
 
 pub const Event = struct {
     event_type: []u8,
-    sandbox: []u8,
+    sandbox_name: ?[]u8 = null,
+    sandbox_id: ?[]u8 = null,
     id: ?[]u8 = null,
     action: ?[]u8 = null,
     host: ?[]u8 = null,
     message: ?[]u8 = null,
     timestamp: ?[]u8 = null,
+    created_at: ?[]u8 = null,
+    seq: ?u64 = null,
     port: ?u16 = null,
     protocol: ?[]u8 = null,
 
     pub fn deinit(self: *Event, allocator: std.mem.Allocator) void {
         allocator.free(self.event_type);
-        allocator.free(self.sandbox);
+        if (self.sandbox_name) |value| allocator.free(value);
+        if (self.sandbox_id) |value| allocator.free(value);
         if (self.id) |value| allocator.free(value);
         if (self.action) |value| allocator.free(value);
         if (self.host) |value| allocator.free(value);
         if (self.message) |value| allocator.free(value);
         if (self.timestamp) |value| allocator.free(value);
+        if (self.created_at) |value| allocator.free(value);
         if (self.protocol) |value| allocator.free(value);
     }
 };

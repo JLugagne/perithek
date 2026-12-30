@@ -10,14 +10,12 @@ pub const backend = @import("backend.zig");
 pub const json_parsers = @import("json_parsers.zig");
 pub const cli_adapter = @import("cli_adapter.zig");
 pub const fake_backend = @import("fake_backend.zig");
-pub const sbxenv_yaml = @import("sbxenv_yaml.zig");
 
 test {
     _ = backend;
     _ = json_parsers;
     _ = cli_adapter;
     _ = fake_backend;
-    _ = sbxenv_yaml;
 }
 
 test "sandbox: module bootstrap smoke test" {

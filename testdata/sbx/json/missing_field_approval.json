@@ -1,8 +1,12 @@
-{
-  "approvals": [
-    {
-      "id": "apr-missing-options",
-      "sandbox": "claude-demo"
-    }
-  ]
-}
+[
+  {
+    "id": "apr-missing-title",
+    "sandbox_name": "claude-demo",
+    "options": [
+      {
+        "id": "opt-1",
+        "label": "Allow once"
+      }
+    ]
+  }
+]

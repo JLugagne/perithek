@@ -261,7 +261,6 @@ pub fn build(b: *std.Build) void {
                 "testdata/sbx/json/missing_field_approval.json",
                 "testdata/sbx/json/missing_field_secret.json",
                 "testdata/sbx/json/missing_field_event.json",
-                "testdata/sbx/yaml/sbxenv.yaml",
                 "testdata/sbx/help/ls.txt",
                 "testdata/sbx/help/env-run.txt",
                 "testdata/sbx/help/env-exec.txt",

@@ -1,6 +1,9 @@
 [
   {
+    "id": "sbx-1",
     "agent": "claude",
-    "status": "running"
+    "status": "running",
+    "workspaces": ["/work/demo"],
+    "ports": []
   }
 ]
