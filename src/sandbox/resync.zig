@@ -9,6 +9,38 @@ const Allocator = std.mem.Allocator;
 /// Maximum active sandbox name length (`SBX-NAM-001.I5`).
 pub const max_sandbox_name_len: usize = naming.max_len;
 
+fn allAsciiDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return false;
+    }
+    return true;
+}
+
+/// Zero-allocation normalization of baseline host keys so `sbx events` hosts
+/// carrying `:port` match bare `sbx policy log` hosts and vice versa.
+/// Strips numeric `:port` from hostnames and bracketed IPv6 literals; leaves bare
+/// IPv6 literals, non-numeric suffixes, and empty inputs unchanged.
+/// @implements(SBX-EVT-001.I3#ff056c8d)
+pub fn normalizeBaselineHost(host: []const u8) []const u8 {
+    if (host.len == 0) return host;
+    if (host[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, host, ']') orelse return host;
+        const inside = host[1..close];
+        if (inside.len == 0) return host;
+        const rest = host[close + 1 ..];
+        if (rest.len == 0) return inside;
+        if (rest.len >= 2 and rest[0] == ':' and allAsciiDigits(rest[1..])) return inside;
+        return host;
+    }
+    const colon = std.mem.indexOfScalar(u8, host, ':') orelse return host;
+    if (colon == 0) return host;
+    if (std.mem.indexOfScalar(u8, host[colon + 1 ..], ':') != null) return host;
+    const port = host[colon + 1 ..];
+    if (!allAsciiDigits(port)) return host;
+    return host[0..colon];
+}
+
 /// Explicit domain error set for resynchronization and daemon sync state.
 pub const Error = error{
     OutOfMemory,
@@ -304,31 +336,34 @@ const BaselinesBox = struct {
         return box;
     }
 
-    /// Builds a staged copy of `self.map` (values read atomically) plus `+1` for `host` (if non-empty).
-    /// Performs all allocations on `allocator` outside any lock. Caller owns returned rc = 1 reference.
-    pub fn stagedWithHost(self: *const BaselinesBox, allocator: Allocator, host: ?[]const u8) error{OutOfMemory}!*BaselinesBox {
+    /// Builds a staged copy of `self.map` (values read atomically) plus the normalized `host`
+    /// update `max(old +| 1, count orelse 0)` when non-empty. Performs all allocations on
+    /// `allocator` outside any lock. Caller owns returned rc = 1 reference.
+    pub fn stagedWithHost(self: *const BaselinesBox, allocator: Allocator, host: ?[]const u8, count: ?u64) error{OutOfMemory}!*BaselinesBox {
         const box = try createEmpty(allocator);
         errdefer box.release();
 
         var it = self.map.iterator();
         while (it.next()) |entry| {
-            const count = @atomicLoad(u64, entry.value_ptr, .monotonic);
+            const existing_count = @atomicLoad(u64, entry.value_ptr, .monotonic);
             {
                 const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
                 errdefer allocator.free(key_copy);
-                try box.map.put(allocator, key_copy, count);
+                try box.map.put(allocator, key_copy, existing_count);
             }
         }
 
-        if (host) |h| {
+        if (host) |raw_host| {
+            const h = normalizeBaselineHost(raw_host);
             if (h.len > 0) {
+                const reported = count orelse 0;
                 if (box.map.getPtr(h)) |existing| {
-                    existing.* +|= 1;
+                    existing.* = @max(existing.* +| 1, reported);
                 } else {
                     {
                         const key_copy = try allocator.dupe(u8, h);
                         errdefer allocator.free(key_copy);
-                        try box.map.put(allocator, key_copy, 1);
+                        try box.map.put(allocator, key_copy, @max(1, reported));
                     }
                 }
             }
@@ -338,7 +373,7 @@ const BaselinesBox = struct {
 
     /// Deep-clones the baseline map into a brand-new box on `allocator` (no host increment).
     pub fn deepCloneBox(self: *const BaselinesBox, allocator: Allocator) error{OutOfMemory}!*BaselinesBox {
-        return self.stagedWithHost(allocator, null);
+        return self.stagedWithHost(allocator, null, null);
     }
 };
 
@@ -370,10 +405,10 @@ pub const Snapshot = struct {
         return out;
     }
 
-    /// Returns the staged baseline count for `host` (0 when absent).
+    /// Returns the staged baseline count for normalized `host` (0 when absent).
     pub fn baselineFor(self: *const Snapshot, host: []const u8) u64 {
         if (self.baselines_box) |b| {
-            if (b.map.getPtr(host)) |p| return @atomicLoad(u64, p, .monotonic);
+            if (b.map.getPtr(normalizeBaselineHost(host))) |p| return @atomicLoad(u64, p, .monotonic);
         }
         return 0;
     }
@@ -497,10 +532,11 @@ pub fn fetchSnapshot(allocator: Allocator, sx: backend.SbxBackend, sandbox_name:
     for (snap.network_log_box.?.items) |*entry| {
         if (entry.decision != .deny) continue;
         const amount: u64 = if (entry.count == 0) 1 else entry.count;
-        if (bmap.getPtr(entry.host)) |existing| {
+        const normalized = normalizeBaselineHost(entry.host);
+        if (bmap.getPtr(normalized)) |existing| {
             existing.* +|= amount;
         } else {
-            const key = try dupeOwned(allocator, entry.host);
+            const key = try dupeOwned(allocator, normalized);
             errdefer allocator.free(key);
             try bmap.put(allocator, key, amount);
         }
@@ -687,9 +723,15 @@ pub const ResyncState = struct {
     /// Standalone (externally synchronized) live-block update. Caller must NOT hold a spin lock:
     /// stages a new baseline map outside lock and releases the old box after swapping.
     pub fn applyLiveBlocked(self: *ResyncState, host: ?[]const u8) error{OutOfMemory}!void {
-        if (host) |h| {
+        return self.applyLiveBlockedCount(host, null);
+    }
+
+    /// Live-block update with optional coalesced `data.count` reconciliation.
+    pub fn applyLiveBlockedCount(self: *ResyncState, host: ?[]const u8, count: ?u64) error{OutOfMemory}!void {
+        if (host) |raw_host| {
+            const h = normalizeBaselineHost(raw_host);
             if (h.len > 0) {
-                const new_box = try self.baselines_box.stagedWithHost(self.allocator, h);
+                const new_box = try self.baselines_box.stagedWithHost(self.allocator, h, count);
                 const old_box = self.baselines_box;
                 self.baselines_box = new_box;
                 self.baselines_version +%= 1;
@@ -712,9 +754,9 @@ pub const ResyncState = struct {
         self.unread_count = 0;
     }
 
-    /// Returns current baseline count for `host` via atomic load.
+    /// Returns current baseline count for normalized `host` via atomic load.
     pub fn baselineForHost(self: *const ResyncState, host: []const u8) u64 {
-        if (self.baselines_box.map.getPtr(host)) |p| return @atomicLoad(u64, p, .monotonic);
+        if (self.baselines_box.map.getPtr(normalizeBaselineHost(host))) |p| return @atomicLoad(u64, p, .monotonic);
         return 0;
     }
 
@@ -1243,6 +1285,22 @@ test "SBX-EVT-001.I4 nextBackoffMs property stays bounded, non-decreasing up to 
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "SBX-EVT-001.I3 normalizeBaselineHost strips numeric ports and brackets without allocating" {
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    try std.testing.expectEqualStrings("deb.debian.org", normalizeBaselineHost("deb.debian.org:443"));
+    try std.testing.expectEqualStrings("deb.debian.org", normalizeBaselineHost("deb.debian.org"));
+    try std.testing.expectEqualStrings("2001:db8::1", normalizeBaselineHost("[2001:db8::1]:443"));
+    try std.testing.expectEqualStrings("2001:db8::1", normalizeBaselineHost("[2001:db8::1]"));
+    try std.testing.expectEqualStrings("2001:db8::1", normalizeBaselineHost("2001:db8::1"));
+    try std.testing.expectEqualStrings("deb.debian.org:foo", normalizeBaselineHost("deb.debian.org:foo"));
+    try std.testing.expectEqualStrings("deb.debian.org:", normalizeBaselineHost("deb.debian.org:"));
+    try std.testing.expectEqualStrings("", normalizeBaselineHost(""));
+    try std.testing.expectEqualStrings("[2001:db8::1]:foo", normalizeBaselineHost("[2001:db8::1]:foo"));
+    try std.testing.expectEqualStrings("[]", normalizeBaselineHost("[]"));
+    try std.testing.expectEqualStrings("host", normalizeBaselineHost("host:4430"));
+    try std.testing.expectEqualStrings("host", normalizeBaselineHost("host:0"));
 }
 
 test "SBX-EVT-001.I3 filterActiveApprovals keeps active sandbox only and preserves exact-size ownership" {

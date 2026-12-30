@@ -676,6 +676,7 @@ pub fn parseEventLine(allocator: Allocator, line: []const u8) ParseError!backend
     var protocol: ?[]u8 = null;
     errdefer if (protocol) |value| allocator.free(value);
     var port: ?u16 = null;
+    var count: ?u64 = null;
 
     if (obj.get("data")) |data_value| {
         switch (data_value) {
@@ -686,6 +687,10 @@ pub fn parseEventLine(allocator: Allocator, line: []const u8) ParseError!backend
                 message = try dupeOptional(allocator, raw_message);
                 protocol = try dupeOptional(allocator, try optionalString(data, "protocol"));
                 port = try optionalPort(data, "port");
+                if (try optionalInteger(data, "count")) |raw_count| {
+                    if (raw_count < 0) return error.InvalidFieldType;
+                    count = @intCast(raw_count);
+                }
             },
             else => return error.InvalidFieldType,
         }
@@ -702,6 +707,7 @@ pub fn parseEventLine(allocator: Allocator, line: []const u8) ParseError!backend
         .timestamp = timestamp,
         .created_at = created_at,
         .seq = seq,
+        .count = count,
         .port = port,
         .protocol = protocol,
     };
@@ -891,43 +897,63 @@ test "SBX-BCK-001.I8 parses sbx events fixture line by line" {
     try std.testing.expectEqualStrings("claude-demo", items[0].sandbox_name.?);
     try std.testing.expect(items[0].seq == null);
 
+    try std.testing.expectEqualStrings("evt-001", items[0].id.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:00:00Z", items[0].timestamp.?);
+
     try std.testing.expectEqualStrings("sandbox.ports", items[1].event_type);
     try std.testing.expectEqualStrings("published", items[1].action.?);
     try std.testing.expectEqualStrings("claude-demo", items[1].sandbox_name.?);
-    try std.testing.expectEqualStrings("tcp", items[1].protocol.?);
+    try std.testing.expectEqualStrings("evt-002", items[1].id.?);
     try std.testing.expect(items[1].seq == null);
+    try std.testing.expect(items[1].protocol == null);
+    try std.testing.expect(items[1].port == null);
 
     try std.testing.expectEqualStrings("policy.network", items[2].event_type);
     try std.testing.expectEqualStrings("allowed", items[2].action.?);
-    try std.testing.expectEqualStrings("api.example.com", items[2].host.?);
-    try std.testing.expectEqual(@as(?u16, 443), items[2].port);
-    try std.testing.expectEqualStrings("tcp", items[2].protocol.?);
+    try std.testing.expectEqualStrings("deb.debian.org:443", items[2].host.?);
+    try std.testing.expectEqual(@as(?u16, null), items[2].port);
+    try std.testing.expect(items[2].protocol == null);
+    try std.testing.expectEqual(@as(?u64, 7), items[2].count);
+    try std.testing.expectEqualStrings("evt-003", items[2].id.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:00:02Z", items[2].timestamp.?);
     try std.testing.expectEqualStrings("matched allow rule", items[2].message.?);
     try std.testing.expect(items[2].seq == null);
 
     try std.testing.expectEqualStrings("policy.network", items[3].event_type);
     try std.testing.expectEqualStrings("blocked", items[3].action.?);
-    try std.testing.expectEqualStrings("sbx-123", items[3].sandbox_id.?);
-    try std.testing.expectEqualStrings("registry.npmjs.org", items[3].host.?);
-    try std.testing.expectEqual(@as(?u16, 443), items[3].port);
+    try std.testing.expect(items[3].sandbox_id == null);
+    try std.testing.expectEqualStrings("evt-004", items[3].id.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:00:03Z", items[3].timestamp.?);
+    try std.testing.expectEqualStrings("registry.npmjs.org:443", items[3].host.?);
+    try std.testing.expectEqual(@as(?u16, null), items[3].port);
+    try std.testing.expect(items[3].protocol == null);
+    try std.testing.expectEqual(@as(?u64, 3), items[3].count);
     try std.testing.expectEqualStrings("No matching allow rule (default deny)", items[3].message.?);
     try std.testing.expect(items[3].seq == null);
 
     try std.testing.expectEqualStrings("other-sandbox", items[4].sandbox_name.?);
+    try std.testing.expectEqualStrings("ads.example.com:443", items[4].host.?);
+    try std.testing.expectEqual(@as(?u64, 1), items[4].count);
     try std.testing.expectEqualStrings("sync", items[5].event_type);
     try std.testing.expectEqualStrings("complete", items[5].action.?);
+    try std.testing.expectEqualStrings("evt-006", items[5].id.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:00:05Z", items[5].timestamp.?);
     try std.testing.expect(items[5].sandbox_name == null);
 
     try std.testing.expectEqualStrings("policy.network", items[6].event_type);
     try std.testing.expectEqualStrings("blocked", items[6].action.?);
-    try std.testing.expectEqualStrings("blocked-live.example.com", items[6].host.?);
+    try std.testing.expectEqualStrings("blocked-live.example.com:443", items[6].host.?);
     try std.testing.expectEqual(@as(?u64, 1), items[6].seq);
+    try std.testing.expectEqual(@as(?u64, 1), items[6].count);
+    try std.testing.expectEqualStrings("evt-007", items[6].id.?);
     try std.testing.expectEqualStrings("No matching allow rule (default deny)", items[6].message.?);
 
     try std.testing.expectEqualStrings("policy.network", items[7].event_type);
     try std.testing.expectEqualStrings("allowed", items[7].action.?);
-    try std.testing.expectEqualStrings("allowed-live.example.com", items[7].host.?);
+    try std.testing.expectEqualStrings("allowed-live.example.com:443", items[7].host.?);
     try std.testing.expectEqual(@as(?u64, 2), items[7].seq);
+    try std.testing.expectEqual(@as(?u64, 1), items[7].count);
+    try std.testing.expectEqualStrings("evt-008", items[7].id.?);
 
     try std.testing.expectEqualStrings("policy.approval", items[8].event_type);
     try std.testing.expectEqualStrings("opened", items[8].action.?);
@@ -957,6 +983,7 @@ test "SBX-BCK-001.I8 parseEventLine falls back to data.reason for sbx v0.54.1 po
     try std.testing.expectEqualStrings("policy.network", blocked.event_type);
     try std.testing.expectEqualStrings("blocked", blocked.action.?);
     try std.testing.expectEqualStrings("foo:443", blocked.host.?);
+    try std.testing.expectEqual(@as(?u64, 3), blocked.count);
     try std.testing.expectEqualStrings("No matching allow rule (default deny)", blocked.message.?);
     try std.testing.expectEqual(@as(?u64, 7), blocked.seq);
 
@@ -964,23 +991,82 @@ test "SBX-BCK-001.I8 parseEventLine falls back to data.reason for sbx v0.54.1 po
     defer allowed.deinit(allocator);
     try std.testing.expectEqualStrings("allowed", allowed.action.?);
     try std.testing.expectEqualStrings("matched allow rule", allowed.message.?);
+    try std.testing.expect(allowed.count == null);
 
     // Explicit data.message still wins over data.reason when both are present.
     var explicit = try parseEventLine(allocator, "{\"type\":\"policy.network\",\"action\":\"blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"h:443\",\"message\":\"explicit message\",\"reason\":\"fallback reason\"}}");
     defer explicit.deinit(allocator);
     try std.testing.expectEqualStrings("explicit message", explicit.message.?);
 
-    var ports = try parseEventLine(allocator, "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host_ip\":\"127.0.0.1\",\"host_port\":8080,\"sandbox_port\":80,\"protocol\":\"tcp\"}}");
+    var ports = try parseEventLine(allocator, "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"ports\":[{\"host_port\":8080,\"sandbox_port\":80}]}}");
     defer ports.deinit(allocator);
     try std.testing.expectEqualStrings("sandbox.ports", ports.event_type);
     try std.testing.expectEqualStrings("published", ports.action.?);
     try std.testing.expect(ports.sandbox_name != null);
+    try std.testing.expect(ports.port == null);
+    try std.testing.expect(ports.protocol == null);
 
-    var sync = try parseEventLine(allocator, "{\"type\":\"sync\",\"action\":\"complete\"}");
+    var sync = try parseEventLine(allocator, "{\"type\":\"sync\",\"action\":\"complete\",\"id\":\"evt-sync\",\"timestamp\":\"2026-12-30T10:00:05Z\"}");
     defer sync.deinit(allocator);
     try std.testing.expectEqualStrings("sync", sync.event_type);
     try std.testing.expectEqualStrings("complete", sync.action.?);
+    try std.testing.expectEqualStrings("evt-sync", sync.id.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:00:05Z", sync.timestamp.?);
     try std.testing.expect(sync.sandbox_name == null);
+}
+
+test "SBX-BCK-001.I8 parseEventLine parses real sbx v0.54.1 sandbox.ports data.ports arrays" {
+    // @test(SBX-BCK-001.I8#09c0ac24)
+    const allocator = std.testing.allocator;
+
+    var empty = try parseEventLine(allocator, "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"data\":{\"ports\":[]},\"id\":\"evt-ports-empty\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:00:01Z\"}");
+    defer empty.deinit(allocator);
+    try std.testing.expectEqualStrings("sandbox.ports", empty.event_type);
+    try std.testing.expectEqualStrings("published", empty.action.?);
+    try std.testing.expectEqualStrings("evt-ports-empty", empty.id.?);
+    try std.testing.expectEqualStrings("claude-demo", empty.sandbox_name.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:00:01Z", empty.timestamp.?);
+    try std.testing.expect(empty.host == null);
+    try std.testing.expect(empty.port == null);
+    try std.testing.expect(empty.protocol == null);
+    try std.testing.expect(empty.count == null);
+
+    var populated = try parseEventLine(allocator, "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"data\":{\"ports\":[{\"host_port\":8080,\"sandbox_port\":80}]},\"id\":\"evt-ports-populated\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:00:02Z\"}");
+    defer populated.deinit(allocator);
+    try std.testing.expectEqualStrings("sandbox.ports", populated.event_type);
+    try std.testing.expectEqualStrings("published", populated.action.?);
+    try std.testing.expectEqualStrings("evt-ports-populated", populated.id.?);
+    try std.testing.expect(populated.port == null);
+    try std.testing.expect(populated.protocol == null);
+}
+
+test "SBX-BCK-001.I8 parseEventLine parses real sbx v0.54.1 policy.network fields and validates data.count" {
+    // @test(SBX-BCK-001.I8#09c0ac24)
+    const allocator = std.testing.allocator;
+
+    const real_blocked =
+        "{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":9,\"id\":\"evt-net-1\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:01:00Z\",\"data\":{\"count\":3,\"host\":\"deb.debian.org:443\",\"last_seen\":\"2026-12-30T10:01:00Z\",\"proxy_type\":\"forward\",\"reason\":\"No matching allow rule (default deny)\",\"rule\":\"default deny\",\"since\":\"2026-12-30T09:58:00Z\"}}";
+    var blocked = try parseEventLine(allocator, real_blocked);
+    defer blocked.deinit(allocator);
+    try std.testing.expectEqualStrings("policy.network", blocked.event_type);
+    try std.testing.expectEqualStrings("blocked", blocked.action.?);
+    try std.testing.expectEqualStrings("evt-net-1", blocked.id.?);
+    try std.testing.expectEqualStrings("claude-demo", blocked.sandbox_name.?);
+    try std.testing.expectEqualStrings("2026-12-30T10:01:00Z", blocked.timestamp.?);
+    try std.testing.expectEqual(@as(?u64, 9), blocked.seq);
+    try std.testing.expectEqualStrings("deb.debian.org:443", blocked.host.?);
+    try std.testing.expectEqual(@as(?u64, 3), blocked.count);
+    try std.testing.expectEqualStrings("No matching allow rule (default deny)", blocked.message.?);
+    try std.testing.expect(blocked.port == null);
+    try std.testing.expect(blocked.protocol == null);
+
+    var zero_count = try parseEventLine(allocator, "{\"type\":\"policy.network\",\"action\":\"blocked\",\"data\":{\"host\":\"h:443\",\"count\":0}}");
+    defer zero_count.deinit(allocator);
+    try std.testing.expectEqual(@as(?u64, 0), zero_count.count);
+
+    try std.testing.expectError(error.InvalidFieldType, parseEventLine(allocator, "{\"type\":\"policy.network\",\"action\":\"blocked\",\"data\":{\"host\":\"h:443\",\"count\":-1}}"));
+    try std.testing.expectError(error.InvalidFieldType, parseEventLine(allocator, "{\"type\":\"policy.network\",\"action\":\"blocked\",\"data\":{\"host\":\"h:443\",\"count\":\"3\"}}"));
+    try std.testing.expectError(error.InvalidFieldType, parseEventLine(allocator, "{\"type\":\"policy.network\",\"action\":\"blocked\",\"data\":{\"host\":\"h:443\",\"count\":1.5}}"));
 }
 
 test "SBX-BCK-001.I8 parsers treat Go null slices as empty" {

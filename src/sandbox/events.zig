@@ -45,12 +45,6 @@ pub fn isKnownEventType(event_type: []const u8) bool {
     return false;
 }
 
-fn isApprovalEventType(event_type: []const u8) bool {
-    return std.mem.eql(u8, event_type, "approval.opened") or
-        std.mem.eql(u8, event_type, "policy.approval") or
-        std.mem.startsWith(u8, event_type, "approval.");
-}
-
 fn eventActionEquals(event: *const backend.Event, expected: []const u8) bool {
     const action = event.action orelse return false;
     return std.mem.eql(u8, action, expected);
@@ -158,6 +152,7 @@ pub fn cloneEvent(allocator: Allocator, source: *const backend.Event) error{OutO
         .timestamp = timestamp,
         .created_at = created_at,
         .seq = source.seq,
+        .count = source.count,
         .port = source.port,
         .protocol = protocol,
     };
@@ -549,23 +544,36 @@ const Hub = struct {
         try self.ingestOwnedEvent(owned);
     }
 
-    /// Advances blocked baselines and unread_count with ZERO heap allocation/free and ZERO I/O
-    /// while `Hub.lock` is held. New host keys stage a CoW baseline box OUTSIDE `Hub.lock` and
-    /// commit via pointer swap + version check (retrying if another writer changed baselines).
+    /// Advances normalized blocked baselines and unread_count with ZERO heap allocation/free and
+    /// ZERO I/O while `Hub.lock` is held. New host keys stage a CoW baseline box OUTSIDE
+    /// `Hub.lock` and commit via pointer swap + version check (retrying if another writer changed
+    /// baselines). Existing keys reconcile `data.count` via atomic CAS to `max(old +| 1, count)`.
     /// @implements(SBX-EVT-001.I3#ff056c8d)
-    fn applyLiveBlockedAlloc(self: *Hub, host: ?[]const u8) error{OutOfMemory}!void {
-        const h_opt: ?[]const u8 = if (host) |h| (if (h.len > 0) h else null) else null;
+    fn applyLiveBlockedAlloc(self: *Hub, host: ?[]const u8, count: ?u64) error{OutOfMemory}!void {
+        const h_opt: ?[]const u8 = if (host) |raw_host| blk: {
+            const normalized = resync.normalizeBaselineHost(raw_host);
+            break :blk if (normalized.len > 0) normalized else null;
+        } else null;
         const h = h_opt orelse {
             self.lock.acquire();
             if (!self.state.dialog_open) self.state.unread_count +|= 1;
             self.lock.release();
             return;
         };
+        const reported = count orelse 0;
 
-        // Fast path: existing baseline host updates value via atomic RMW (no map insert / alloc).
+        // Fast path: existing baseline host updates value via atomic CAS loop (no map insert / alloc).
         self.lock.acquire();
         if (self.state.baselines_box.map.getPtr(h)) |existing| {
-            _ = @atomicRmw(u64, existing, .Add, 1, .monotonic);
+            var old = @atomicLoad(u64, existing, .monotonic);
+            while (true) {
+                const next = @max(old +| 1, reported);
+                if (@cmpxchgWeak(u64, existing, old, next, .monotonic, .monotonic)) |observed| {
+                    old = observed;
+                    continue;
+                }
+                break;
+            }
             self.state.baselines_version +%= 1;
             if (!self.state.dialog_open) self.state.unread_count +|= 1;
             self.lock.release();
@@ -581,7 +589,7 @@ const Hub = struct {
             const start_ver = self.state.baselines_version;
             self.lock.release();
 
-            const staged = old_box.stagedWithHost(self.allocator, h) catch |err| {
+            const staged = old_box.stagedWithHost(self.allocator, h, count) catch |err| {
                 old_box.release(); // outside lock (may free)
                 return err;
             };
@@ -637,11 +645,11 @@ const Hub = struct {
         }
 
         const is_blocked = isBlockedNetworkEvent(&owned);
-        const is_approval = isApprovalEventType(owned.event_type);
+        const is_approval = ring_queue.isApprovalType(owned.event_type);
         const should_refresh_approvals = is_approval or is_blocked;
 
         // Baseline + unread update commits atomically under short lock sections with zero alloc/free.
-        if (is_blocked) try self.applyLiveBlockedAlloc(owned.host);
+        if (is_blocked) try self.applyLiveBlockedAlloc(owned.host, owned.count);
 
         self.lock.acquire();
         const push_res = self.queue.push(owned); // fixed 256-entry ring push never allocates
@@ -1586,6 +1594,7 @@ test "SBX-EVT-001.I2 filters arrived events to active sandbox name on ground-tru
     try std.testing.expectEqual(@as(u64, 2), s.unread_count); // live policy.network blocked + legacy network.blocked
     try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("registry.npmjs.org")); // pre-sync snapshot replay skipped
     try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("blocked-live.example.com"));
+    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("blocked-live.example.com:443"));
     try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("legacy.example.com"));
     try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("ads.example.com")); // other-sandbox ignored
     try std.testing.expectEqual(@as(u64, 0), s.malformed_count);
@@ -1603,9 +1612,9 @@ test "SBX-EVT-001.I2 filters arrived events to active sandbox name on ground-tru
     const expected_hosts = [_]?[]const u8{
         null,
         null,
-        "api.example.com",
-        "blocked-live.example.com",
-        "allowed-live.example.com",
+        "deb.debian.org:443",
+        "blocked-live.example.com:443",
+        "allowed-live.example.com:443",
         null,
         null,
         "legacy.example.com",
@@ -1673,7 +1682,7 @@ test "SBX-EVT-001.S1 policy.network snapshot replay, sync complete, and live blo
     // Initial sbx v0.54.1 snapshot burst: pre-sync events carry no seq field.
     try hub.feedChunk(
         "{\"type\":\"sandbox.lifecycle\",\"action\":\"started\",\"sandbox_name\":\"claude-demo\",\"data\":{\"status\":\"running\"}}\n" ++
-            "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"protocol\":\"tcp\"}}\n" ++
+            "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"ports\":[]}}\n" ++
             "{\"type\":\"policy.network\",\"action\":\"allowed\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"api.example.com\",\"reason\":\"matched allow rule\"}}\n" ++
             "{\"type\":\"policy.network\",\"action\":\"blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"snapshot.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n",
     );
@@ -1777,7 +1786,7 @@ test "SBX-EVT-001.E1 accepts sbx v0.54.1 event families and rejects truly unknow
 
     try hub.feedChunk(
         "{\"type\":\"sandbox.lifecycle\",\"action\":\"started\",\"sandbox_name\":\"claude-demo\",\"data\":{}}\n" ++
-            "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"protocol\":\"tcp\"}}\n" ++
+            "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"ports\":[]}}\n" ++
             "{\"type\":\"policy.network\",\"action\":\"allowed\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"allowed.example.com\",\"reason\":\"matched allow rule\"}}\n" ++
             "{\"type\":\"sync\",\"action\":\"complete\"}\n" ++
             "{\"type\":\"policy.approval\",\"action\":\"opened\",\"sandbox_name\":\"claude-demo\",\"data\":{\"message\":\"a\"}}\n" ++
@@ -1835,6 +1844,117 @@ test "SBX-EVT-001.I5 overflow sets resync flag and drops oldest non-approval via
         }
     }
     try std.testing.expect(!found_ev0);
+}
+
+fn applyHubResyncForTest(allocator: Allocator, hub: *Hub, be: backend.SbxBackend, reason: resync.ResyncReason) !void {
+    var cause: ?resync.OfflineCause = null;
+    var snap = try resync.fetchSnapshot(allocator, be, hub.state.activeSandbox(), &cause);
+    defer snap.deinit(allocator);
+    hub.lock.acquire();
+    var retired = hub.state.applySnapshot(reason, &snap);
+    hub.lock.release();
+    retired.deinit(allocator);
+}
+
+test "SBX-EVT-001.I3 host:443 live event advances bare policy_log baseline without reconnect double-counting" {
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    const allocator = std.testing.allocator;
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"deb.debian.org\",\"count\":3}]}",
+    });
+    var hub = try Hub.init(allocator, "claude-demo");
+    defer hub.deinit();
+
+    try applyHubResyncForTest(allocator, &hub, fake.asBackend(), .startup);
+    try std.testing.expectEqual(@as(u64, 3), hub.baselineForHost("deb.debian.org"));
+    try std.testing.expectEqual(@as(u64, 3), hub.baselineForHost("deb.debian.org:443"));
+    try std.testing.expectEqual(@as(usize, 1), hub.state.baselines_box.map.count());
+
+    try hub.feedChunk(
+        "{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":1,\"id\":\"evt-live\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:01:00Z\",\"data\":{\"count\":4,\"host\":\"deb.debian.org:443\",\"last_seen\":\"2026-12-30T10:01:00Z\",\"proxy_type\":\"forward\",\"reason\":\"No matching allow rule (default deny)\",\"rule\":\"default deny\",\"since\":\"2026-12-30T09:58:00Z\"}}\n",
+    );
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(usize, 1), hub.summary().queue_len);
+    try std.testing.expectEqual(@as(u64, 4), hub.baselineForHost("deb.debian.org"));
+    try std.testing.expectEqual(@as(u64, 4), hub.baselineForHost("deb.debian.org:443"));
+    try std.testing.expectEqual(@as(usize, 1), hub.state.baselines_box.map.count());
+
+    fake.fixtures.policy_log_json = "{\"blocked\":[{\"host\":\"deb.debian.org\",\"count\":4}]}";
+    try applyHubResyncForTest(allocator, &hub, fake.asBackend(), .reconnect);
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(u64, 4), hub.baselineForHost("deb.debian.org"));
+    try std.testing.expectEqual(@as(u64, 4), hub.baselineForHost("deb.debian.org:443"));
+    try std.testing.expectEqual(@as(usize, 1), hub.state.baselines_box.map.count());
+}
+
+test "SBX-EVT-001.I3 reverse parity normalizes policy_log host:443 and live bare or host:443 equally" {
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    const allocator = std.testing.allocator;
+    const live_hosts = [_][]const u8{ "deb.debian.org:443", "deb.debian.org" };
+    for (live_hosts) |live_host| {
+        var fake = fake_backend.FakeSbxBackend.init(.{
+            .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+            .approvals_json = "[]",
+            .policy_log_json = "{\"blocked\":[{\"host\":\"deb.debian.org:443\",\"count\":3}]}",
+        });
+        var hub = try Hub.init(allocator, "claude-demo");
+        defer hub.deinit();
+
+        try applyHubResyncForTest(allocator, &hub, fake.asBackend(), .startup);
+        try std.testing.expectEqual(@as(u64, 3), hub.baselineForHost("deb.debian.org"));
+        try std.testing.expectEqual(@as(u64, 3), hub.baselineForHost("deb.debian.org:443"));
+        try std.testing.expectEqual(@as(usize, 1), hub.state.baselines_box.map.count());
+
+        const line = try std.fmt.allocPrint(
+            allocator,
+            "{{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":1,\"id\":\"evt-live\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:01:00Z\",\"data\":{{\"count\":4,\"host\":\"{s}\",\"last_seen\":\"2026-12-30T10:01:00Z\",\"proxy_type\":\"forward\",\"reason\":\"No matching allow rule (default deny)\",\"rule\":\"default deny\",\"since\":\"2026-12-30T09:58:00Z\"}}}}\n",
+            .{live_host},
+        );
+        defer allocator.free(line);
+        try hub.feedChunk(line);
+        try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+        try std.testing.expectEqual(@as(u64, 4), hub.baselineForHost("deb.debian.org"));
+        try std.testing.expectEqual(@as(usize, 1), hub.state.baselines_box.map.count());
+
+        fake.fixtures.policy_log_json = "{\"blocked\":[{\"host\":\"deb.debian.org:443\",\"count\":4}]}";
+        try applyHubResyncForTest(allocator, &hub, fake.asBackend(), .reconnect);
+        try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+        try std.testing.expectEqual(@as(u64, 4), hub.baselineForHost("deb.debian.org"));
+        try std.testing.expectEqual(@as(usize, 1), hub.state.baselines_box.map.count());
+    }
+}
+
+test "SBX-EVT-001.I3 coalesced data.count advances baseline without reconnect double-counting" {
+    // @test(SBX-EVT-001.I3#ff056c8d)
+    const allocator = std.testing.allocator;
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"deb.debian.org\",\"count\":3}]}",
+    });
+    var hub = try Hub.init(allocator, "claude-demo");
+    defer hub.deinit();
+
+    try applyHubResyncForTest(allocator, &hub, fake.asBackend(), .startup);
+    try std.testing.expectEqual(@as(u64, 3), hub.baselineForHost("deb.debian.org"));
+
+    try hub.feedChunk(
+        "{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":1,\"id\":\"evt-coalesced\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:01:00Z\",\"data\":{\"count\":5,\"host\":\"deb.debian.org:443\",\"last_seen\":\"2026-12-30T10:01:00Z\",\"proxy_type\":\"forward\",\"reason\":\"No matching allow rule (default deny)\",\"rule\":\"default deny\",\"since\":\"2026-12-30T09:58:00Z\"}}\n",
+    );
+    try std.testing.expectEqual(@as(u64, 5), hub.baselineForHost("deb.debian.org"));
+    try std.testing.expectEqual(@as(u64, 5), hub.baselineForHost("deb.debian.org:443"));
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    const live = hub.popEvent() orelse return error.MissingExpectedEvent;
+    defer freeEvent(allocator, live);
+    try std.testing.expectEqual(@as(?u64, 5), live.count);
+
+    fake.fixtures.policy_log_json = "{\"blocked\":[{\"host\":\"deb.debian.org\",\"count\":5}]}";
+    try applyHubResyncForTest(allocator, &hub, fake.asBackend(), .reconnect);
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(u64, 5), hub.baselineForHost("deb.debian.org"));
 }
 
 // --- Threaded integration helpers -------------------------------------------------
@@ -2093,7 +2213,7 @@ test "SBX-EVT-001.S1 live policy.network blocked refreshes approvals without res
     const tmpl =
         \\$SIG{TERM} = sub { exit 0; };
         \\print '{"type":"sandbox.lifecycle","action":"started","sandbox_name":"claude-demo","data":{}}', "\n";
-        \\print '{"type":"sandbox.ports","action":"published","sandbox_name":"claude-demo","data":{"protocol":"tcp"}}', "\n";
+        \\print '{"type":"sandbox.ports","action":"published","data":{"ports":[]},"id":"evt-ports","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:01Z"}', "\n";
         \\print '{"type":"policy.network","action":"allowed","sandbox_name":"claude-demo","data":{"host":"api.example.com","reason":"matched allow rule"}}', "\n";
         \\print '{"type":"policy.network","action":"blocked","sandbox_name":"claude-demo","data":{"host":"snapshot.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
         \\print '{"type":"sync","action":"complete"}', "\n";
@@ -2188,18 +2308,18 @@ test "SBX-EVT-001.S1 reconnect resets sync_completed so snapshot replay is not d
         \\$n++;
         \\open my $out, ">", $cf or die $!; print $out "$n\n"; close $out;
         \\$SIG{TERM} = sub { exit 0; };
-        \\print '{"type":"sandbox.lifecycle","action":"started","sandbox_name":"claude-demo","data":{}}', "\n";
-        \\print '{"type":"sandbox.ports","action":"published","sandbox_name":"claude-demo","data":{"protocol":"tcp"}}', "\n";
-        \\print '{"type":"policy.network","action":"allowed","sandbox_name":"claude-demo","data":{"host":"api.example.com","reason":"matched allow rule"}}', "\n";
+        \\print '{"type":"sandbox.lifecycle","action":"started","id":"evt-life","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:00Z","data":{}}', "\n";
+        \\print '{"type":"sandbox.ports","action":"published","data":{"ports":[]},"id":"evt-ports","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:01Z"}', "\n";
+        \\print '{"type":"policy.network","action":"allowed","id":"evt-allow","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:02Z","data":{"count":1,"host":"api.example.com:443","last_seen":"2026-12-30T10:00:02Z","proxy_type":"forward","reason":"matched allow rule","rule":"allow api.example.com","since":"2026-12-30T09:59:00Z"}}', "\n";
         \\if ($n == 1) {
-        \\    print '{"type":"policy.network","action":"blocked","sandbox_name":"claude-demo","data":{"host":"snapshot1.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
-        \\    print '{"type":"sync","action":"complete"}', "\n";
-        \\    print '{"type":"policy.network","action":"blocked","seq":1,"sandbox_name":"claude-demo","data":{"host":"live1.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\    print '{"type":"policy.network","action":"blocked","id":"evt-snap1","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:03Z","data":{"count":1,"host":"snapshot1.example.com:443","last_seen":"2026-12-30T10:00:03Z","proxy_type":"forward","reason":"No matching allow rule (default deny)","rule":"default deny","since":"2026-12-30T10:00:03Z"}}', "\n";
+        \\    print '{"type":"sync","action":"complete","id":"evt-sync1","timestamp":"2026-12-30T10:00:04Z"}', "\n";
+        \\    print '{"type":"policy.network","action":"blocked","seq":1,"id":"evt-live1","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:05Z","data":{"count":1,"host":"live1.example.com:443","last_seen":"2026-12-30T10:00:05Z","proxy_type":"forward","reason":"No matching allow rule (default deny)","rule":"default deny","since":"2026-12-30T10:00:05Z"}}', "\n";
         \\    exit 0;
         \\}
-        \\print '{"type":"policy.network","action":"blocked","sandbox_name":"claude-demo","data":{"host":"snapshot2.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
-        \\print '{"type":"sync","action":"complete"}', "\n";
-        \\print '{"type":"policy.network","action":"blocked","seq":2,"sandbox_name":"claude-demo","data":{"host":"live2.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\print '{"type":"policy.network","action":"blocked","id":"evt-snap2","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:06Z","data":{"count":1,"host":"snapshot2.example.com:443","last_seen":"2026-12-30T10:00:06Z","proxy_type":"forward","reason":"No matching allow rule (default deny)","rule":"default deny","since":"2026-12-30T10:00:06Z"}}', "\n";
+        \\print '{"type":"sync","action":"complete","id":"evt-sync2","timestamp":"2026-12-30T10:00:07Z"}', "\n";
+        \\print '{"type":"policy.network","action":"blocked","seq":2,"id":"evt-live2","sandbox_name":"claude-demo","timestamp":"2026-12-30T10:00:08Z","data":{"count":1,"host":"live2.example.com:443","last_seen":"2026-12-30T10:00:08Z","proxy_type":"forward","reason":"No matching allow rule (default deny)","rule":"default deny","since":"2026-12-30T10:00:08Z"}}', "\n";
         \\while (1) { select(undef, undef, undef, 0.05); }
     ;
     const cf_path = try std.fmt.allocPrint(allocator, "{s}/{s}/attempts.txt", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path[0..] });
@@ -2244,6 +2364,7 @@ test "SBX-EVT-001.S1 reconnect resets sync_completed so snapshot replay is not d
     try std.testing.expectEqual(@as(u64, 0), worker.baselineForHost("snapshot1.example.com"));
     try std.testing.expectEqual(@as(u64, 0), worker.baselineForHost("snapshot2.example.com"));
     try std.testing.expectEqual(@as(u64, 1), worker.baselineForHost("live2.example.com"));
+    try std.testing.expectEqual(@as(u64, 1), worker.baselineForHost("live2.example.com:443"));
 
     var events: [12]backend.Event = undefined;
     const n = worker.drainEvents(&events);
@@ -2253,10 +2374,10 @@ test "SBX-EVT-001.S1 reconnect resets sync_completed so snapshot replay is not d
     var found_live2 = false;
     for (events[0..n]) |ev| {
         if (ev.host) |host| {
-            try std.testing.expect(!std.mem.eql(u8, host, "snapshot1.example.com"));
-            try std.testing.expect(!std.mem.eql(u8, host, "snapshot2.example.com"));
-            if (std.mem.eql(u8, host, "live1.example.com")) found_live1 = true;
-            if (std.mem.eql(u8, host, "live2.example.com")) found_live2 = true;
+            try std.testing.expect(!std.mem.eql(u8, host, "snapshot1.example.com:443"));
+            try std.testing.expect(!std.mem.eql(u8, host, "snapshot2.example.com:443"));
+            if (std.mem.eql(u8, host, "live1.example.com:443")) found_live1 = true;
+            if (std.mem.eql(u8, host, "live2.example.com:443")) found_live2 = true;
         }
     }
     try std.testing.expect(found_live1);

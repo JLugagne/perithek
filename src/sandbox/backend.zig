@@ -236,6 +236,7 @@ pub const Event = struct {
     timestamp: ?[]u8 = null,
     created_at: ?[]u8 = null,
     seq: ?u64 = null,
+    count: ?u64 = null,
     port: ?u16 = null,
     protocol: ?[]u8 = null,
 
