@@ -14,6 +14,41 @@ extern "c" fn execvp(
     argv: [*:null]const ?[*:0]const u8,
 ) c_int;
 
+const Platform = switch (builtin.os.tag) {
+    .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => struct {
+        const Request = c_ulong;
+        extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+        fn tiocsctty() Request {
+            return 0x20007461;
+        }
+
+        fn tiocswinsz() Request {
+            return 0x80087467;
+        }
+
+        fn tiocgwinsz() Request {
+            return 0x40087468;
+        }
+    },
+    else => struct {
+        const Request = c_int;
+        const ioctl = std.c.ioctl;
+
+        fn tiocsctty() Request {
+            return @intCast(std.c.T.IOCSCTTY);
+        }
+
+        fn tiocswinsz() Request {
+            return @intCast(std.c.T.IOCSWINSZ);
+        }
+
+        fn tiocgwinsz() Request {
+            return @intCast(std.c.T.IOCGWINSZ);
+        }
+    },
+};
+
 pub const Error = error{
     InvalidArgument,
     OpenPtyFailed,
@@ -44,6 +79,7 @@ pub const Size = struct {
 pub const terminate_timeout_ms: u64 = 1500;
 pub const output_queue_capacity: usize = 4096;
 pub const vt_capacity: usize = 16384;
+const shutdown_drain_cap: usize = 64 * 1024;
 
 pub const SpawnOptions = struct {
     argv: []const []const u8,
@@ -104,6 +140,16 @@ const VtEmulator = struct {
         defer self.lock.release();
         const n = @min(dest.len, self.len);
         @memcpy(dest[0..n], self.buf[0..n]);
+        return dest[0..n];
+    }
+
+    fn snapshotTail(self: *VtEmulator, dest: []u8) []const u8 {
+        self.lock.acquire();
+        defer self.lock.release();
+        const n = @min(dest.len, self.len);
+        if (n == 0) return dest[0..0];
+        const start = self.len - n;
+        @memcpy(dest[0..n], self.buf[start..self.len]);
         return dest[0..n];
     }
 };
@@ -189,14 +235,19 @@ pub const PtyHandle = struct {
 
     fn spawnWithFaults(allocator: std.mem.Allocator, options: SpawnOptions, faults: SpawnFaults) Error!*PtyHandle {
         if (options.argv.len == 0) return error.InvalidArgument;
+        for (options.argv) |arg| {
+            if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
+        }
 
         const argv_strings = try allocator.alloc([:0]u8, options.argv.len);
+        var duped: usize = 0;
         defer {
-            for (argv_strings) |item| allocator.free(item);
+            for (argv_strings[0..duped]) |item| allocator.free(item);
             allocator.free(argv_strings);
         }
         for (options.argv, 0..) |arg, index| {
             argv_strings[index] = try allocator.dupeSentinel(u8, arg, 0);
+            duped += 1;
         }
         const argv_z = try allocator.allocSentinel(?[*:0]const u8, options.argv.len, null);
         defer allocator.free(argv_z);
@@ -221,6 +272,7 @@ pub const PtyHandle = struct {
             if (master_open) _ = std.c.close(master);
             if (slave_open) _ = std.c.close(slave);
         }
+        if (!setCloexec(master) or !setCloexec(slave)) return error.OpenPtyFailed;
 
         if (faults.fail_fork) return error.ForkFailed;
 
@@ -229,7 +281,7 @@ pub const PtyHandle = struct {
         if (fork_result == 0) {
             _ = std.c.close(master);
             _ = std.c.setsid();
-            _ = std.c.ioctl(slave, @intCast(std.c.T.IOCSCTTY), @as(c_int, 0));
+            _ = Platform.ioctl(slave, Platform.tiocsctty(), @as(c_int, 0));
             if (std.c.dup2(slave, std.posix.STDIN_FILENO) < 0) std.c._exit(126);
             if (std.c.dup2(slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(126);
             if (std.c.dup2(slave, std.posix.STDERR_FILENO) < 0) std.c._exit(126);
@@ -243,6 +295,7 @@ pub const PtyHandle = struct {
         const child_pid: std.posix.pid_t = @intCast(fork_result);
         var child_alive = true;
         errdefer if (child_alive) killAndReapChild(child_pid);
+        if (!setNonblock(master)) return error.OpenPtyFailed;
 
         var wake_pipe: [2]c_int = .{ -1, -1 };
         try createWakePipe(&wake_pipe);
@@ -339,7 +392,7 @@ pub const PtyHandle = struct {
                     .xpixel = 0,
                     .ypixel = 0,
                 };
-                if (std.c.ioctl(real.master_fd, tiocswinsz(), &winsize) != 0) return error.ResizeFailed;
+                if (Platform.ioctl(real.master_fd, Platform.tiocswinsz(), &winsize) != 0) return error.ResizeFailed;
                 real.rows = rows;
                 real.cols = cols;
             },
@@ -355,7 +408,7 @@ pub const PtyHandle = struct {
             .posix => |real| blk: {
                 if (!self.closed and real.master_fd >= 0) {
                     var winsize: std.posix.winsize = undefined;
-                    if (std.c.ioctl(real.master_fd, tiocgwinsz(), &winsize) == 0) {
+                    if (Platform.ioctl(real.master_fd, Platform.tiocgwinsz(), &winsize) == 0) {
                         break :blk .{ .rows = winsize.row, .cols = winsize.col };
                     }
                 }
@@ -370,7 +423,18 @@ pub const PtyHandle = struct {
             .posix => |*real| {
                 if (self.closed or real.wake_pipe[1] < 0) return;
                 const byte = [_]u8{'w'};
-                _ = std.c.write(real.wake_pipe[1], &byte, byte.len);
+                while (true) {
+                    const rc = std.c.write(real.wake_pipe[1], &byte, byte.len);
+                    if (rc > 0) return;
+                    if (rc < 0) {
+                        switch (std.posix.errno(rc)) {
+                            .INTR => continue,
+                            .AGAIN => return,
+                            else => return,
+                        }
+                    }
+                    return;
+                }
             },
             .fake => {},
         }
@@ -484,6 +548,8 @@ pub const PtyHandle = struct {
 
     fn finalizePosix(self: *PtyHandle, real: *OsState) void {
         if (self.closed) return;
+        real.stop_requested.store(true, .release);
+        self.wakeReader();
         if (real.reader_thread) |thread| {
             thread.join();
             real.reader_thread = null;
@@ -514,6 +580,11 @@ pub const PtyHandle = struct {
 
     pub fn screen(self: *PtyHandle, dest: []u8) []const u8 {
         return self.vt.snapshot(dest);
+    }
+
+    /// Copies the most recent VT bytes into dest and returns the written slice.
+    pub fn screenTail(self: *PtyHandle, dest: []u8) []const u8 {
+        return self.vt.snapshotTail(dest);
     }
 
     pub fn drainOutput(self: *PtyHandle, dest: []u8) usize {
@@ -587,9 +658,14 @@ fn readerLoop(handle: *PtyHandle) void {
                     var drain_buf: [64]u8 = undefined;
                     while (true) {
                         const rc = std.c.read(real.wake_pipe[0], &drain_buf, drain_buf.len);
-                        if (rc <= 0) break;
+                        if (rc > 0) continue;
+                        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+                        break;
                     }
-                    if (real.stop_requested.load(.acquire)) break;
+                    if (real.stop_requested.load(.acquire)) {
+                        drainMasterOnStop(handle, real);
+                        break;
+                    }
                 }
 
                 const master_events = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
@@ -606,10 +682,37 @@ fn readerLoop(handle: *PtyHandle) void {
                         }
                     }
                 }
-                if (real.stop_requested.load(.acquire)) break;
+                if (real.stop_requested.load(.acquire)) {
+                    drainMasterOnStop(handle, real);
+                    break;
+                }
             }
         },
         .fake => {},
+    }
+}
+
+fn drainMasterOnStop(handle: *PtyHandle, real: *OsState) void {
+    var remaining: usize = shutdown_drain_cap;
+    var buf: [4096]u8 = undefined;
+    while (remaining > 0) {
+        const want = @min(buf.len, remaining);
+        const rc = std.c.read(real.master_fd, &buf, want);
+        if (rc > 0) {
+            const n: usize = @intCast(rc);
+            handle.pushOutput(buf[0..n]);
+            remaining -= @min(remaining, n);
+            continue;
+        }
+        if (rc == 0) return;
+        if (rc < 0) {
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => return,
+            }
+        }
+        return;
     }
 }
 
@@ -663,28 +766,21 @@ fn createWakePipe(fds: *[2]c_int) Error!void {
         fds.* = .{ -1, -1 };
     }
     for (fds) |fd| {
-        const flags_raw = std.c.fcntl(fd, std.c.F.GETFL);
-        if (flags_raw < 0) return error.PipeFailed;
-        var flags: std.c.O = @bitCast(@as(u32, @intCast(flags_raw)));
-        flags.NONBLOCK = true;
-        if (std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(flags))) < 0) return error.PipeFailed;
-        if (std.c.fcntl(fd, std.c.F.SETFD, std.c.FD_CLOEXEC) < 0) return error.PipeFailed;
+        if (!setNonblock(fd)) return error.PipeFailed;
+        if (!setCloexec(fd)) return error.PipeFailed;
     }
 }
 
-fn tiocswinsz() c_int {
-    return switch (builtin.os.tag) {
-        .linux => @intCast(std.c.T.IOCSWINSZ),
-        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => 0x80087467,
-        else => @intCast(std.c.T.IOCSWINSZ),
-    };
+fn setCloexec(fd: c_int) bool {
+    return std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == 0;
 }
 
-fn tiocgwinsz() c_int {
-    return switch (builtin.os.tag) {
-        .linux => @intCast(std.c.T.IOCGWINSZ),
-        else => @intCast(std.c.T.IOCGWINSZ),
-    };
+fn setNonblock(fd: c_int) bool {
+    const flags_raw = std.c.fcntl(fd, std.c.F.GETFL);
+    if (flags_raw < 0) return false;
+    var flags: std.c.O = @bitCast(@as(u32, @intCast(flags_raw)));
+    flags.NONBLOCK = true;
+    return std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(flags))) >= 0;
 }
 
 fn sleepMs(ms: u64) void {
@@ -883,4 +979,138 @@ test "TRM-PTY-001.E1 maps openpty and fork failures without leaking fds" {
         PtyHandle.spawn(allocator, .{ .argv = &.{} }),
     );
     try std.testing.expectEqual(before, try countOpenFds());
+}
+
+test "TRM-PTY-001.E1 spawn rejects embedded NUL argv before allocating or forking" {
+    // @test(TRM-PTY-001.E1#f52d77de)
+    const allocator = std.testing.allocator;
+    const before = try countOpenFds();
+    const bad_arg_argv = [_][]const u8{ "/bin/echo", "bad\x00arg" };
+    if (PtyHandle.spawn(allocator, .{ .argv = &bad_arg_argv })) |handle| {
+        handle.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidArgument, err);
+    }
+    const bad_program_argv = [_][]const u8{"bad\x00program"};
+    if (PtyHandle.spawn(allocator, .{ .argv = &bad_program_argv })) |handle| {
+        handle.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidArgument, err);
+    }
+    try std.testing.expectEqual(before, try countOpenFds());
+}
+
+test "TRM-PTY-001.E1 spawnWithFaults frees partial argv allocations on OOM" {
+    // @test(TRM-PTY-001.E1#f52d77de)
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const handle = PtyHandle.spawnWithFaults(
+                allocator,
+                .{ .argv = &.{ "/bin/true", "arg-one", "arg-two" } },
+                .{ .fail_openpty = true },
+            ) catch |err| switch (err) {
+                error.OpenPtyFailed => return,
+                else => return err,
+            };
+            handle.deinit();
+            return error.TestUnexpectedResult;
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "TRM-PTY-001.I2 VtEmulator tail eviction retains newest bytes past vt_capacity" {
+    // @test(TRM-PTY-001.I2#fbb0936a)
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.initFake(allocator, null);
+    defer handle.deinit();
+    const payload = try allocator.alloc(u8, vt_capacity + 128);
+    defer allocator.free(payload);
+    @memset(payload[0..vt_capacity], 'A');
+    @memset(payload[vt_capacity..], 'B');
+    handle.pushOutput(payload);
+    var buf: [vt_capacity + 16]u8 = undefined;
+    const snap = handle.screen(&buf);
+    try std.testing.expectEqual(vt_capacity, snap.len);
+    try std.testing.expectEqual(@as(u8, 'A'), snap[0]);
+    for (snap[snap.len - 128 ..]) |byte| try std.testing.expectEqual(@as(u8, 'B'), byte);
+}
+
+test "TRM-PTY-001.I3 PTY master and wake fds are CLOEXEC/NONBLOCK and do not leak to later children" {
+    // @test(TRM-PTY-001.I3#6581e22a)
+    const allocator = std.testing.allocator;
+    var handle1 = try PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/sleep", "30" } });
+    defer handle1.deinit();
+    const real1 = &handle1.impl.posix;
+    const master_fd = handle1.masterFd().?;
+    try expectFdCloexec(master_fd);
+    const master_flags_raw = std.c.fcntl(master_fd, std.c.F.GETFL);
+    try std.testing.expect(master_flags_raw >= 0);
+    const master_flags: std.c.O = @bitCast(@as(u32, @intCast(master_flags_raw)));
+    try std.testing.expect(master_flags.NONBLOCK);
+    for (real1.wake_pipe) |fd| try expectFdCloexec(fd);
+
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var handle2 = try PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/ls", "-l", "/proc/self/fd" } });
+    defer handle2.deinit();
+    const info = try waitForExit(handle2, 3000);
+    try std.testing.expectEqual(@as(u8, 0), info.code);
+    var output_buf: [8192]u8 = undefined;
+    const n = handle2.drainOutput(&output_buf);
+    const output = output_buf[0..n];
+    try std.testing.expect(std.mem.indexOf(u8, output, " -> ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "ptmx") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "pipe:[") == null);
+}
+
+test "TRM-PTY-001.I3 pollExit does not deadlock when a grandchild keeps slave open" {
+    // @test(TRM-PTY-001.I3#6581e22a)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/usr/bin/perl
+        \\use strict;
+        \\use warnings;
+        \\my $pid = fork();
+        \\exit 1 if !defined $pid;
+        \\if ($pid == 0) {
+        \\    $SIG{HUP} = 'IGNORE';
+        \\    $SIG{TERM} = 'IGNORE';
+        \\    select undef, undef, undef, 2;
+        \\    exit 0;
+        \\}
+        \\exit 0;
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "hold_slave.pl", .data = script });
+    try tmp.dir.setFilePermissions(
+        std.testing.io,
+        "hold_slave.pl",
+        std.Io.File.Permissions.fromMode(0o755),
+        .{ .follow_symlinks = true },
+    );
+    const script_path = try std.fmt.allocPrint(allocator, "{s}/{s}/hold_slave.pl", .{
+        std.testing.TmpDir.parent_dir_path,
+        tmp.sub_path[0..],
+    });
+    defer allocator.free(script_path);
+
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{script_path} });
+    defer handle.deinit();
+    const start = monotonicMs();
+    const info = try waitForExit(handle, 1000);
+    const elapsed = monotonicMs() - start;
+    try std.testing.expectEqual(@as(u8, 0), info.code);
+    try std.testing.expect(elapsed < 1000);
+    try std.testing.expect(handle.isClosed());
+}
+
+fn expectFdCloexec(fd: c_int) !void {
+    const flags = std.c.fcntl(fd, std.c.F.GETFD);
+    try std.testing.expect(flags >= 0);
+    try std.testing.expect((flags & std.c.FD_CLOEXEC) != 0);
 }

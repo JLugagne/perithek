@@ -180,6 +180,10 @@ pub const Manager = struct {
             self.vm_fallback_active = false;
             self.vm_input_received = false;
             try self.spawnVmHandle(self.options.context.vm_shell);
+            if (self.focus == .menu or self.focus == .dialog) {
+                self.overlay_return = .agent;
+                return;
+            }
             self.focus = .vm;
             return;
         }
@@ -225,13 +229,10 @@ pub const Manager = struct {
         if (self.vm) |vm_handle| {
             if (vm_handle.pollExit()) |info| {
                 var output_buf: [256]u8 = undefined;
-                const snapshot = vm_handle.screen(&output_buf);
-                const copy_len = @min(snapshot.len, output_buf.len);
-                var output_copy: [256]u8 = undefined;
-                @memcpy(output_copy[0..copy_len], snapshot[0..copy_len]);
+                const snapshot = vm_handle.screenTail(&output_buf);
                 vm_handle.deinit();
                 self.vm = null;
-                return self.handleVmExit(info, output_copy[0..copy_len]);
+                return self.handleVmExit(info, snapshot);
             }
         }
         if (self.agent) |agent_handle| {
@@ -260,7 +261,10 @@ pub const Manager = struct {
             self.vm_input_received = false;
             return .vm_fallback_started;
         }
-        if (info.code == 125 or info.code == 127) {
+        if (info.code == 125 or
+            info.code == 127 or
+            (self.vm_fallback_active and !self.vm_input_received and info.code != 0))
+        {
             self.pushVmFailure(info, output_snippet, null);
             self.returnFocusAfterVmExit();
             return .{ .vm_failed = info };
@@ -466,7 +470,10 @@ pub const Manager = struct {
             );
             return;
         }
-        var snippet = std.mem.trim(u8, output_snippet, " \t\r\n");
+        const sanitized = security.display.sanitizeUiText(self.allocator, output_snippet) catch null;
+        defer if (sanitized) |value| self.allocator.free(value);
+        const sanitized_slice: []const u8 = if (sanitized) |value| value else output_snippet;
+        var snippet = std.mem.trim(u8, sanitized_slice, " \t\r\n");
         if (snippet.len > 200) snippet = snippet[snippet.len - 200 ..];
         if (snippet.len == 0) {
             self.pushFormattedNotification(.@"error", "VM console failed (exit {d})", .{info.code});
@@ -1274,4 +1281,143 @@ test "TRM-PTY-002.I6 agent reader continues reading into its VT while VM is acti
         testSleepMs(10);
     }
     try std.testing.expect(std.mem.indexOf(u8, manager.vmScreen(&buf), "vm-echo") != null);
+}
+
+test "TRM-PTY-002.I4 configured /bin/sh exiting 127 does not retry /bin/sh" {
+    // @test(TRM-PTY-002.I4#f91e54ea)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    spawner.vm_exits[0] = .{ .code = 127 };
+    var context = test_context;
+    context.vm_shell = "/bin/sh";
+    var manager = Manager.init(allocator, .{
+        .context = context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_failed => |info| try std.testing.expectEqual(@as(u8, 127), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqual(@as(usize, 1), manager.notificationCount());
+}
+
+test "TRM-PTY-002.E1 /bin/sh fallback nonzero exit before input is vm_failed with sanitized notification" {
+    // @test(TRM-PTY-002.E1#6e26e5d4)
+    // @test(TRM-PTY-002.I4#f91e54ea)
+    const allocator = std.testing.allocator;
+    const fallback_codes = [_]u8{ 126, 1 };
+    for (fallback_codes) |code| {
+        var spawner = FakeSpawner{};
+        spawner.vm_exits[0] = .{ .code = 127 };
+        spawner.vm_exits[1] = .{ .code = code };
+        var manager = Manager.init(allocator, .{
+            .context = test_context,
+            .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        });
+        defer manager.deinit();
+        try manager.startAgent();
+        try manager.guestShortcut();
+
+        const first = manager.tick() orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .vm_fallback_started => {},
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 2), spawner.countKind(.vm));
+
+        const second = manager.tick() orelse return error.TestUnexpectedResult;
+        switch (second) {
+            .vm_failed => |info| try std.testing.expectEqual(code, info.code),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(!manager.hasVm());
+        try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+        try std.testing.expectEqual(@as(usize, 1), manager.notificationCount());
+        const notification = manager.latestNotification() orelse return error.TestUnexpectedResult;
+        const message = notification.message();
+        try std.testing.expect(std.mem.indexOf(u8, message, "VM console failed") != null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, message, 0x1B) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, message, 0x07) == null);
+    }
+}
+
+test "TRM-PTY-002.E1 notification captures tail of >256 output and strips OSC CSI C1 sentinels" {
+    // @test(TRM-PTY-002.E1#6e26e5d4)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    spawner.vm_exits[0] = .{ .code = 125 };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    const vm_handle = manager.vmHandle().?;
+    const tail_sequence = "\x1b]0;SECRET_OSC\x07\xC2\x9B31mTAIL_DIAG";
+    var payload: [400]u8 = @splat('P');
+    @memcpy(payload[300 .. 300 + tail_sequence.len], tail_sequence);
+    vm_handle.pushOutput(payload[0 .. 300 + tail_sequence.len]);
+
+    const event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (event) {
+        .vm_failed => |info| try std.testing.expectEqual(@as(u8, 125), info.code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 1), manager.notificationCount());
+    const notification = manager.latestNotification() orelse return error.TestUnexpectedResult;
+    const message = notification.message();
+    try std.testing.expect(std.mem.indexOf(u8, message, "TAIL_DIAG") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "SECRET_OSC") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, message, 0x1B) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, message, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "\xC2\x9B") == null);
+}
+
+test "TRM-PTY-001.I1 and TRM-PTY-002.I2 argv builders free partial allocations on OOM" {
+    // @test(TRM-PTY-001.I1#b33c773e)
+    // @test(TRM-PTY-002.I2#266b6802)
+    const Impl = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var agent = try buildAgentArgv(allocator, test_context);
+            defer agent.deinit();
+            var vm = try buildVmArgv(allocator, test_context, test_context.vm_shell);
+            defer vm.deinit();
+            try std.testing.expect(agent.slice().len > 0);
+            try std.testing.expect(vm.slice().len > 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "TRM-PTY-002.S1 guest shortcut preserves active overlay focus when spawning VM" {
+    // @test(TRM-PTY-002.S1#c110713d)
+    // @test(TRM-PTY-002.I5#f6796a8b)
+    const allocator = std.testing.allocator;
+    const modes = [_]Focus{ .menu, .dialog };
+    for (modes) |mode| {
+        var spawner = FakeSpawner{};
+        var manager = Manager.init(allocator, .{
+            .context = test_context,
+            .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        });
+        defer manager.deinit();
+        try manager.startAgent();
+        try manager.enterOverlay(mode);
+        try std.testing.expectEqual(mode, manager.currentFocus());
+        try manager.guestShortcut();
+        try std.testing.expect(manager.hasVm());
+        try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.vm));
+        try std.testing.expectEqual(mode, manager.currentFocus());
+        try std.testing.expectEqual(Focus.agent, manager.overlayReturnTarget());
+        manager.exitOverlay();
+        try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    }
 }
