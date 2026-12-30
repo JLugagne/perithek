@@ -736,21 +736,123 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
     try expectEqual(Focus.agent, v3.mode);
 
     const Runner = struct {
+        fn recordVisit(fm: FocusMachine, visits: *[5]usize) void {
+            if (fm.mode == .dialog and fm.dialog != null) {
+                visits[@backingInt(fm.dialog.?.layer)] += 1;
+            }
+        }
+
+        fn expectGlobalInvariants(snap: FocusMachine, fm: FocusMachine, is_vm_exit: bool) !void {
+            try expectEqual(fm.mode == .dialog, fm.dialog != null);
+            if (snap.exit_requested and !is_vm_exit) {
+                try expectSameState(snap, fm);
+            }
+            if (fm.exit_requested and !fm.session_ended) {
+                try expect(fm.exit_code != 0);
+                try expect(fm.mode == .dialog);
+            }
+        }
+
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
             _ = allocator;
             var fm = FocusMachine.init();
             const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
             const chars = [_]u8{ 'a', 'n', 's', 'f', 'r', 'q', 'x', 'z', '1' };
+            var visits: [5]usize = @splat(0);
+            recordVisit(fm, &visits);
 
+            // Guided coverage prefix with randomized dialog kind, return target, layer path and outcome
+            // so pushSubForm, pushConfirm, beginRecreation (from .root and .confirm without escape closing
+            // .root) and finishRecreation(.succeeded / .failed) are genuinely exercised every run:
+            if (rng.uintLessThan(u8, 2) == 0) {
+                try expectEqual(Decision.guest_to_vm, fm.handleKey(.{ .class = .guest_shortcut }));
+            }
+            try expectEqual(Decision.open_menu, fm.handleKey(.{ .class = .host_shortcut }));
+            const menu_chars = [_]u8{ 'a', 'n', 's', 'f' };
+            const dk_char = menu_chars[rng.uintLessThan(usize, menu_chars.len)];
+            try expectEqual(Decision.open_dialog, fm.handleKey(.{ .class = .char, .ch = dk_char }));
+            recordVisit(fm, &visits);
+
+            try fm.pushSubForm();
+            try expectEqual(DialogLayer.sub_form, fm.dialog.?.layer);
+            recordVisit(fm, &visits);
+
+            const pre_steps = rng.uintLessThan(u8, 3);
+            for (0..pre_steps) |_| {
+                const origin = origins[rng.uintLessThan(usize, origins.len)];
+                const s0 = fm;
+                try expect(fm.onBackgroundEvent(origin));
+                try expectSameState(s0, fm);
+                try expectEqual(Decision.pass_to_dialog, fm.handleKey(.{ .class = .other }));
+            }
+
+            try fm.pushConfirm();
+            try expectEqual(DialogLayer.confirm, fm.dialog.?.layer);
+            recordVisit(fm, &visits);
+
+            // Randomly start recreation directly from .confirm or from .root after escaping .confirm:
+            const from_confirm = rng.uintLessThan(u8, 2) == 0;
+            if (!from_confirm) {
+                try expectEqual(Decision.cancel_sublayer, fm.handleKey(.{ .class = .escape }));
+                try expectEqual(DialogLayer.root, fm.dialog.?.layer);
+            }
+            try fm.beginRecreation(.host_user_key);
+            try expectEqual(DialogLayer.recreating, fm.dialog.?.layer);
+            try expectEqual(PtyTarget.agent, fm.returnTarget());
+            recordVisit(fm, &visits);
+
+            const rec_snap = fm;
+            try expectEqual(Decision.ignore, fm.handleKey(.{ .class = .escape }));
+            try expectSameState(rec_snap, fm);
+
+            try fm.finishRecreation(.failed);
+            try expectEqual(DialogLayer.recovery_error, fm.dialog.?.layer);
+            recordVisit(fm, &visits);
+
+            const re_snap = fm;
+            try expectEqual(Decision.ignore, fm.handleKey(.{ .class = .escape }));
+            try expectSameState(re_snap, fm);
+            try expectEqual(Decision.retry_recreation, fm.handleKey(.{ .class = .char, .ch = 'r' }));
+            try expectEqual(DialogLayer.recreating, fm.dialog.?.layer);
+            recordVisit(fm, &visits);
+
+            try fm.finishRecreation(.succeeded);
+            try expectEqual(Focus.agent, fm.mode);
+            try expect(fm.dialog == null);
+
+            // Also exercise beginRecreation(.host_user_key) directly from a fresh .root dialog:
+            try expectEqual(Decision.open_menu, fm.handleKey(.{ .class = .host_shortcut }));
+            try expectEqual(Decision.open_dialog, fm.handleKey(.{ .class = .char, .ch = dk_char }));
+            try fm.beginRecreation(.host_user_key);
+            try expectEqual(DialogLayer.recreating, fm.dialog.?.layer);
+            recordVisit(fm, &visits);
+            const out2: RecreationOutcome = if (rng.uintLessThan(u8, 2) == 0) .succeeded else .failed;
+            try fm.finishRecreation(out2);
+            recordVisit(fm, &visits);
+            if (out2 == .failed) {
+                try expectEqual(DialogLayer.recovery_error, fm.dialog.?.layer);
+                try expectEqual(Decision.retry_recreation, fm.handleKey(.{ .class = .char, .ch = 'r' }));
+                try fm.finishRecreation(.succeeded);
+            }
+            try expectEqual(Focus.agent, fm.mode);
+            try expect(fm.dialog == null);
+
+            // All four non-root layers genuinely visited in this property run:
+            try expect(visits[@backingInt(DialogLayer.sub_form)] > 0);
+            try expect(visits[@backingInt(DialogLayer.confirm)] > 0);
+            try expect(visits[@backingInt(DialogLayer.recreating)] > 0);
+            try expect(visits[@backingInt(DialogLayer.recovery_error)] > 0);
+
+            // Unconstrained random walk across keys, layer pushes, recreation, close, VM exit and background:
             for (0..96) |_| {
                 const snap = fm;
-                const choice = rng.uintLessThan(u32, 20);
+                const choice = rng.uintLessThan(u32, 26);
                 switch (choice) {
                     0, 1 => _ = fm.handleKey(.{ .class = .host_shortcut }),
                     2, 3 => _ = fm.handleKey(.{ .class = .guest_shortcut }),
                     4, 5, 6 => {
                         const d = fm.handleKey(.{ .class = .escape });
-                        if (snap.mode == .dialog and snap.dialog != null) {
+                        if (snap.mode == .dialog and snap.dialog != null and !snap.exit_requested and !snap.session_ended) {
                             switch (snap.dialog.?.layer) {
                                 .recreating, .recovery_error => {
                                     try expectEqual(Decision.ignore, d);
@@ -790,42 +892,48 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
                             try expectEqual(Focus.agent, fm.mode);
                         }
                     },
-                    13...16 => {
+                    13...14 => {
                         const origin = origins[rng.uintLessThan(usize, origins.len)];
                         try expect(fm.onBackgroundEvent(origin));
                         try expectSameState(snap, fm);
                     },
+                    15 => {
+                        fm.pushSubForm() catch |err| try expect(err == error.InvalidOverlayFocus);
+                    },
+                    16 => {
+                        fm.pushConfirm() catch |err| try expect(err == error.InvalidOverlayFocus);
+                    },
                     17 => {
-                        if (fm.mode == .dialog and fm.dialog != null and fm.dialog.?.layer != .recreating) {
-                            _ = fm.handleKey(.{ .class = .escape });
-                            if (fm.mode == .dialog and fm.dialog.?.layer == .root) {
-                                fm.beginRecreation(.host_user_key) catch {};
-                            }
-                        }
+                        // Direct beginRecreation from current layer (never escape .root beforehand):
+                        fm.beginRecreation(.host_user_key) catch |err| try expect(err == error.InvalidOverlayFocus);
                     },
                     18 => {
-                        if (fm.mode == .dialog and fm.dialog != null and fm.dialog.?.layer == .recreating) {
-                            const outcome: RecreationOutcome = if (rng.uintLessThan(u8, 2) == 0) .succeeded else .failed;
-                            fm.finishRecreation(outcome) catch {};
-                        }
+                        const origin = origins[rng.uintLessThan(usize, origins.len)];
+                        fm.beginRecreation(origin) catch |err| try expect(err == error.ExplicitHostUserActionRequired);
+                    },
+                    19 => {
+                        const outcome: RecreationOutcome = if (rng.uintLessThan(u8, 2) == 0) .succeeded else .failed;
+                        fm.finishRecreation(outcome) catch |err| try expect(err == error.InvalidOverlayFocus);
+                    },
+                    20 => {
+                        fm.closeDialog() catch |err| try expect(err == error.InvalidOverlayFocus);
                     },
                     else => {
-                        if (fm.mode == .dialog and fm.dialog != null and fm.dialog.?.layer == .sub_form) {
-                            _ = fm.pushConfirm() catch {};
-                        }
+                        const origin = origins[rng.uintLessThan(usize, origins.len)];
+                        try expect(fm.onBackgroundEvent(origin));
+                        try expectSameState(snap, fm);
                     },
                 }
 
-                // Global structural invariants after EVERY step:
-                try expectEqual(fm.mode == .dialog, fm.dialog != null);
-                if (snap.exit_requested) {
-                    try expectSameState(snap, fm);
-                }
-                if (fm.exit_requested and !fm.session_ended) {
-                    try expect(fm.exit_code != 0);
-                    try expect(fm.mode == .dialog);
-                }
+                recordVisit(fm, &visits);
+                if (choice == 12) try expectEqual(snap.exit_requested, fm.exit_requested);
+                try expectGlobalInvariants(snap, fm, choice == 12);
             }
+
+            try expect(visits[@backingInt(DialogLayer.sub_form)] > 0);
+            try expect(visits[@backingInt(DialogLayer.confirm)] > 0);
+            try expect(visits[@backingInt(DialogLayer.recreating)] > 0);
+            try expect(visits[@backingInt(DialogLayer.recovery_error)] > 0);
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
