@@ -57,38 +57,27 @@ if [[ -f install.sh ]]; then
 fi
 
 # 4. Detect non-leak-checked allocators inside Zig test blocks (TDR-0004, SEC-MEM-001)
-python3 - <<'PY' || fail=1
-import glob, re, sys
-
-bad = []
-files = sorted(glob.glob("src/**/*.zig", recursive=True) + glob.glob("tests/**/*.zig", recursive=True))
-for path in files:
-    text = open(path, encoding="utf-8").read()
-    # Scan from each `test "..." {` block onward heuristically by brace depth
-    for m in re.finditer(r'(?m)^test\b[^{]*\{', text):
-        start = m.end()
-        depth = 1
-        i = start
-        while i < len(text) and depth > 0:
-            ch = text[i]
-            if ch == '{':
-                depth += 1
-            elif ch == '}':
-                depth -= 1
-            i += 1
-        block = text[start:i]
-        for forbidden in ("std.heap.page_allocator", "std.heap.c_allocator", "std.heap.GeneralPurposeAllocator"):
-            if forbidden in block:
-                line_no = text[:m.start()].count("\n") + 1
-                bad.append(f"{path}:{line_no}: test block uses {forbidden} instead of std.testing.allocator")
-
-if bad:
-    sys.stderr.write("LINT FAIL: non-leak-checked allocator in test block (TDR-0004 / SEC-MEM-001):\n")
-    for b in bad:
-        sys.stderr.write("  " + b + "\n")
-    sys.exit(1)
-print("LINT OK:   All Zig test blocks avoid non-leak-checked allocators")
-PY
+#    Uses pure POSIX awk so it runs identically inside minimal sbx sandboxes without python3.
+alloc_bad="$(find src tests -type f -name '*.zig' | sort | while IFS= read -r zfile; do
+  awk -v f="${zfile}" '
+    /^test([[:space:]]|"|\{)/ && /\{/ { in_test=1; depth=0; start_line=NR }
+    in_test {
+      line=$0
+      if (line ~ /std\.heap\.(page_allocator|c_allocator|GeneralPurposeAllocator)/) {
+        printf "%s:%d: test block uses non-leak-checked allocator instead of std.testing.allocator\n", f, NR
+      }
+      n1 = gsub(/\{/, "{", line)
+      n2 = gsub(/\}/, "}", line)
+      depth += (n1 - n2)
+      if (depth <= 0) { in_test=0; depth=0 }
+    }
+  ' "${zfile}"
+done)"
+if [[ -n "${alloc_bad}" ]]; then
+  err "Non-leak-checked allocator in test block (TDR-0004 / SEC-MEM-001):"$'\n'"${alloc_bad}"
+else
+  ok "All Zig test blocks avoid non-leak-checked allocators"
+fi
 
 # 5. Zig formatting check (via scripts/zig-run.sh unless explicitly skipped for offline host check)
 if [[ "${SKIP_ZIG_FMT}" -eq 0 ]]; then

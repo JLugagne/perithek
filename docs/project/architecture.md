@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:d87695266f671281ae8d98a0126ac993c3d4f3eb4f619394f78af0c05769c154
+code_hash: sha256:c17e52469f19b066d8e130b63b4e6fe1570ff9a137d22d5821e6b12fe1ae964e
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -19,8 +19,8 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
 | `security` | `src/security/mod.zig` | none | `SEC-INP-001`, `SEC-DSP-001`, `SEC-MEM-001`, `SEC-AUT-001` |
 | `config` | `src/config/mod.zig` | `security` | `CFG-HST-001` |
 | `sandbox` | `src/sandbox/mod.zig` | `security`, `config` | `SBX-NAM-001`, `SBX-BCK-001`, `SBX-EVT-001` |
-| `terminal` | `src/terminal/mod.zig` | `security`, `config`, `sandbox` | `TRM-PTY-001..002`, `TRM-RND-001`, `TRM-CLI-001..002` |
-| `tui` | `src/tui/mod.zig` | `security`, `config`, `sandbox`, `terminal` | `TUI-NAV-001..002`, `TUI-BAR-001`, `TUI-OSC-001` |
+| `terminal` | `src/terminal/mod.zig` | `security`, `config`, `sandbox` (+ `ghostty-vt`, `vaxis`, libc) | `TRM-PTY-001..002`, `TRM-RND-001`, `TRM-CLI-001..002` |
+| `tui` | `src/tui/mod.zig` | `security`, `config`, `sandbox`, `terminal` (+ `vaxis`) | `TUI-NAV-001..002`, `TUI-BAR-001`, `TUI-OSC-001` |
 | `folders` | `src/folders/mod.zig` | `security`, `config`, `sandbox`, `terminal`, `tui` | `FLD-STR-001`, `FLD-TPL-001`, `FLD-REC-001` |
 | `network` | `src/network/mod.zig` | `security`, `config`, `sandbox`, `tui` | `NET-APR-001`, `NET-NTF-001`, `NET-POL-001` |
 | `secrets` | `src/secrets/mod.zig` | `security`, `sandbox`, `folders`, `tui` | `CRT-MGT-001` |
@@ -41,10 +41,18 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/sandbox/cli_adapter.zig` — `CliSbxBackend` direct-argv adapter with pluggable `Runner` and secret stdin support.
   - `src/sandbox/fake_backend.zig` — `FakeSbxBackend` fixture-backed in-memory test double recording calls and arguments.
   - `src/sandbox/json_parsers.zig` — strict parsers for `ls`, `policy log`, `policy ls`, `approval ls`, `secret ls`, and NDJSON event lines.
+- `terminal` (`src/terminal/mod.zig`, links libc, imports `ghostty-vt` and `vaxis`):
+  - `src/terminal/pty.zig` — `PtyHandle` POSIX PTY spawn/resize/reap/terminate, fake test handles, output queue, and reply buffer.
+  - `src/terminal/manager.zig` — `Manager` lifecycle for agent/VM PTYs, `Spawner`/`HostTerminal`/`Hooks` seams, focus/overlay/scroll state, and direct-argv builders.
+  - `src/terminal/vt.zig` — `VtState` wrapping `ghostty-vt` (`Terminal`, `TerminalStream`, `RenderState`) with scrollback, sync-output hold, paste/mouse encoding, and reply sink.
+  - `src/terminal/viewport.zig` — `Viewport` rendering `VtState` into a `vaxis` `Screen`/`Window` with minimum-size pause guard and reserved status row.
+  - `src/terminal/shell_init.zig` — `bash`/`zsh`/`fish` shell init (optional wrappers) and completion script generators.
+  - `src/terminal/cli.zig` — CLI parser, `--folder` mount resolution, `EnvStore` vtable seam (`defaultEnvStore`; YAML store plugged in S-04), `TerminalSession` raw/alt-screen/OSC-2 guard, `SignalGuard`, `runCli`, and `runFromInit`.
 
 ## Composition Root & Integration Tests
 
-- `src/main.zig` is the sole composition root wiring all 8 domain modules into the `perithek` executable.
+- `src/main.zig` is the sole composition root wiring all 8 domain modules into `perithek`; `main(init: std.process.Init) u8` delegates CLI dispatch (`TRM-IN-001`, `TRM-IN-002`) to `terminal.cli.runFromInit`.
+- `build.zig` and `build.zig.zon` pin external dependencies `ghostty` (`vt-1.1.0`, exposing `ghostty-vt` and `uucode`) and `vaxis` (`v0.6.0`, configured with `external_uucode` to share Ghostty's `uucode` instance).
 - `tests/integration.zig` wires cross-domain integration tests across all 7 `tropis` ingress points.
 - `testdata/sbx/help/` stores read-only captured `sbx` CLI help fixtures and `testdata/sbx/json/` stores `sbx` JSON and negative parser fixtures backing `ADR-0002`, `SBX-BCK-001`, and `SBX-EVT-001`.
 
