@@ -2,9 +2,9 @@ id: TRM-PTY-001
 domain: terminal
 title: Agent PTY lifecycle and replaceable restart
 status: validated
-rev: 2
+rev: 3
 validated_hash: 176970bc
-glossary_hash: 90cac699
+glossary_hash: a6b4492f
 statement: |
   Perithek must run the agent inside a POSIX pseudo-terminal created with openpty or forkpty and monitored by an OS thread.
   The agent PTY must support clean PTY replacement so perithek detaches, terminates, and relaunches the agent without an exit of perithek.

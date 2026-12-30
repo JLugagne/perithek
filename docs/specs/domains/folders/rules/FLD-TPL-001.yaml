@@ -2,8 +2,8 @@ id: FLD-TPL-001
 domain: folders
 title: Template discovery, startup selection dialog, and deep-merge override
 status: validated
-rev: 3
-validated_hash: e04ce4e6
+rev: 4
+validated_hash: a3066c1d
 glossary_hash: 2803bfa5
 statement: |
   When perithek starts in a project directory with no local sbxenv file, perithek must display a startup template selection dialog.
@@ -19,7 +19,7 @@ invariants:
   - id: FLD-TPL-001.I2
     text: Discovery lists regular *.yaml and *.yml files (and symlinks to regular files) in the templates directory whose filenames pass FLD-TPL-001.I8. Results sort by name, followed by ~/.sbxenv.yaml (when present) and minimal blank.
   - id: FLD-TPL-001.I3
-    text: In the startup dialog, Up/Down or j/k moves selection, Tab toggles override or copy mode, a toggles the agent (claude or opencode) when the CLI omitted an agent and the highlighted source omits agent, Enter confirms, and Esc cancels.
+    text: In the startup dialog, Up/Down or j/k moves selection, Tab toggles override or copy mode, a edits or cycles the agent name when the CLI omitted --agent and the highlighted source omits agent, Enter confirms, and Esc cancels.
   - id: FLD-TPL-001.I4
     text: Override mode applies only to an sbxenv template from the templates directory; ~/.sbxenv.yaml and minimal blank use standalone copy or creation mode.
   - id: FLD-TPL-001.I5
@@ -35,11 +35,11 @@ invariants:
 scenarios:
   - id: FLD-TPL-001.S1
     given: Project directory /work/api has no local sbxenv file and the templates directory contains zig.yaml.
-    when: The host-user starts perithek run claude, selects zig.yaml in override mode, and presses Enter.
+    when: The host-user starts perithek run --agent claude, selects zig.yaml in override mode, and presses Enter.
     then: 'Perithek writes ./sbxenv.yaml with "# perithek-template: zig.yaml" atomically and runs sbx env run <templates_dir>/zig.yaml ./sbxenv.yaml.'
   - id: FLD-TPL-001.S2
     given: Project directory /work/api has no local sbxenv file and ~/.sbxenv.yaml exists.
-    when: The host-user starts perithek run, selects ~/.sbxenv.yaml (and chooses agent if omitted), and presses Enter.
+    when: The host-user starts perithek run, selects ~/.sbxenv.yaml (and sets an agent name if omitted), and presses Enter.
     then: Perithek copies ~/.sbxenv.yaml into standalone ./sbxenv.yaml with schemaVersion "1", name, resolved agent, and writableEnvFiles false, then runs sbx env run ./sbxenv.yaml.
   - id: FLD-TPL-001.S3
     given: 'Project directory /work/api has a local sbxenv file with "# perithek-template: zig.yaml".'

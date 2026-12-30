@@ -2,9 +2,9 @@ id: TRM-RND-001
 domain: terminal
 title: Headless VT emulation and TUI viewport display
 status: validated
-rev: 2
+rev: 3
 validated_hash: 75a59858
-glossary_hash: 7f8eba88
+glossary_hash: e5ac837d
 statement: |
   Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the active PTY viewport through libvaxis.
   The viewport must support truecolor, mouse events, bracketed paste, synchronized output, and resize geometry that reserves one row for the status bar.

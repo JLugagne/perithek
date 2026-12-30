@@ -2,9 +2,9 @@ id: TRM-PTY-002
 domain: terminal
 title: Lazy VM console PTY with shell fallback and context preservation
 status: validated
-rev: 2
+rev: 3
 validated_hash: c00c4f5d
-glossary_hash: 657f9e97
+glossary_hash: 1f543bc3
 statement: |
   Perithek must start the VM console PTY lazily only when the host-user presses the guest shortcut for the first time.
   The VM console PTY must execute sbx env exec -it with fallback to /bin/sh on exit code 127, and preserve both PTY contexts.

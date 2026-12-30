@@ -1,6 +1,6 @@
 id: TRM-IN-001
 kind: cli
-operation: "perithek run [claude|opencode] [--name <name>] [folder...] [-- <agent_args...>]"
+operation: "perithek run [-a|--agent <agent>] [--name <name>] [folder...] [-- <agent_args...>]"
 actor: host-user
 rules:
   - TRM-CLI-001
