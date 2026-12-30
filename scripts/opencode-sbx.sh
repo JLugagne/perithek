@@ -12,7 +12,7 @@
 #
 # Environment variables:
 #   PERITHEK_SBX_NAME        Sandbox name (default: opencode-perithek)
-#   PERITHEK_OPENCODE_MODEL  Model spec (default: opencode/deepseek-v4.1-flash-free#high)
+#   PERITHEK_OPENCODE_MODEL  Model spec (default: opencode-go/deepseek-v4.1-flash#high)
 #   PERITHEK_CACHE_DIR       Shared host cache root (default: ${XDG_CACHE_HOME:-$HOME/.cache}/perithek)
 set -euo pipefail
 
@@ -21,7 +21,7 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 ZIG_VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/.zig-version")"
 
 SBX_NAME="${PERITHEK_SBX_NAME:-opencode-perithek}"
-MODEL="${PERITHEK_OPENCODE_MODEL:-opencode/deepseek-v4.1-flash-free#high}"
+MODEL="${PERITHEK_OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash#high}"
 CACHE_ROOT="${PERITHEK_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/perithek}"
 TOOLCHAIN_DIR="${CACHE_ROOT}/toolchain/zig-${ZIG_VERSION}"
 TOOLS_DIR="${CACHE_ROOT}/tools"
