@@ -409,8 +409,8 @@ pub const CliSbxBackend = struct {
             .buffer = &.{},
         };
         defer {
-            child.kill(self.io);
             if (drain_future) |*future| _ = future.cancel(self.io);
+            child.kill(self.io);
             if (stderr_buffer) |bytes| allocator.free(bytes);
         }
 
@@ -442,6 +442,7 @@ pub const CliSbxBackend = struct {
 
         if (drain_future) |*future| {
             future.await(self.io);
+            drain_future = null;
         } else {
             StderrDrain.run(&drain);
         }
@@ -1494,7 +1495,7 @@ test "SBX-BCK-001.E2 malformed and missing-field CLI output maps to structured p
         }
     };
     var collector = MalformedCollector{};
-    capture.response_stdout = "not-json\n{\"id\":\"evt-1\",\"type\":\"network.blocked\",\"sandbox\":\"claude-demo\"}\n";
+    capture.response_stdout = "not-json\n{\"id\":\"evt-1\",\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\"}\n";
     switch (sx.streamEvents(allocator, .{ .ctx = &collector, .on_event = MalformedCollector.onEvent, .on_malformed = MalformedCollector.onMalformed })) {
         .ok => {},
         .err => return error.TestUnexpectedResult,
@@ -1657,4 +1658,11 @@ test "SBX-BCK-001.I8 live streamEvents drains stderr, caps it, skips blank lines
     }
     try std.testing.expectEqual(@as(usize, 2), collector.valid);
     try std.testing.expectEqual(@as(usize, 1), collector.malformed);
+
+    const long_line_script = "#!/usr/bin/perl\n$| = 1; print \"x\" x 70000; sleep 5;\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "emit_events.pl", .data = long_line_script });
+    switch (live.asBackend().streamEvents(allocator, .{ .ctx = &collector, .on_event = Collector.onEvent })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |err| try std.testing.expectEqual(backend.ErrorKind.io_failed, err.kind),
+    }
 }
