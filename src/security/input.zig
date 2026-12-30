@@ -1,0 +1,535 @@
+const std = @import("std");
+
+/// @implements(SEC-INP-001.E1#628b3324)
+pub const ValidationError = error{
+    Empty,
+    InitialHyphen,
+    ControlCharacter,
+    Whitespace,
+    InvalidHostname,
+    InvalidServiceName,
+    InvalidSandboxName,
+    InvalidHostPath,
+    InvalidExecutable,
+    InvalidTargetPath,
+    InvalidDaemonIdentifier,
+    ShellWrapperForbidden,
+};
+
+fn checkCommon(value: []const u8) ValidationError!void {
+    if (value.len == 0) return error.Empty;
+    if (value[0] == '-') return error.InitialHyphen;
+
+    var i: usize = 0;
+    while (i < value.len) {
+        const b = value[i];
+        if (b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C) {
+            return error.Whitespace;
+        }
+        if (b < 0x80) {
+            if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > value.len) {
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(value[i .. i + seq_len]) catch {
+            i += 1;
+            continue;
+        };
+        if (cp >= 0x80 and cp <= 0x9F) return error.ControlCharacter;
+        i += seq_len;
+    }
+}
+
+fn scanPathControls(value: []const u8) ValidationError!void {
+    if (value.len == 0) return error.Empty;
+    if (value[0] == '-') return error.InitialHyphen;
+    var i: usize = 0;
+    while (i < value.len) {
+        const b = value[i];
+        if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
+        if (b == 0xC2 and i + 1 < value.len) {
+            const next = value[i + 1];
+            if (next >= 0x80 and next <= 0x9F) return error.ControlCharacter;
+        }
+        i += 1;
+    }
+}
+
+fn parsePortDigits(port: []const u8) ValidationError!void {
+    if (port.len == 0) return error.InvalidHostname;
+    for (port) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidHostname;
+    }
+    const n = std.fmt.parseInt(u16, port, 10) catch return error.InvalidHostname;
+    if (n == 0) return error.InvalidHostname;
+}
+
+fn isValidIpv4(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var parts: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '.');
+    while (it.next()) |part| {
+        if (part.len == 0 or part.len > 3) return false;
+        for (part) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+        }
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+        parts += 1;
+    }
+    return parts == 4;
+}
+
+fn isValidIpv6(s: []const u8) bool {
+    if (s.len == 0) return false;
+    _ = std.Io.net.IpAddress.parseIp6(s, 0) catch return false;
+    return true;
+}
+
+fn isValidDomainLabel(label: []const u8) bool {
+    if (label.len == 0) return false;
+    if (label[0] == '-' or label[label.len - 1] == '-') return false;
+
+    var i: usize = 0;
+    while (i < label.len) {
+        const c = label[i];
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '*' or c == '?') {
+            i += 1;
+            continue;
+        }
+        if (c == '[') {
+            const close_rel = std.mem.indexOfScalar(u8, label[i + 1 ..], ']') orelse return false;
+            const content = label[i + 1 .. i + 1 + close_rel];
+            if (content.len == 0) return false;
+            if (content[0] == '!' and content.len == 1) return false;
+            if (std.mem.indexOfAny(u8, content, "[\\]") != null) return false;
+            for (content) |ch| {
+                if (ch < 0x21 or ch > 0x7E) return false;
+            }
+            i = i + 1 + close_rel + 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn isValidDomainPattern(host: []const u8) bool {
+    if (host.len == 0) return false;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, host, '.');
+    while (it.next()) |label| {
+        if (!isValidDomainLabel(label)) return false;
+        count += 1;
+    }
+    return count > 0;
+}
+
+/// @implements(SEC-INP-001#30d3f993)
+/// @implements(SEC-INP-001.I1#9f462d61)
+/// @implements(SEC-INP-001.I3#6d201aba)
+/// @implements(SEC-INP-001.S1#7234f6f0)
+/// @implements(SEC-INP-001.S2#219b51fb)
+pub fn validateHostname(value: []const u8) ValidationError!void {
+    try checkCommon(value);
+
+    if (std.mem.indexOfAny(u8, value, ",\\") != null) return error.InvalidHostname;
+    for (value) |b| {
+        if (b < 0x21 or b > 0x7E) return error.InvalidHostname;
+    }
+    if (std.mem.eql(u8, value, "*")) return error.InvalidHostname;
+
+    // CIDR prefix: IPv4 (/0..32) or IPv6 (/0..128), no port suffix.
+    if (std.mem.indexOfScalar(u8, value, '/')) |slash| {
+        if (std.mem.indexOfScalar(u8, value[slash + 1 ..], '/') != null) return error.InvalidHostname;
+        const addr = value[0..slash];
+        const prefix = value[slash + 1 ..];
+        if (prefix.len == 0) return error.InvalidHostname;
+        for (prefix) |c| {
+            if (!std.ascii.isDigit(c)) return error.InvalidHostname;
+        }
+        const bits = std.fmt.parseInt(u16, prefix, 10) catch return error.InvalidHostname;
+        if (addr.len == 0) return error.InvalidHostname;
+
+        if (addr[0] == '[') {
+            if (addr.len < 3 or addr[addr.len - 1] != ']') return error.InvalidHostname;
+            if (!isValidIpv6(addr[1 .. addr.len - 1])) return error.InvalidHostname;
+            if (bits > 128) return error.InvalidHostname;
+            return;
+        }
+        if (std.mem.indexOfScalar(u8, addr, ':') != null) {
+            if (!isValidIpv6(addr)) return error.InvalidHostname;
+            if (bits > 128) return error.InvalidHostname;
+            return;
+        }
+        if (!isValidIpv4(addr)) return error.InvalidHostname;
+        if (bits > 32) return error.InvalidHostname;
+        return;
+    }
+
+    // Bracketed IPv6 literal with mandatory port: [addr]:port.
+    if (value[0] == '[') {
+        if (std.mem.indexOfScalar(u8, value, ']')) |close| {
+            if (close + 1 < value.len and value[close + 1] == ':') {
+                const inner = value[1..close];
+                if (!isValidIpv6(inner)) return error.InvalidHostname;
+                try parsePortDigits(value[close + 2 ..]);
+                return;
+            }
+        }
+    }
+
+    // Optional :port suffix. More than one colon is a bare IPv6 address.
+    var host = value;
+    if (std.mem.lastIndexOfScalar(u8, value, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, value[0..colon], ':') != null) return error.InvalidHostname;
+        host = value[0..colon];
+        try parsePortDigits(value[colon + 1 ..]);
+    }
+    if (host.len == 0) return error.InvalidHostname;
+    if (std.mem.eql(u8, host, "*")) return error.InvalidHostname;
+    if (isValidIpv4(host)) return;
+    if (!isValidDomainPattern(host)) return error.InvalidHostname;
+}
+
+/// @implements(SEC-INP-001.I1#9f462d61)
+/// @implements(SEC-INP-001.I4#af463fd3)
+pub fn validateServiceName(value: []const u8) ValidationError!void {
+    try checkCommon(value);
+    for (value) |c| {
+        if (std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-' or c == '_') continue;
+        return error.InvalidServiceName;
+    }
+}
+
+/// @implements(SEC-INP-001.I1#9f462d61)
+pub fn validateSandboxName(value: []const u8) ValidationError!void {
+    try checkCommon(value);
+    for (value) |c| {
+        if (c < 0x21 or c > 0x7E) return error.InvalidSandboxName;
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.') continue;
+        return error.InvalidSandboxName;
+    }
+}
+
+/// @implements(SEC-INP-001.I5#b3a602aa)
+pub fn validateHostPath(value: []const u8) ValidationError!void {
+    try scanPathControls(value);
+}
+
+/// @implements(SEC-INP-001.I5#b3a602aa)
+pub fn validateCliFolderMountHostPath(value: []const u8) ValidationError!void {
+    try scanPathControls(value);
+    if (std.mem.indexOfScalar(u8, value, ':') != null) return error.InvalidHostPath;
+}
+
+/// @implements(SEC-INP-001.I2#ab91e2ed)
+/// @implements(SEC-INP-001.I5#b3a602aa)
+pub fn validateExecutable(value: []const u8) ValidationError!void {
+    try scanPathControls(value);
+    if (invokeProgramIsShell(value)) return error.ShellWrapperForbidden;
+}
+
+/// @implements(SEC-INP-001.I6#77e9aaee)
+/// @implements(SEC-INP-001.S3#908c0c78)
+pub fn validateContainerTargetPath(value: []const u8) ValidationError!void {
+    if (value.len == 0) return error.Empty;
+    if (value[0] == '-') return error.InitialHyphen;
+    if (value[0] != '/') return error.InvalidTargetPath;
+    try scanPathControls(value);
+    if (std.mem.indexOfScalar(u8, value, ':') != null) return error.InvalidTargetPath;
+
+    var it = std.mem.splitScalar(u8, value, '/');
+    while (it.next()) |segment| {
+        if (std.mem.eql(u8, segment, "..")) return error.InvalidTargetPath;
+    }
+}
+
+/// @implements(SEC-INP-001.I7#22997d4f)
+pub fn validateDaemonIdentifier(value: []const u8) ValidationError!void {
+    if (value.len == 0) return error.Empty;
+    if (value[0] == '-') return error.InitialHyphen;
+    for (value) |c| {
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C) {
+            return error.Whitespace;
+        }
+        if (c < 0x21 or c == 0x7F) return error.ControlCharacter;
+        if (c > 0x7E) return error.InvalidDaemonIdentifier;
+    }
+}
+
+/// @implements(SEC-INP-001.I7#22997d4f)
+pub fn validateApprovalId(value: []const u8) ValidationError!void {
+    return validateDaemonIdentifier(value);
+}
+
+/// @implements(SEC-INP-001.I7#22997d4f)
+pub fn validateOptionId(value: []const u8) ValidationError!void {
+    return validateDaemonIdentifier(value);
+}
+
+/// @implements(SEC-INP-001.I7#22997d4f)
+pub fn validatePolicyRuleId(value: []const u8) ValidationError!void {
+    return validateDaemonIdentifier(value);
+}
+
+/// @implements(SEC-INP-001.I2#ab91e2ed)
+pub fn invokeProgramIsShell(program: []const u8) bool {
+    const base = std.fs.path.basename(program);
+    const shells = [_][]const u8{
+        "sh",         "bash",           "dash", "zsh",      "ksh", "mksh",
+        "ash",        "csh",            "tcsh", "fish",     "cmd", "cmd.exe",
+        "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    };
+    for (shells) |shell| {
+        if (std.ascii.eqlIgnoreCase(base, shell)) return true;
+    }
+    return false;
+}
+
+/// @implements(SEC-INP-001.I2#ab91e2ed)
+/// @implements(SEC-INP-001.S1#7234f6f0)
+pub fn validateDirectArgv(program: []const u8, args: []const []const u8) ValidationError!void {
+    try validateExecutable(program);
+    for (args) |arg| {
+        for (arg) |b| {
+            if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
+        }
+    }
+}
+
+fn hasAsciiControl(value: []const u8) bool {
+    for (value) |b| {
+        if (b <= 0x1F or b == 0x7F) return true;
+    }
+    return false;
+}
+
+test "SEC-INP-001.I1 rejects empty, initial hyphen, control and whitespace values" {
+    // @test(SEC-INP-001.I1#9f462d61)
+    try std.testing.expectError(error.Empty, validateHostname(""));
+    try std.testing.expectError(error.Empty, validateServiceName(""));
+    try std.testing.expectError(error.Empty, validateSandboxName(""));
+    try std.testing.expectError(error.InitialHyphen, validateHostname("-bad"));
+    try std.testing.expectError(error.InitialHyphen, validateServiceName("-bad"));
+    try std.testing.expectError(error.InitialHyphen, validateSandboxName("-bad"));
+    try std.testing.expectError(error.ControlCharacter, validateHostname("bad\x1bhost"));
+    try std.testing.expectError(error.ControlCharacter, validateServiceName("bad\x00svc"));
+    try std.testing.expectError(error.ControlCharacter, validateSandboxName("bad\x7fsbx"));
+    try std.testing.expectError(error.Whitespace, validateHostname("bad host"));
+    try std.testing.expectError(error.Whitespace, validateServiceName("bad\tsvc"));
+    try std.testing.expectError(error.Whitespace, validateSandboxName("bad\nsbx"));
+
+    try validateHostname("api.example.com");
+    try validateServiceName("svc-name_01");
+    try validateSandboxName("my-sandbox_01");
+
+    const testutil = @import("testutil");
+    const Runner = struct {
+        fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
+            const sample = try testutil.randomAdversarialString(allocator, rng, 4);
+            defer allocator.free(sample);
+            const forbidden = sample.len == 0 or sample[0] == '-' or
+                std.mem.indexOfAny(u8, sample, " \t\r\n") != null or hasAsciiControl(sample);
+            if (!forbidden) return;
+            const host_ok = if (validateHostname(sample)) |_| true else |_| false;
+            const svc_ok = if (validateServiceName(sample)) |_| true else |_| false;
+            const sbx_ok = if (validateSandboxName(sample)) |_| true else |_| false;
+            try std.testing.expect(!host_ok and !svc_ok and !sbx_ok);
+        }
+    };
+    try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "SEC-INP-001.I2 uses direct argv and rejects shell wrappers" {
+    // @test(SEC-INP-001.I2#ab91e2ed)
+    const shell_path = "/bin" ++ "/sh";
+    try std.testing.expect(invokeProgramIsShell(shell_path));
+    try std.testing.expect(invokeProgramIsShell("bash"));
+    try std.testing.expect(!invokeProgramIsShell("sbx"));
+    try std.testing.expectError(error.ShellWrapperForbidden, validateExecutable(shell_path));
+    try validateExecutable("sbx");
+    const argv = [_][]const u8{ "sbx", "network", "allow", "api.example.com" };
+    try validateDirectArgv("sbx", &argv);
+    try std.testing.expectError(error.ShellWrapperForbidden, validateDirectArgv("bash", &argv));
+}
+
+test "SEC-INP-001.I3 hostname validation accepts patterns, IPs, ports and CIDRs" {
+    // @test(SEC-INP-001.I3#6d201aba)
+    const valid = [_][]const u8{
+        "api.example.com",
+        "sub-1.example.com",
+        "*.example.com",
+        "**.example.com",
+        "**",
+        "?",
+        "[a-z].example.com",
+        "[!x].example.com",
+        "192.168.1.1",
+        "192.168.1.1:8080",
+        "api.example.com:443",
+        "[2001:db8::1]:443",
+        "10.0.0.0/8",
+        "192.168.1.1/32",
+        "2001:db8::/32",
+    };
+    for (valid) |value| {
+        validateHostname(value) catch |err| {
+            std.debug.print("expected valid hostname: {s} ({s})\n", .{ value, @errorName(err) });
+            return err;
+        };
+    }
+
+    const invalid = [_][]const u8{
+        "",
+        "--all",
+        "-f",
+        "a,b",
+        "a\\b",
+        "*",
+        "2001:db8::1",
+        "api..example.com",
+        ".example.com",
+        "example.com.",
+        "api example.com",
+        "api\x07.example.com",
+        "[!]",
+        "[]",
+        "10.0.0.0/33",
+        "192.168.1.1/8:80",
+        "2001:db8::/129",
+        "api.example.com:0",
+        "api.example.com:65536",
+        "api.example.com:abc",
+    };
+    for (invalid) |value| {
+        const ok = if (validateHostname(value)) |_| true else |_| false;
+        if (ok) std.debug.print("expected invalid hostname: {s}\n", .{value});
+        try std.testing.expect(!ok);
+    }
+}
+
+test "SEC-INP-001.I4 service names are lowercase alnum hyphen underscore" {
+    // @test(SEC-INP-001.I4#af463fd3)
+    try validateServiceName("svc");
+    try validateServiceName("my-service_01");
+    try validateServiceName("a1");
+    const invalid = [_][]const u8{
+        "",
+        "-svc",
+        "Svc",
+        "svc.name",
+        "svc name",
+        "svc/name",
+        "svc:1",
+        "svc\x00",
+    };
+    for (invalid) |value| {
+        const ok = if (validateServiceName(value)) |_| true else |_| false;
+        try std.testing.expect(!ok);
+    }
+}
+
+test "SEC-INP-001.I5 host path, folder mount and executable validation" {
+    // @test(SEC-INP-001.I5#b3a602aa)
+    try validateHostPath("/home/user/project");
+    try validateHostPath("relative/path");
+    try validateCliFolderMountHostPath("/home/user/project");
+    try validateExecutable("/usr/bin/sbx");
+    try validateExecutable("sbx");
+
+    try std.testing.expectError(error.Empty, validateHostPath(""));
+    try std.testing.expectError(error.Empty, validateExecutable(""));
+    try std.testing.expectError(error.InitialHyphen, validateHostPath("-rf"));
+    try std.testing.expectError(error.InitialHyphen, validateExecutable("-sh"));
+    try std.testing.expectError(error.ControlCharacter, validateHostPath("a\x00b"));
+    try std.testing.expectError(error.ControlCharacter, validateHostPath("a\x1bb"));
+    try std.testing.expectError(error.InvalidHostPath, validateCliFolderMountHostPath("/a:b"));
+    try std.testing.expectError(error.InvalidHostPath, validateCliFolderMountHostPath("/host:/target"));
+    try std.testing.expectError(error.ShellWrapperForbidden, validateExecutable("sh"));
+}
+
+test "SEC-INP-001.I6 container target path rejects traversal and colons" {
+    // @test(SEC-INP-001.I6#77e9aaee)
+    try validateContainerTargetPath("/workspace");
+    try validateContainerTargetPath("/");
+    try validateContainerTargetPath("/var/lib/app");
+
+    const invalid = [_][]const u8{
+        "",
+        "relative/path",
+        "/workspace/../etc",
+        "/..",
+        "/a/..",
+        "/a:b",
+        "/a\x00b",
+        "/a\x1bb",
+        "-/target",
+    };
+    for (invalid) |value| {
+        const ok = if (validateContainerTargetPath(value)) |_| true else |_| false;
+        if (ok) std.debug.print("expected invalid target path: {s}\n", .{value});
+        try std.testing.expect(!ok);
+    }
+}
+
+test "SEC-INP-001.I7 opaque daemon identifiers are printable ASCII tokens" {
+    // @test(SEC-INP-001.I7#22997d4f)
+    try validateApprovalId("appr-123_ABC");
+    try validateOptionId("opt_allow_1");
+    try validatePolicyRuleId("rule:network-42");
+    try validateDaemonIdentifier("abc~!@#$%^&*()");
+
+    const invalid = [_][]const u8{
+        "",
+        "-leading",
+        "has space",
+        "has\ttab",
+        "has\x1bcontrol",
+        "nonascii\xc3\xa9",
+        "has\x7fdel",
+    };
+    for (invalid) |value| {
+        const ok = if (validateDaemonIdentifier(value)) |_| true else |_| false;
+        try std.testing.expect(!ok);
+    }
+    try std.testing.expectError(error.InitialHyphen, validateApprovalId("--approve"));
+}
+
+test "SEC-INP-001.S1 validates api.example.com and passes it directly in argv" {
+    // @test(SEC-INP-001.S1#7234f6f0)
+    const hostname = "api.example.com";
+    try validateHostname(hostname);
+    const argv = [_][]const u8{ "sbx", "network", "allow", hostname };
+    try validateDirectArgv("sbx", &argv);
+    try std.testing.expectEqualStrings("api.example.com", argv[3]);
+}
+
+test "SEC-INP-001.S2 rejects flag-like hostnames without invoking sbx" {
+    // @test(SEC-INP-001.S2#219b51fb)
+    try std.testing.expectError(error.InitialHyphen, validateHostname("--all"));
+    try std.testing.expectError(error.InitialHyphen, validateHostname("-f"));
+}
+
+test "SEC-INP-001.S3 rejects container target traversal segments" {
+    // @test(SEC-INP-001.S3#908c0c78)
+    try std.testing.expectError(error.InvalidTargetPath, validateContainerTargetPath("/workspace/../etc"));
+}
+
+test "SEC-INP-001.E1 rejects invalid values with a validation error" {
+    // @test(SEC-INP-001.E1#628b3324)
+    try std.testing.expectError(error.InvalidHostname, validateHostname("bad,host"));
+    try std.testing.expectError(error.InvalidServiceName, validateServiceName("BAD"));
+    try std.testing.expectError(error.InvalidSandboxName, validateSandboxName("bad@sbx"));
+    try std.testing.expectError(error.InitialHyphen, validateHostPath("-host"));
+    try std.testing.expectError(error.InitialHyphen, validateExecutable("-bin"));
+    try std.testing.expectError(error.InvalidTargetPath, validateContainerTargetPath("relative"));
+    try std.testing.expectError(error.Whitespace, validateDaemonIdentifier("bad id"));
+}

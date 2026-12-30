@@ -4,6 +4,18 @@ const std = @import("std");
 /// Zero internal project imports — enforced by build.zig.
 pub const domain_name = "security";
 
+pub const input = @import("input.zig");
+pub const display = @import("display.zig");
+pub const secret_buf = @import("secret_buf.zig");
+pub const authz = @import("authz.zig");
+
+test {
+    _ = input;
+    _ = display;
+    _ = secret_buf;
+    _ = authz;
+}
+
 test "security: module bootstrap smoke test" {
     const buf = try std.testing.allocator.alloc(u8, 4);
     defer std.testing.allocator.free(buf);
