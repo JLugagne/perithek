@@ -37,16 +37,25 @@ TARGET="${PERITHEK_DOCKER_TARGET:-test}"
 IMAGE="perithek-zig-${TARGET}:${ZIG_VERSION}"
 
 use_local=0
+ZIG_BIN="zig"
+CACHED_ZIG="${CACHE_ROOT}/toolchain/zig-${ZIG_VERSION}/zig"
+
 if [[ "${MODE}" == "local" ]]; then
-  if ! command -v zig >/dev/null 2>&1; then
-    echo "error: PERITHEK_ZIG_MODE=local requested but 'zig' is not in PATH" >&2
+  if command -v zig >/dev/null 2>&1; then
+    ZIG_BIN="$(command -v zig)"
+    use_local=1
+  elif [[ -x "${CACHED_ZIG}" ]]; then
+    ZIG_BIN="${CACHED_ZIG}"
+    use_local=1
+  else
+    echo "error: PERITHEK_ZIG_MODE=local requested but neither 'zig' in PATH nor '${CACHED_ZIG}' exists" >&2
     exit 2
   fi
-  use_local=1
 elif [[ "${MODE}" == "auto" ]]; then
   if command -v zig >/dev/null 2>&1; then
     local_ver="$(zig version 2>/dev/null || true)"
     if [[ "${local_ver}" == "${ZIG_VERSION}" ]]; then
+      ZIG_BIN="$(command -v zig)"
       use_local=1
     fi
   fi
@@ -80,7 +89,7 @@ if [[ "${use_local}" -eq 1 ]]; then
       args+=(--cache-dir "${ZIG_LOCAL_CACHE}")
     fi
   fi
-  exec zig "${args[@]}"
+  exec "${ZIG_BIN}" "${args[@]}"
 fi
 
 if ! command -v docker >/dev/null 2>&1; then

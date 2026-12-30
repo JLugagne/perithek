@@ -10,7 +10,7 @@ watches:
   - ".githooks/**"
   - ".github/workflows/**"
 hash_mode: raw
-code_hash: sha256:b77ab13ec46e455e20363b3b74a11e39af80625b401dcd9dbedc035ae2cecdd7
+code_hash: sha256:7aa23821f2bdb75cbd714658967734216d668c3553a7fc64e61e369fcd1926c7
 ---
 
 # Perithek — Tooling, Docker, Shared Cache, CI & Hooks
@@ -38,7 +38,8 @@ Build, test, lint, coverage, release, and hook checks share one persistent Zig c
 
 ## Scripts, Hooks & Quality Gates
 
-- `Makefile`: front-end over `scripts/` (`test`, `test-fresh`, `test-mod`, `check`, `lint`, `release`, `coverage`, `install-hooks`, `bolis-check`, `cache-info`).
+- `Makefile`: front-end over `scripts/` (`test`, `test-fresh`, `test-mod`, `check`, `lint`, `release`, `coverage`, `install-hooks`, `bolis-check`, `sbx-worker-init`, `cache-info`).
+- `scripts/opencode-sbx.sh`: **mandatory** sandboxed runner for unattended `opencode run --auto` implementers. Never execute `opencode run --auto` directly on the host; `scripts/opencode-sbx.sh` runs `opencode` inside Docker Sandbox `opencode-perithek` mounting only the repository root, writable shared Zig caches (`/cache/perithek/zig-{global,local}`), and read-only Zig/spec toolchains (`/cache/perithek/{toolchain,tools}:ro`).
 - `scripts/lint-zig.sh`: checks `.zig-version` parity, `install.sh` syntax, forbids shell wrappers and `ReleaseFast`/`ReleaseSmall`, enforces `std.testing.allocator`, runs `zig build fmt-check`, `shellcheck`, `tropis check && tropis sync --check`, and `bolis check`.
 - `scripts/coverage.sh`, `scripts/sbx-capture-fixtures.sh`, `scripts/status.sh`, `scripts/worktree.sh`, `scripts/ack-check.sh`, `scripts/test-scripts.sh`.
 - `.githooks/pre-push` (installed via `scripts/install-hooks.sh` -> `git config core.hooksPath .githooks`): blocks `git push` when `bolis check` or `tropis check`/`sync --check` fails.

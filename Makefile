@@ -1,4 +1,4 @@
-.PHONY: help docker-build test test-fresh test-mod check fmt-check lint release coverage status sbx-fixtures test-scripts install-hooks bolis-check cache-info clean-cache
+.PHONY: help docker-build test test-fresh test-mod check fmt-check lint release coverage status sbx-fixtures sbx-worker-init sbx-worker-status test-scripts install-hooks bolis-check cache-info clean-cache
 
 ZIG_VERSION := $(shell tr -d '[:space:]' < .zig-version)
 CACHE_DIR   ?= $(if $(PERITHEK_CACHE_DIR),$(PERITHEK_CACHE_DIR),$(HOME)/.cache/perithek)
@@ -17,6 +17,8 @@ help:
 	@echo "  make install-hooks       Install tracked .githooks/ (bolis check pre-push hook)"
 	@echo "  make bolis-check         Verify docs/project/ topology docs are up to date"
 	@echo "  make sbx-fixtures        Capture read-only sbx CLI help fixtures"
+	@echo "  make sbx-worker-init     Create/prepare isolated sbx sandbox for opencode --auto"
+	@echo "  make sbx-worker-status   Inspect isolated opencode sbx sandbox"
 	@echo "  make test-scripts        Run <15s shell script & sprint frontmatter self-tests"
 	@echo "  make status S=S-00       Show sprint slice board via fmpath"
 	@echo "  make cache-info          Show shared Zig cache directory & disk usage"
@@ -52,6 +54,12 @@ coverage:
 
 sbx-fixtures:
 	@scripts/sbx-capture-fixtures.sh
+
+sbx-worker-init:
+	@scripts/opencode-sbx.sh init
+
+sbx-worker-status:
+	@scripts/opencode-sbx.sh status
 
 install-hooks:
 	@scripts/install-hooks.sh

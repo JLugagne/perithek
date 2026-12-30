@@ -11,7 +11,7 @@ watches:
   - "build.zig.zon"
   - "Makefile"
 hash_mode: paths
-code_hash: sha256:427139060214e40b5f007834c9fed75b4315862bc30b4103ac7c81632101d377
+code_hash: sha256:e8c88377814e416c93f0479aac38351a948647e5d321bf2ae8f504fc50877f10
 ---
 
 # Perithek — Project Index
@@ -45,3 +45,4 @@ Native Zig host terminal wrapper around Docker Sandboxes (`sbx`) with `libghostt
 - `make lint` — Zig fmt + static rules + `tropis check` + `bolis check` (`scripts/lint-zig.sh`)
 - `make release` — `ReleaseSafe` production build (`TDR-0004`)
 - `make install-hooks` — enable tracked `.githooks/pre-push` (`bolis check`)
+- `scripts/opencode-sbx.sh` — mandatory `sbx` sandbox runner for unattended `opencode run --auto`
