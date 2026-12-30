@@ -40,32 +40,59 @@ pub const ApprovalItem = struct {
     }
 };
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        var matches = true;
-        for (needle, 0..) |c, j| {
-            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
-                matches = false;
-                break;
-            }
+const OptionTokenClass = struct {
+    has_dismiss: bool = false,
+    has_non_dismiss: bool = false,
+};
+
+fn classifyOptionToken(token: []const u8, class: *OptionTokenClass) void {
+    const grant_or_negation_tokens = [_][]const u8{
+        "allow",
+        "approve",
+        "grant",
+        "permit",
+        "accept",
+        "non",
+        "not",
+        "no",
+        "override",
+    };
+    for (grant_or_negation_tokens) |keyword| {
+        if (std.ascii.eqlIgnoreCase(token, keyword)) {
+            class.has_non_dismiss = true;
+            return;
         }
-        if (matches) return true;
     }
-    return false;
+    const dismiss_tokens = [_][]const u8{ "dismiss", "deny", "reject", "decline", "cancel" };
+    for (dismiss_tokens) |keyword| {
+        if (std.ascii.eqlIgnoreCase(token, keyword)) {
+            class.has_dismiss = true;
+            return;
+        }
+    }
 }
 
-/// True when an offered option is a dismiss/deny/reject choice (by id or label).
+fn classifyOptionText(text: []const u8, class: *OptionTokenClass) void {
+    var token_start: ?usize = null;
+    for (text, 0..) |c, index| {
+        if (std.ascii.isAlphanumeric(c)) {
+            if (token_start == null) token_start = index;
+        } else if (token_start) |start| {
+            classifyOptionToken(text[start..index], class);
+            token_start = null;
+        }
+    }
+    if (token_start) |start| classifyOptionToken(text[start..], class);
+}
+
+/// True when an offered option is a dismiss/deny/reject/decline/cancel choice
+/// whose id and label tokens contain no grant or negation override token.
 /// @implements(NET-APR-001.I2#0a683dc0)
 pub fn isDismissOption(option: *const sandbox.backend.ApprovalOption) bool {
-    const keywords = [_][]const u8{ "dismiss", "deny", "reject" };
-    for (keywords) |keyword| {
-        if (containsIgnoreCase(option.id, keyword)) return true;
-        if (containsIgnoreCase(option.label, keyword)) return true;
-    }
-    return false;
+    var class = OptionTokenClass{};
+    classifyOptionText(option.id, &class);
+    classifyOptionText(option.label, &class);
+    return !class.has_non_dismiss and class.has_dismiss;
 }
 
 /// Count of grant options offered by an approval.
@@ -536,6 +563,95 @@ test "NET-APR-001.I1 syncs approvals from EventWorker.cloneApprovals without lea
     try std.testing.expectEqual(@as(usize, 0), fake.process_launches);
 }
 
+fn expectOptionClassification(id: []const u8, label: []const u8, expected_dismiss: bool) !void {
+    const allocator = std.testing.allocator;
+    const owned_id = try allocator.dupe(u8, id);
+    defer allocator.free(owned_id);
+    const owned_label = try allocator.dupe(u8, label);
+    defer allocator.free(owned_label);
+    var option = sandbox.backend.ApprovalOption{ .id = owned_id, .label = owned_label };
+    try std.testing.expectEqual(expected_dismiss, isDismissOption(&option));
+}
+
+test "NET-APR-001.I2 token classifier prevents grant/dismiss substring inversion" {
+    // @test(NET-APR-001.I2#0a683dc0)
+    // Explicit grant or negation tokens always classify as grant.
+    try expectOptionClassification("allow_non_dismiss", "Allow (do not dismiss)", false);
+    try expectOptionClassification("override_deny", "Override deny rule", false);
+    try expectOptionClassification("opt-permit", "Permit once", false);
+    try expectOptionClassification("opt-accept", "Accept", false);
+    try expectOptionClassification("opt-grant", "Grant", false);
+    try expectOptionClassification("opt-approve", "Approve", false);
+    try expectOptionClassification("opt-not-dismiss", "Do not dismiss", false);
+    try expectOptionClassification("opt-no-deny", "No deny", false);
+    try expectOptionClassification("allow", "Dismiss", false);
+    try expectOptionClassification("opt-dismiss", "Allow", false);
+    try expectOptionClassification("opt-non", "Dismiss", false);
+
+    // Exact dismiss tokens classify as dismiss (ASCII case-insensitive).
+    try expectOptionClassification("opt-dismiss", "Dismiss", true);
+    try expectOptionClassification("opt-deny", "Deny", true);
+    try expectOptionClassification("opt-reject", "Reject", true);
+    try expectOptionClassification("opt-decline", "Decline", true);
+    try expectOptionClassification("opt-cancel", "Cancel", true);
+    try expectOptionClassification("OPT-DISMISS", "DISMISS", true);
+
+    // Raw substrings inside longer tokens do not trigger dismiss classification.
+    try expectOptionClassification("opt-rejected", "Rejected", false);
+    try expectOptionClassification("opt-cancellation", "Cancellation", false);
+    try expectOptionClassification("opt-denial", "Denial", false);
+}
+
+test "NET-APR-001.I2 grant-like non-dismiss options refuse x without backend call" {
+    // @test(NET-APR-001.I2#0a683dc0)
+    // @test(NET-APR-001.I3#15dcfa15)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-non\",\"title\":\"Non dismiss\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"allow_non_dismiss\",\"label\":\"Allow (do not dismiss)\"}," ++
+        "{\"id\":\"override_deny\",\"label\":\"Override deny rule\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+
+    const req = &store.itemAt(0).?.request;
+    try std.testing.expectEqual(@as(usize, 2), grantOptionCount(req));
+    try std.testing.expect(dismissOption(req) == null);
+    const outcome = try store.dismissSelected(fake.asBackend(), .host_user_key);
+    try std.testing.expectEqual(ActionOutcome.inline_notice, outcome);
+    try std.testing.expectEqual(@as(usize, 0), fake.approval_responses);
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expect(store.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, store.notice().?, "dismiss") != null);
+}
+
+test "NET-APR-001.I2 dismiss-only cancel/decline/reject/deny options refuse y without backend call" {
+    // @test(NET-APR-001.I2#0a683dc0)
+    // @test(NET-APR-001.I3#15dcfa15)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-dismiss-only\",\"title\":\"Dismiss only\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"opt-cancel\",\"label\":\"Cancel\"}," ++
+        "{\"id\":\"opt-decline\",\"label\":\"Decline\"}," ++
+        "{\"id\":\"opt-reject\",\"label\":\"Reject\"}," ++
+        "{\"id\":\"opt-deny\",\"label\":\"Deny\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+
+    const req = &store.itemAt(0).?.request;
+    try std.testing.expectEqual(@as(usize, 0), grantOptionCount(req));
+    try std.testing.expectEqualStrings("opt-cancel", dismissOption(req).?.id);
+    const outcome = try store.approveSelected(fake.asBackend(), .host_user_key);
+    try std.testing.expectEqual(ActionOutcome.inline_notice, outcome);
+    try std.testing.expectEqual(@as(usize, 0), fake.approval_responses);
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expect(store.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, store.notice().?, "grant") != null);
+}
+
 test "NET-APR-001.I2 reads option ids and labels exclusively from JSON fixtures" {
     // @test(NET-APR-001.I2#0a683dc0)
     const allocator = std.testing.allocator;
@@ -702,6 +818,43 @@ test "NET-APR-001.I5 success removes answered approval and reports counter updat
     try std.testing.expectEqual(@as(u32, 1), status.open_approvals);
 }
 
+test "NET-APR-001.I5 removing index 0 preserves remaining approval selected grant index" {
+    // @test(NET-APR-001.I5#48c99ef5)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"a0\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"a0-allow-1\",\"label\":\"Allow once\"}," ++
+        "{\"id\":\"a0-allow-2\",\"label\":\"Allow persist\"}," ++
+        "{\"id\":\"a0-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"a1\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"a1-allow-1\",\"label\":\"Allow once\"}," ++
+        "{\"id\":\"a1-allow-2\",\"label\":\"Allow persist\"}," ++
+        "{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+
+    store.moveDown();
+    try std.testing.expectEqual(@as(usize, 1), store.selectedIndex());
+    try std.testing.expectEqualStrings("a1-allow-1", store.selectedGrantOption().?.id);
+    store.cycleGrantNext();
+    try std.testing.expectEqualStrings("a1-allow-2", store.selectedGrantOption().?.id);
+    try std.testing.expectEqual(@as(usize, 1), store.itemAt(1).?.selected_grant);
+
+    store.moveUp();
+    try std.testing.expectEqual(@as(usize, 0), store.selectedIndex());
+    try std.testing.expectEqual(ActionOutcome.responded, try store.approveSelected(fake.asBackend(), .host_user_key));
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expectEqualStrings("a1", store.itemAt(0).?.id());
+    try std.testing.expectEqual(@as(usize, 1), store.itemAt(0).?.selected_grant);
+    try std.testing.expectEqualStrings("a1-allow-2", store.selectedGrantOption().?.id);
+
+    // The preserved index is also used for the next response.
+    try std.testing.expectEqual(ActionOutcome.responded, try store.approveSelected(fake.asBackend(), .host_user_key));
+    try std.testing.expectEqualStrings("a1-allow-2", fake.lastOptionId());
+}
+
 test "NET-APR-001.I6 rejects malformed and flag-injecting approval/option ids before backend call" {
     // @test(NET-APR-001.I6#76784fe6)
     const allocator = std.testing.allocator;
@@ -779,6 +932,7 @@ const FlakyRespondBackend = struct {
     list_calls: usize = 0,
     respond_calls: usize = 0,
     next_approvals_json: ?[]const u8 = null,
+    fail_list_call: ?usize = null,
 
     fn asBackend(self: *FlakyRespondBackend) sandbox.backend.SbxBackend {
         return .{ .ctx = self, .vtable = &vtable };
@@ -796,6 +950,9 @@ const FlakyRespondBackend = struct {
     fn listApprovals(ctx: *anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.ApprovalRequest) {
         const self: *FlakyRespondBackend = @ptrCast(@alignCast(ctx));
         self.list_calls += 1;
+        if (self.fail_list_call) |target| {
+            if (self.list_calls == target) return .{ .err = .{ .kind = .io_failed } };
+        }
         return self.fake.asBackend().listApprovals(allocator);
     }
     fn respondApproval(ctx: *anyopaque, allocator: std.mem.Allocator, _: []const u8, _: []const u8) sandbox.backend.Outcome(void) {
@@ -900,4 +1057,46 @@ test "NET-APR-001.I1 loadFromBackend passes checkAllAllocationFailures without l
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "NET-APR-001.E1 backend failure refresh paths pass checkAllAllocationFailures" {
+    // @test(NET-APR-001.E1#de6b5000)
+    const Impl = struct {
+        const old_json =
+            "[{\"id\":\"apr-old\",\"title\":\"Old\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
+        const new_json =
+            "[{\"id\":\"apr-new\",\"title\":\"New\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
+
+        fn runRefreshSuccess(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = old_json });
+            var flaky = FlakyRespondBackend{ .fake = &fake, .next_approvals_json = new_json };
+            const sx = flaky.asBackend();
+            var store = try ApprovalStore.init(allocator, "s");
+            defer store.deinit();
+            try store.loadFromBackend(sx);
+            const outcome = try store.approveSelected(sx, .host_user_key);
+            if (outcome != .backend_error) return error.TestUnexpectedResult;
+            if (store.inlineError() == null) return error.TestUnexpectedResult;
+            if (store.count() != 1) return error.TestUnexpectedResult;
+            // A swallowed allocation failure during refresh leaves the old list
+            // intact; surface it as OOM so checkAllAllocationFailures leak-checks it.
+            if (!std.mem.eql(u8, store.itemAt(0).?.id(), "apr-new")) return error.OutOfMemory;
+        }
+
+        fn runRefreshFailure(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = old_json });
+            var flaky = FlakyRespondBackend{ .fake = &fake, .fail_list_call = 2 };
+            const sx = flaky.asBackend();
+            var store = try ApprovalStore.init(allocator, "s");
+            defer store.deinit();
+            try store.loadFromBackend(sx);
+            const outcome = try store.approveSelected(sx, .host_user_key);
+            if (outcome != .backend_error) return error.TestUnexpectedResult;
+            if (store.inlineError() == null) return error.TestUnexpectedResult;
+            if (store.count() != 1) return error.TestUnexpectedResult;
+            if (!std.mem.eql(u8, store.itemAt(0).?.id(), "apr-old")) return error.TestUnexpectedResult;
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.runRefreshSuccess, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.runRefreshFailure, .{});
 }

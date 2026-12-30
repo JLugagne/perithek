@@ -310,7 +310,10 @@ pub const NotificationFeed = struct {
     pub fn selectedAllowHost(self: *const NotificationFeed) ?[]const u8 {
         const entry = self.selectedEntry() orelse return null;
         if (entry.kind != .blocked_host) return null;
-        return entry.text();
+        const host = entry.text();
+        if (std.mem.eql(u8, host, "<unknown>")) return null;
+        security.input.validateHostname(host) catch return null;
+        return host;
     }
 };
 
@@ -497,7 +500,7 @@ test "NET-NTF-001.E1 empty or control-only host sanitizes to <unknown>" {
     var feed = NotificationFeed{};
     try feed.pushBlocked(allocator, "", 1, null);
     try std.testing.expectEqualStrings("<unknown>", feed.entryAt(0).?.text());
-    try std.testing.expectEqualStrings("<unknown>", feed.selectedAllowHost().?);
+    try std.testing.expect(feed.selectedAllowHost() == null);
 
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("<unknown> blocked x1", feed.entryAt(0).?.formatLine(&buf));
@@ -508,6 +511,21 @@ test "NET-NTF-001.E1 empty or control-only host sanitizes to <unknown>" {
     try std.testing.expectEqual(@as(u64, 2), head.count);
     try std.testing.expectEqualStrings("reasonline", head.reason());
     try std.testing.expect(std.mem.indexOf(u8, head.reason(), "\x1b") == null);
+    try std.testing.expect(feed.selectedAllowHost() == null);
+
+    // Malformed/flag-injecting hosts render safely but never become an allow target.
+    try feed.pushBlocked(allocator, "--all", 3, null);
+    try std.testing.expectEqualStrings("--all", feed.entryAt(0).?.text());
+    try std.testing.expect(feed.selectedAllowHost() == null);
+    try feed.pushBlocked(allocator, "bad host", 4, null);
+    try std.testing.expectEqualStrings("bad host", feed.entryAt(0).?.text());
+    try std.testing.expect(feed.selectedAllowHost() == null);
+
+    // Valid hosts remain allow targets (including optional port form).
+    try feed.pushBlocked(allocator, "api.example.com", 5, null);
+    try std.testing.expectEqualStrings("api.example.com", feed.selectedAllowHost().?);
+    try feed.pushBlocked(allocator, "api.github.com:443", 6, null);
+    try std.testing.expectEqualStrings("api.github.com:443", feed.selectedAllowHost().?);
 }
 
 test "NET-NTF-001.I1 feed pushes pass checkAllAllocationFailures without leaks" {

@@ -74,6 +74,15 @@ test "network: fixture contract loads both ground-truth approval ls captures" {
     try std.testing.expect(approvals.dismissOption(&dev_item.request) == null);
 }
 
+const FeedPropertyStats = struct {
+    var max_len_reached: usize = 0;
+    var tail_evictions: usize = 0;
+    var dedups: usize = 0;
+    var diagnostics: usize = 0;
+    var acks: usize = 0;
+    var clears: usize = 0;
+};
+
 test "network property: NotificationFeed bounded dedup under randomized mixed flood" {
     // @test(NET-NTF-001.I1#ce1e7daa)
     // @test(NET-NTF-001.I2#249f358b)
@@ -81,69 +90,183 @@ test "network property: NotificationFeed bounded dedup under randomized mixed fl
     // @test(NET-NTF-001.I4#0856a3be)
     // @test(NET-NTF-001.I5#fb24092c)
     const testutil = @import("testutil");
+    FeedPropertyStats.max_len_reached = 0;
+    FeedPropertyStats.tail_evictions = 0;
+    FeedPropertyStats.dedups = 0;
+    FeedPropertyStats.diagnostics = 0;
+    FeedPropertyStats.acks = 0;
+    FeedPropertyStats.clears = 0;
+
     const Runner = struct {
-        const host_pool = [_][]const u8{
+        const hot_hosts = [_][]const u8{
             "alpha.example.com",
             "beta.example.com",
             "gamma.example.com",
             "delta.example.com",
+            "epsilon.example.net",
+            "zeta.example.org",
             "api.github.com",
             "raw.githubusercontent.com",
-            "edge.example.net",
             "cdn.example.org",
+            "edge.example.net",
+            "one.example.com",
+            "two.example.com",
+        };
+        const distinct_host_count: usize = 400;
+
+        const UniqueChecker = struct {
+            const key_space = hot_hosts.len + distinct_host_count + 1;
+            stamps: [key_space]u32 = @splat(0),
+            generation: u32 = 0,
+
+            fn idFor(key: []const u8) !usize {
+                if (std.mem.eql(u8, key, "<unknown>")) return hot_hosts.len + distinct_host_count;
+                const suffix = ".example.com";
+                if (key.len > 1 + suffix.len and key[0] == 'h' and std.mem.endsWith(u8, key, suffix)) {
+                    const digits = key[1 .. key.len - suffix.len];
+                    var value: usize = 0;
+                    var valid = digits.len > 0;
+                    for (digits) |d| {
+                        if (!std.ascii.isDigit(d)) {
+                            valid = false;
+                            break;
+                        }
+                        value = value * 10 + (d - '0');
+                    }
+                    if (valid and value < distinct_host_count) return hot_hosts.len + value;
+                }
+                for (hot_hosts, 0..) |hot, idx| {
+                    if (std.mem.eql(u8, key, hot)) return idx;
+                }
+                return error.UnrecognizedDedupKey;
+            }
+
+            fn check(self: *UniqueChecker, feed: *const notifications.NotificationFeed) !void {
+                self.generation +%= 1;
+                if (self.generation == 0) {
+                    self.stamps = @splat(0);
+                    self.generation = 1;
+                }
+                for (0..feed.len) |i| {
+                    const entry = &feed.slots[feed.order[i]];
+                    if (entry.kind != .blocked_host) continue;
+                    const id = try idFor(entry.dedupKey());
+                    if (self.stamps[id] == self.generation) return error.DuplicateBlockedHost;
+                    self.stamps[id] = self.generation;
+                }
+            }
         };
 
-        fn checkUniqueBlocked(feed: *const notifications.NotificationFeed) !void {
-            var seen: [host_pool.len]bool = @splat(false);
-            for (0..feed.len) |i| {
+        fn checkAllowInvariant(feed: *const notifications.NotificationFeed) !void {
+            if (feed.selectedEntry()) |entry| {
+                const allow = feed.selectedAllowHost();
+                if (entry.kind != .blocked_host or std.mem.eql(u8, entry.text(), "<unknown>")) {
+                    try std.testing.expect(allow == null);
+                } else {
+                    const host = allow orelse return error.MissingAllowHost;
+                    try std.testing.expectEqualStrings(entry.text(), host);
+                    try std.testing.expect(!std.mem.eql(u8, host, "<unknown>"));
+                    security.input.validateHostname(host) catch return error.InvalidAllowHost;
+                }
+            } else {
+                try std.testing.expect(feed.selectedAllowHost() == null);
+            }
+        }
+
+        const TailInfo = struct { kind: notifications.Kind, key_len: usize, text_len: usize };
+
+        fn captureTail(
+            feed: *const notifications.NotificationFeed,
+            tail_key_buf: *[notifications.max_text_bytes]u8,
+            tail_text_buf: *[notifications.max_text_bytes]u8,
+        ) TailInfo {
+            const tail = feed.entryAt(feed.len - 1).?;
+            const key = tail.dedupKey();
+            @memcpy(tail_key_buf[0..key.len], key);
+            const text = tail.text();
+            @memcpy(tail_text_buf[0..text.len], text);
+            return .{ .kind = tail.kind, .key_len = key.len, .text_len = text.len };
+        }
+
+        fn checkEvictedTail(
+            feed: *const notifications.NotificationFeed,
+            tail_slot: u16,
+            tail_info: TailInfo,
+            tail_key_buf: *const [notifications.max_text_bytes]u8,
+            tail_text_buf: *const [notifications.max_text_bytes]u8,
+        ) !void {
+            try std.testing.expectEqual(notifications.capacity, feed.len);
+            try std.testing.expectEqual(tail_slot, feed.order[0]);
+            for (1..feed.len) |i| {
                 const entry = feed.entryAt(i).?;
-                if (entry.kind != .blocked_host) continue;
-                var matched = false;
-                for (host_pool, 0..) |pool_host, hi| {
-                    if (std.mem.eql(u8, entry.dedupKey(), pool_host)) {
-                        try std.testing.expect(!seen[hi]);
-                        seen[hi] = true;
-                        matched = true;
-                        break;
+                if (tail_info.kind == .blocked_host) {
+                    if (entry.kind == .blocked_host) {
+                        try std.testing.expect(!std.mem.eql(u8, entry.dedupKey(), tail_key_buf[0..tail_info.key_len]));
+                    }
+                } else {
+                    if (entry.kind == .diagnostic) {
+                        try std.testing.expect(!std.mem.eql(u8, entry.text(), tail_text_buf[0..tail_info.text_len]));
                     }
                 }
-                try std.testing.expect(matched);
             }
         }
 
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
             var feed = notifications.NotificationFeed{};
-            const ops = rng.intRangeAtMost(usize, 501, 560);
+            var unique_checker = UniqueChecker{};
+            const ops = rng.intRangeAtMost(usize, 450, 550);
             var it: usize = 0;
             while (it < ops) : (it += 1) {
-                const choice = rng.uintLessThan(u8, 100);
-                if (choice < 55) {
-                    const idx = rng.uintLessThan(usize, host_pool.len);
-                    var host_buf: [128]u8 = undefined;
-                    const host = if (rng.boolean())
-                        try std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ host_pool[idx], 400 + rng.uintLessThan(u16, 100) })
-                    else
-                        host_pool[idx];
+                const len_before = feed.len;
+                const selected_before = feed.selected;
+                const tail_slot_before: u16 = if (len_before == notifications.capacity) feed.order[notifications.capacity - 1] else 0;
+                var tail_key_buf: [notifications.max_text_bytes]u8 = undefined;
+                var tail_text_buf: [notifications.max_text_bytes]u8 = undefined;
+                var tail_info: TailInfo = .{
+                    .kind = .diagnostic,
+                    .key_len = 0,
+                    .text_len = 0,
+                };
+                if (len_before == notifications.capacity) {
+                    tail_info = captureTail(&feed, &tail_key_buf, &tail_text_buf);
+                }
+
+                const choice = rng.uintLessThan(u16, 1000);
+                if (choice < 640) {
+                    var host_buf: [96]u8 = undefined;
+                    var key_buf: [64]u8 = undefined;
+                    var host: []const u8 = undefined;
+                    var expected_key: []const u8 = undefined;
+                    var expect_unknown = false;
+                    const host_roll = rng.uintLessThan(u16, 100);
+                    if (host_roll < 13) {
+                        const base = hot_hosts[rng.uintLessThan(usize, hot_hosts.len)];
+                        expected_key = base;
+                        host = if (rng.boolean())
+                            try std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ base, 400 + rng.uintLessThan(u16, 100) })
+                        else
+                            base;
+                    } else if (host_roll < 15) {
+                        expect_unknown = true;
+                        expected_key = "<unknown>";
+                        host = if (rng.boolean()) "" else "\x1b[31m\x07";
+                    } else {
+                        const idx = rng.uintLessThan(usize, distinct_host_count);
+                        expected_key = try std.fmt.bufPrint(&key_buf, "h{d}.example.com", .{idx});
+                        host = if (rng.boolean())
+                            try std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ expected_key, 400 + rng.uintLessThan(u16, 100) })
+                        else
+                            expected_key;
+                    }
 
                     var prev_count: ?u64 = null;
-                    for (0..feed.len) |fi| {
-                        const entry = feed.entryAt(fi).?;
-                        if (entry.kind == .blocked_host and std.mem.eql(u8, entry.dedupKey(), host_pool[idx])) {
+                    var prev_pos: ?usize = null;
+                    for (0..feed.len) |pos| {
+                        const entry = feed.entryAt(pos).?;
+                        if (entry.kind == .blocked_host and std.mem.eql(u8, entry.dedupKey(), expected_key)) {
                             prev_count = entry.count;
+                            prev_pos = pos;
                             break;
-                        }
-                    }
-                    const was_full_distinct = feed.len == notifications.capacity and prev_count == null;
-                    var old_tail_is_blocked = false;
-                    var old_tail_buf: [notifications.max_text_bytes]u8 = undefined;
-                    var old_tail_len: usize = 0;
-                    if (was_full_distinct) {
-                        const tail = feed.entryAt(feed.len - 1).?;
-                        if (tail.kind == .blocked_host and !std.mem.eql(u8, tail.dedupKey(), host_pool[idx])) {
-                            old_tail_is_blocked = true;
-                            const key = tail.dedupKey();
-                            @memcpy(old_tail_buf[0..key.len], key);
-                            old_tail_len = key.len;
                         }
                     }
 
@@ -153,49 +276,100 @@ test "network property: NotificationFeed bounded dedup under randomized mixed fl
                     try std.testing.expect(feed.len > 0);
                     const head = feed.entryAt(0).?;
                     try std.testing.expectEqual(notifications.Kind.blocked_host, head.kind);
-                    try std.testing.expectEqualStrings(host_pool[idx], head.dedupKey());
-                    const expected_count: u64 = if (prev_count) |c| c +| 1 else 1;
+                    try std.testing.expectEqualStrings(expected_key, head.dedupKey());
+                    if (expect_unknown) {
+                        try std.testing.expectEqualStrings("<unknown>", head.text());
+                    } else {
+                        try std.testing.expectEqualStrings(host, head.text());
+                    }
+                    const expected_count: u64 = if (prev_count) |count| count +| 1 else 1;
                     try std.testing.expectEqual(expected_count, head.count);
                     try std.testing.expectEqual(ts, head.timestamp);
-                    if (was_full_distinct and old_tail_is_blocked) {
-                        for (0..feed.len) |fi| {
-                            const entry = feed.entryAt(fi).?;
-                            if (entry.kind == .blocked_host) {
-                                try std.testing.expect(!std.mem.eql(u8, entry.dedupKey(), old_tail_buf[0..old_tail_len]));
+                    if (prev_count != null) {
+                        FeedPropertyStats.dedups += 1;
+                        try std.testing.expectEqual(len_before, feed.len);
+                        if (len_before == notifications.capacity) {
+                            if (prev_pos.? == notifications.capacity - 1) {
+                                try std.testing.expectEqual(tail_slot_before, feed.order[0]);
+                            } else {
+                                try std.testing.expectEqual(tail_slot_before, feed.order[notifications.capacity - 1]);
                             }
                         }
+                    } else if (len_before == notifications.capacity) {
+                        FeedPropertyStats.tail_evictions += 1;
+                        try checkEvictedTail(&feed, tail_slot_before, tail_info, &tail_key_buf, &tail_text_buf);
+                    } else {
+                        try std.testing.expectEqual(len_before + 1, feed.len);
                     }
-                } else if (choice < 80) {
+                } else if (choice < 840) {
                     var msg_buf: [128]u8 = undefined;
                     const msg = try std.fmt.bufPrint(&msg_buf, "diag {d} \x1b[31m{d}\x07\n", .{ it, rng.uintLessThan(u16, 1000) });
-                    try feed.pushDiagnostic(allocator, msg, @intCast(it));
+                    const ts: u64 = @intCast(it);
+                    try feed.pushDiagnostic(allocator, msg, ts);
+                    FeedPropertyStats.diagnostics += 1;
                     try std.testing.expect(feed.len <= notifications.capacity);
                     try std.testing.expect(feed.len > 0);
                     const head = feed.entryAt(0).?;
                     try std.testing.expectEqual(notifications.Kind.diagnostic, head.kind);
+                    try std.testing.expectEqual(ts, head.timestamp);
                     try std.testing.expect(std.mem.indexOfScalar(u8, head.text(), 0x1b) == null);
                     try std.testing.expect(std.mem.indexOfScalar(u8, head.text(), 0x07) == null);
                     try std.testing.expect(std.mem.indexOfScalar(u8, head.text(), '\n') == null);
-                } else if (choice < 88) {
-                    if (rng.boolean()) feed.moveDown() else feed.moveUp();
-                } else if (choice < 94) {
-                    _ = feed.acknowledgeSelected();
+                    if (len_before == notifications.capacity) {
+                        FeedPropertyStats.tail_evictions += 1;
+                        try checkEvictedTail(&feed, tail_slot_before, tail_info, &tail_key_buf, &tail_text_buf);
+                    } else {
+                        try std.testing.expectEqual(len_before + 1, feed.len);
+                    }
+                } else if (choice < 920) {
+                    if (rng.boolean()) {
+                        const expected_selected = if (len_before == 0) 0 else @min(selected_before + 1, len_before - 1);
+                        feed.moveDown();
+                        try std.testing.expectEqual(expected_selected, feed.selected);
+                    } else {
+                        const expected_selected = if (len_before == 0) 0 else if (selected_before > 0) selected_before - 1 else 0;
+                        feed.moveUp();
+                        try std.testing.expectEqual(expected_selected, feed.selected);
+                    }
+                    try std.testing.expectEqual(len_before, feed.len);
+                } else if (choice < 999) {
+                    const removed = feed.acknowledgeSelected();
+                    if (len_before == 0) {
+                        try std.testing.expect(!removed);
+                        try std.testing.expectEqual(@as(usize, 0), feed.len);
+                        try std.testing.expectEqual(@as(usize, 0), feed.selected);
+                    } else {
+                        try std.testing.expect(removed);
+                        FeedPropertyStats.acks += 1;
+                        const new_len = len_before - 1;
+                        try std.testing.expectEqual(new_len, feed.len);
+                        const expected_selected = if (new_len == 0) 0 else @min(selected_before, new_len - 1);
+                        try std.testing.expectEqual(expected_selected, feed.selected);
+                    }
                 } else {
                     feed.clearAll();
+                    FeedPropertyStats.clears += 1;
                     try std.testing.expectEqual(@as(usize, 0), feed.len);
                     try std.testing.expectEqual(@as(usize, 0), feed.selected);
-                    continue;
                 }
 
+                try std.testing.expect(feed.len <= notifications.capacity);
+                if (feed.len > FeedPropertyStats.max_len_reached) FeedPropertyStats.max_len_reached = feed.len;
                 if (feed.len == 0) {
                     try std.testing.expectEqual(@as(usize, 0), feed.selected);
                 } else {
                     try std.testing.expect(feed.selected < feed.len);
                 }
-                if (it % 64 == 63) try checkUniqueBlocked(&feed);
+                try unique_checker.check(&feed);
+                try checkAllowInvariant(&feed);
             }
-            try checkUniqueBlocked(&feed);
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+    try std.testing.expectEqual(notifications.capacity, FeedPropertyStats.max_len_reached);
+    try std.testing.expect(FeedPropertyStats.tail_evictions > 0);
+    try std.testing.expect(FeedPropertyStats.dedups > 0);
+    try std.testing.expect(FeedPropertyStats.diagnostics > 0);
+    try std.testing.expect(FeedPropertyStats.acks > 0);
+    try std.testing.expect(FeedPropertyStats.clears > 0);
 }

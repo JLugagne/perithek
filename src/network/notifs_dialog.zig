@@ -132,6 +132,7 @@ pub const NotifsDialog = struct {
         backend: sandbox.backend.SbxBackend,
         allow_host_callback: AllowHostCallback,
     ) Error!void {
+        if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
         if (key == .tab) {
             self.section = if (self.section == .approvals) .feed else .approvals;
             return;
@@ -170,10 +171,9 @@ pub const NotifsDialog = struct {
                     'd' => _ = self.feed.acknowledgeSelected(),
                     'D' => self.feed.clearAll(),
                     'a' => {
-                        if (origin == .host_user_key) {
-                            if (self.feed.selectedAllowHost()) |host| {
-                                allow_host_callback.invoke(host);
-                            }
+                        _ = security.authz.authorize(origin, .network_allow) catch return error.ExplicitHostUserActionRequired;
+                        if (self.feed.selectedAllowHost()) |host| {
+                            allow_host_callback.invoke(host);
                         }
                     },
                     else => {},
@@ -347,14 +347,16 @@ pub const NotifsDialogRenderer = struct {
                             true,
                         );
                         const grant_count = approvals.grantOptionCount(&item.request);
+                        const clean_title = security.display.sanitizeUiText(arena, item.title()) catch return error.OutOfMemory;
                         const detail = if (grant_count > 0) blk: {
                             const option = approvals.nthGrantOption(&item.request, item.selected_grant % grant_count).?;
+                            const clean_label = security.display.sanitizeUiText(arena, option.label) catch return error.OutOfMemory;
                             break :blk std.fmt.allocPrint(
                                 arena,
                                 "{s} [{s}]{s}",
                                 .{
-                                    item.title(),
-                                    option.label,
+                                    clean_title,
+                                    clean_label,
                                     if (grant_count > 1) blk2: {
                                         break :blk2 std.fmt.allocPrint(
                                             arena,
@@ -364,7 +366,7 @@ pub const NotifsDialogRenderer = struct {
                                     } else "",
                                 },
                             ) catch return error.OutOfMemory;
-                        } else std.fmt.allocPrint(arena, "{s} [no grant option]", .{item.title()}) catch return error.OutOfMemory;
+                        } else std.fmt.allocPrint(arena, "{s} [no grant option]", .{clean_title}) catch return error.OutOfMemory;
                         if (marker_cols < inner_w) {
                             _ = try drawSanitizedText(
                                 win,
@@ -636,8 +638,11 @@ test "NET-NTF-001.I4 I5 feed navigation, d/D, and allow callback no-op on diagno
 
     try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx, capture.callback());
     try std.testing.expectEqual(@as(usize, 1), dialog.feed.selected);
-    // Non-host origin cannot trigger allow callback.
-    try dialog.handleKey(.{ .char = 'a' }, .daemon_event, sx, capture.callback());
+    // Non-host origin cannot trigger allow callback and is refused explicitly.
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.{ .char = 'a' }, .daemon_event, sx, capture.callback()),
+    );
     try std.testing.expectEqual(@as(usize, 0), capture.calls);
     try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx, capture.callback());
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
@@ -812,6 +817,223 @@ test "NET-NTF-001.I4 renderer stays within bounds across narrow and wide viewpor
             }
         }
     }
+}
+
+test "NET-APR-001.I3 NET-NTF-001.I5 non-host origins rejected at handleKey top with zero mutation" {
+    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-NTF-001.I5#fb24092c)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"a1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"a1-allow-1\",\"label\":\"Allow once\"}," ++
+        "{\"id\":\"a1-allow-2\",\"label\":\"Allow persist\"}," ++
+        "{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"a2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"a2-allow-1\",\"label\":\"Allow once\"}," ++
+        "{\"id\":\"a2-allow-2\",\"label\":\"Allow persist\"}," ++
+        "{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
+    const sections = [_]Section{ .approvals, .feed };
+    const keys = [_]Key{
+        .tab,
+        .{ .char = 'j' },
+        .{ .char = 'k' },
+        .up,
+        .down,
+        .left,
+        .right,
+        .{ .char = 'y' },
+        .{ .char = 'x' },
+        .{ .char = 'd' },
+        .{ .char = 'D' },
+        .{ .char = 'a' },
+    };
+
+    for (origins) |origin| {
+        for (sections) |section| {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+            const sx = fake.asBackend();
+            var dialog = try NotifsDialog.init(allocator, "s");
+            defer dialog.deinit();
+            try dialog.loadFromBackend(sx);
+            try dialog.pushBlocked("blocked.example.com", 1, null);
+            try dialog.pushDiagnostic("diag", 2);
+
+            // Put both sections into non-trivial states: approval index 1 with
+            // grant index 1 selected, and feed index 1 selected.
+            try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx, .{});
+            try dialog.handleKey(.right, .host_user_key, sx, .{});
+            if (section == .feed) {
+                try dialog.handleKey(.tab, .host_user_key, sx, .{});
+                try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx, .{});
+            }
+            try std.testing.expectEqual(@as(usize, 1), dialog.approvals.selectedIndex());
+            try std.testing.expectEqual(@as(usize, 0), dialog.approvals.itemAt(0).?.selected_grant);
+            try std.testing.expectEqual(@as(usize, 1), dialog.approvals.itemAt(1).?.selected_grant);
+            try std.testing.expectEqual(@as(usize, 1), fake.approval_list_calls);
+
+            for (keys) |key| {
+                var capture = CallbackCapture{};
+                try std.testing.expectError(
+                    error.ExplicitHostUserActionRequired,
+                    dialog.handleKey(key, origin, sx, capture.callback()),
+                );
+                try std.testing.expectEqual(section, dialog.section);
+                try std.testing.expectEqual(@as(usize, 1), dialog.approvals.selectedIndex());
+                try std.testing.expectEqual(@as(usize, 2), dialog.approvals.count());
+                try std.testing.expectEqual(@as(usize, 0), dialog.approvals.itemAt(0).?.selected_grant);
+                try std.testing.expectEqual(@as(usize, 1), dialog.approvals.itemAt(1).?.selected_grant);
+                try std.testing.expect(dialog.approvals.notice() == null);
+                try std.testing.expect(dialog.approvals.inlineError() == null);
+                try std.testing.expectEqual(@as(usize, 2), dialog.feed.len);
+                const expected_feed_selected: usize = if (section == .feed) 1 else 0;
+                try std.testing.expectEqual(expected_feed_selected, dialog.feed.selected);
+                try std.testing.expectEqualStrings("diag", dialog.feed.entryAt(0).?.text());
+                try std.testing.expectEqual(@as(u64, 1), dialog.feed.entryAt(0).?.count);
+                try std.testing.expectEqualStrings("blocked.example.com", dialog.feed.entryAt(1).?.text());
+                try std.testing.expectEqual(@as(u64, 1), dialog.feed.entryAt(1).?.count);
+                try std.testing.expectEqual(@as(usize, 1), fake.approval_list_calls);
+                try std.testing.expectEqual(@as(usize, 0), fake.approval_responses);
+                try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
+                try std.testing.expectEqual(@as(usize, 0), capture.calls);
+            }
+        }
+    }
+}
+
+test "NET-APR-001.I2 dialog token classification refuses mismatched y/x with zero backend calls" {
+    // @test(NET-APR-001.I2#0a683dc0)
+    // @test(NET-APR-001.I3#15dcfa15)
+    const allocator = std.testing.allocator;
+    const non_dismiss_json =
+        "[{\"id\":\"apr-non\",\"title\":\"Non dismiss\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"allow_non_dismiss\",\"label\":\"Allow (do not dismiss)\"}," ++
+        "{\"id\":\"override_deny\",\"label\":\"Override deny rule\"}]}]";
+    var fake_non = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = non_dismiss_json });
+    const sx_non = fake_non.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx_non);
+    try dialog.handleKey(.{ .char = 'x' }, .host_user_key, sx_non, .{});
+    try std.testing.expectEqual(@as(usize, 0), fake_non.approval_responses);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.count());
+    try std.testing.expect(dialog.approvals.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.approvals.notice().?, "dismiss") != null);
+
+    const dismiss_only_json =
+        "[{\"id\":\"apr-dismiss-only\",\"title\":\"Dismiss only\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"opt-cancel\",\"label\":\"Cancel\"}," ++
+        "{\"id\":\"opt-decline\",\"label\":\"Decline\"}," ++
+        "{\"id\":\"opt-reject\",\"label\":\"Reject\"}," ++
+        "{\"id\":\"opt-deny\",\"label\":\"Deny\"}]}]";
+    var fake_dismiss = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = dismiss_only_json });
+    const sx_dismiss = fake_dismiss.asBackend();
+    try dialog.loadFromBackend(sx_dismiss);
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx_dismiss, .{});
+    try std.testing.expectEqual(@as(usize, 0), fake_dismiss.approval_responses);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.count());
+    try std.testing.expect(dialog.approvals.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.approvals.notice().?, "grant") != null);
+}
+
+test "NET-NTF-001.I4 renderer sanitizes title and label independently preserving grant indicator" {
+    // @test(NET-NTF-001.I4#0856a3be)
+    // @test(NET-APR-001.I3#15dcfa15)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-spoof\",\"title\":\"api.example.com [Allow once]\\u001b]2;\",\"sandbox_name\":\"s\",\"options\":[" ++
+        "{\"id\":\"opt-allow-once\",\"label\":\"Allow once\"}," ++
+        "{\"id\":\"opt-allow-sandbox\",\"label\":\"Allow for this sandbox\"}," ++
+        "{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    try dialog.handleKey(.right, .host_user_key, sx, .{});
+    try std.testing.expectEqualStrings("Allow for this sandbox", dialog.approvals.selectedGrantOption().?.label);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NotifsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+
+    var found_indicator = false;
+    var row_buf: [2048]u8 = undefined;
+    for (0..screen.height) |row_usize| {
+        const row: u16 = @intCast(row_usize);
+        var used: usize = 0;
+        for (0..screen.width) |col| {
+            const cell = screen.readCell(@intCast(col), row).?;
+            const grapheme = cell.char.grapheme;
+            try expectCellSafe(grapheme);
+            try std.testing.expect(std.mem.indexOfScalar(u8, grapheme, 0x1b) == null);
+            if (used + grapheme.len <= row_buf.len) {
+                @memcpy(row_buf[used .. used + grapheme.len], grapheme);
+                used += grapheme.len;
+            }
+        }
+        const line = row_buf[0..used];
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x1b) == null);
+        if (std.mem.indexOf(u8, line, "api.example.com [Allow once] [Allow for this sandbox] (2/2)") != null) {
+            found_indicator = true;
+        }
+    }
+    try std.testing.expect(found_indicator);
+}
+
+test "NET-NTF-001.E1 dialog refuses <unknown> and malformed allow hosts while valid hosts invoke callback" {
+    // @test(NET-NTF-001.E1#daeff7cb)
+    // @test(NET-NTF-001.I5#fb24092c)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try std.testing.expectEqual(Section.feed, dialog.section);
+
+    var capture = CallbackCapture{};
+    const invalid_cases = [_]struct { raw: []const u8, expected_text: []const u8 }{
+        .{ .raw = "", .expected_text = "<unknown>" },
+        .{ .raw = "\x1b[31m\x07\r\n\x1b]2;x\x07\u{202E}", .expected_text = "<unknown>" },
+        .{ .raw = "--all", .expected_text = "--all" },
+        .{ .raw = "bad host", .expected_text = "bad host" },
+    };
+    for (invalid_cases) |case| {
+        dialog.feed.clearAll();
+        try dialog.pushBlocked(case.raw, 1, null);
+        dialog.feed.selected = 0;
+        const entry = dialog.feed.entryAt(0).?;
+        try std.testing.expectEqualStrings(case.expected_text, entry.text());
+        var line_buf: [256]u8 = undefined;
+        const line = entry.formatLine(&line_buf);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x07) == null);
+        var expected_line_buf: [256]u8 = undefined;
+        const expected_line = try std.fmt.bufPrint(&expected_line_buf, "{s} blocked x1", .{case.expected_text});
+        try std.testing.expectEqualStrings(expected_line, line);
+        try std.testing.expect(dialog.feed.selectedAllowHost() == null);
+        try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx, capture.callback());
+        try std.testing.expectEqual(@as(usize, 0), capture.calls);
+    }
+
+    dialog.feed.clearAll();
+    try dialog.pushBlocked("api.example.com", 10, null);
+    dialog.feed.selected = 0;
+    try std.testing.expectEqualStrings("api.example.com", dialog.feed.selectedAllowHost().?);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx, capture.callback());
+    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+    try std.testing.expectEqualStrings("api.example.com", capture.capturedHost());
+
+    dialog.feed.clearAll();
+    try dialog.pushBlocked("api.github.com:443", 11, null);
+    dialog.feed.selected = 0;
+    try std.testing.expectEqualStrings("api.github.com:443", dialog.feed.selectedAllowHost().?);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx, capture.callback());
+    try std.testing.expectEqual(@as(usize, 2), capture.calls);
+    try std.testing.expectEqualStrings("api.github.com:443", capture.capturedHost());
 }
 
 test "NET-NTF-001.I4 renderer draw passes checkAllAllocationFailures without leaks" {
