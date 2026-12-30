@@ -732,7 +732,7 @@ pub fn prepareEnvironment(
             .agent = options.command.agent,
             .cli_name = options.command.cli_name,
             .derived_name = resolved_name.slice(),
-            .additional_workspaces = extra_mounts,
+            .additional_workspaces = missing_buf[0..missing_count],
             .create_if_missing = true,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -933,6 +933,8 @@ var signal_pending_num: std.atomic.Value(u32) = .init(0);
 var signal_resize_flag: std.atomic.Value(bool) = .init(false);
 
 fn posixSignalHandler(sig: std.c.SIG) callconv(.c) void {
+    const saved_errno = std.c._errno().*;
+    defer std.c._errno().* = saved_errno;
     const number: u32 = @backingInt(sig);
     const winch_num: u32 = @backingInt(std.posix.SIG.WINCH);
     if (number == winch_num) {
@@ -940,7 +942,7 @@ fn posixSignalHandler(sig: std.c.SIG) callconv(.c) void {
     } else {
         signal_pending_num.store(number, .release);
     }
-    const fd = signal_pipe_write_fd.load(.monotonic);
+    const fd = signal_pipe_write_fd.load(.acquire);
     if (fd >= 0) {
         var byte: [1]u8 = .{@as(u8, @truncate(number))};
         _ = std.c.write(fd, &byte, 1);
@@ -1122,18 +1124,17 @@ fn runAgentSession(
     };
     defer allocator.free(title_label);
 
-    session.enter(allocator, title_label) catch {
-        writeDiag(ctx.streams.stderr_fd, "perithek: failed to enter host terminal session\n");
-        return 1;
-    };
-
     // Teardown order (LIFO execution): vx -> manager -> session -> sig_guard.
     var sig_guard = SignalGuard.init() catch {
-        session.deinit();
         writeDiag(ctx.streams.stderr_fd, "perithek: failed to install signal handlers\n");
         return 1;
     };
     defer sig_guard.deinit();
+
+    session.enter(allocator, title_label) catch {
+        writeDiag(ctx.streams.stderr_fd, "perithek: failed to enter host terminal session\n");
+        return 1;
+    };
     defer session.deinit();
 
     const dims = queryTermSize(ctx.streams.stdin_fd, 24, 80);
@@ -1218,7 +1219,7 @@ fn runAgentSession(
             frame_aw.writer.end = 0;
         }
 
-        if ((fds[0].revents & std.posix.POLL.IN) != 0) {
+        if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
             var in_buf: [4096]u8 = undefined;
             const rc = std.c.read(ctx.streams.stdin_fd, &in_buf, in_buf.len);
             if (rc > 0) {
@@ -2985,9 +2986,14 @@ test "TRM-CLI-001 defaultEnvStore resolves existing local sbxenv.yaml and leaves
     // Without local sbxenv.yaml and without a YAML writer plugged in, aborts cleanly without writing YAML.
     var empty_tmp = std.testing.tmpDir(.{});
     defer empty_tmp.cleanup();
+    var empty_root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const empty_root_n = try empty_tmp.dir.realPath(std.testing.io, &empty_root_buf);
+    const missing_yaml = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{empty_root_buf[0..empty_root_n]});
+    defer allocator.free(missing_yaml);
     try std.testing.expectError(error.StoreWriteFailed, prepareEnvironment(allocator, .{
         .io = std.testing.io,
         .base_dir = empty_tmp.dir,
+        .local_path = missing_yaml,
         .command = .{ .agent = .claude },
         .workdir_basename = "work",
         .store = store,
