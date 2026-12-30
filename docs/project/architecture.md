@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:8761765894b02640badb0f50c1c018eee4a94626296c1e12a45e4de2d3d1be1b
+code_hash: sha256:d87695266f671281ae8d98a0126ac993c3d4f3eb4f619394f78af0c05769c154
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -25,11 +25,28 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
 | `network` | `src/network/mod.zig` | `security`, `config`, `sandbox`, `tui` | `NET-APR-001`, `NET-NTF-001`, `NET-POL-001` |
 | `secrets` | `src/secrets/mod.zig` | `security`, `sandbox`, `folders`, `tui` | `CRT-MGT-001` |
 
+## Implemented Module Files
+
+- `security` (`src/security/mod.zig`):
+  - `src/security/input.zig` — hostname, service, sandbox name, host/mount/target path, executable, daemon/approval/option/policy ID, and direct-argv validators (rejects shells).
+  - `src/security/display.zig` — UI text and window-title sanitization, OSC 2 title builder, and raw VT passthrough marker.
+  - `src/security/secret_buf.zig` — fixed-capacity zeroing `SecretBuffer`, safe-optimize check, generic failure messaging, leak detection, and redaction.
+  - `src/security/authz.zig` — origin-based user action authorization, CLI privilege checks, daemon/agent event ingest state, and modal focus state.
+- `config` (`src/config/mod.zig`):
+  - `src/config/config.zig` — XDG config/templates path resolution, `HostConfig` defaults/parsing/loading.
+  - `src/config/shortcut.zig` — keyboard chord parsing, equality, and canonical formatting.
+- `sandbox` (`src/sandbox/mod.zig`):
+  - `src/sandbox/naming.zig` — sandbox name validation, derivation, and resolution.
+  - `src/sandbox/backend.zig` — `SbxBackend` vtable contract, DTOs, and sanitized `BackendError` / `Outcome` types.
+  - `src/sandbox/cli_adapter.zig` — `CliSbxBackend` direct-argv adapter with pluggable `Runner` and secret stdin support.
+  - `src/sandbox/fake_backend.zig` — `FakeSbxBackend` fixture-backed in-memory test double recording calls and arguments.
+  - `src/sandbox/json_parsers.zig` — strict parsers for `ls`, `policy log`, `policy ls`, `approval ls`, `secret ls`, and NDJSON event lines.
+
 ## Composition Root & Integration Tests
 
 - `src/main.zig` is the sole composition root wiring all 8 domain modules into the `perithek` executable.
 - `tests/integration.zig` wires cross-domain integration tests across all 7 `tropis` ingress points.
-- `testdata/sbx/help/` stores read-only captured `sbx` CLI help fixtures backing `ADR-0002` and `SBX-BCK-001`.
+- `testdata/sbx/help/` stores read-only captured `sbx` CLI help fixtures and `testdata/sbx/json/` stores `sbx` JSON and negative parser fixtures backing `ADR-0002`, `SBX-BCK-001`, and `SBX-EVT-001`.
 
 ## Shared Test Primitives (Test-Only)
 
