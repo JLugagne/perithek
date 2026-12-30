@@ -30,7 +30,7 @@ ZIG_GLOBAL_CACHE="${CACHE_ROOT}/zig-global"
 ZIG_LOCAL_CACHE="${CACHE_ROOT}/zig-local"
 KCOV_CACHE="${CACHE_ROOT}/kcov"
 
-mkdir -p "${ZIG_GLOBAL_CACHE}" "${ZIG_LOCAL_CACHE}" "${KCOV_CACHE}"
+mkdir -p "${ZIG_GLOBAL_CACHE}" "${ZIG_LOCAL_CACHE}"
 
 MODE="${PERITHEK_ZIG_MODE:-auto}"
 TARGET="${PERITHEK_DOCKER_TARGET:-test}"
@@ -107,6 +107,7 @@ if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
     "${REPO_ROOT}"
 fi
 
+mkdir -p "${KCOV_CACHE}"
 # Mount current working directory (main repo OR any git worktree) at the canonical
 # /workspace path so Zig's path-keyed cache artifacts hit across all worktrees.
 docker_args=(
