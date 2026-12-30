@@ -24,9 +24,16 @@ pub const default_terminate_timeout_ms: u64 = 1500;
 /// Event types grounded in captured `testdata/sbx/json/events.json`. Any other
 /// type is unknown and handled as malformed per `SBX-EVT-001.E1`.
 pub const known_event_types = [_][]const u8{
-    "sandbox.lifecycle",
-    "network.blocked",
+    "policy.network",
+    "policy.approval",
     "approval.opened",
+    "approval.resolved",
+    "approval.dismissed",
+    "approval.created",
+    "sandbox.lifecycle",
+    "sandbox.ports",
+    "sync",
+    "network.blocked",
     "daemon.started",
 };
 
@@ -36,6 +43,22 @@ pub fn isKnownEventType(event_type: []const u8) bool {
         if (std.mem.eql(u8, event_type, known)) return true;
     }
     return false;
+}
+
+fn isApprovalEventType(event_type: []const u8) bool {
+    return std.mem.eql(u8, event_type, "approval.opened") or
+        std.mem.eql(u8, event_type, "policy.approval") or
+        std.mem.startsWith(u8, event_type, "approval.");
+}
+
+fn eventActionEquals(event: *const backend.Event, expected: []const u8) bool {
+    const action = event.action orelse return false;
+    return std.mem.eql(u8, action, expected);
+}
+
+fn isBlockedNetworkEvent(event: *const backend.Event) bool {
+    if (std.mem.eql(u8, event.event_type, "network.blocked")) return true;
+    return std.mem.eql(u8, event.event_type, "policy.network") and eventActionEquals(event, "blocked");
 }
 
 /// Result emitted by the allocation-free `LineFramer`.
@@ -444,6 +467,7 @@ const Hub = struct {
     state: resync.ResyncState,
     queue: ring_queue.RingQueue = .{},
     framer: LineFramer = .{}, // accessed only on stream-consumer thread (or single-threaded tests)
+    sync_completed: bool = false, // per stream session; accessed only on stream-consumer thread
     approvals_dirty: bool = false,
     external_reasons: std.atomic.Value(u8) = .init(0),
     wake_ctx: ?*anyopaque = null,
@@ -478,6 +502,11 @@ const Hub = struct {
         self.lock.acquire();
         self.state.markOffline(cause);
         self.lock.release();
+    }
+
+    fn resetStreamSession(self: *Hub) void {
+        self.framer.reset();
+        self.sync_completed = false;
     }
 
     fn feedChunk(self: *Hub, bytes: []const u8) error{OutOfMemory}!void {
@@ -591,12 +620,25 @@ const Hub = struct {
             return;
         }
 
+        // sync/complete marks the end of the initial snapshot burst for this stream session.
+        if (std.mem.eql(u8, owned.event_type, "sync") and eventActionEquals(&owned, "complete")) {
+            self.sync_completed = true;
+            return;
+        }
+
         // I2: filter strictly to active sandbox name; ignore unrelated, unnamed, and daemon-global events.
         const sname = owned.sandbox_name orelse return;
         if (!std.mem.eql(u8, sname, self.state.activeSandbox())) return;
 
-        const is_blocked = std.mem.eql(u8, owned.event_type, "network.blocked");
-        const is_approval_opened = std.mem.eql(u8, owned.event_type, "approval.opened");
+        // Pre-sync policy.network blocked snapshots are historical replay; startup/reconnect
+        // resync already establishes baselines, so they must not enqueue or inflate unread_count.
+        if (std.mem.eql(u8, owned.event_type, "policy.network") and eventActionEquals(&owned, "blocked") and owned.seq == null and !self.sync_completed) {
+            return;
+        }
+
+        const is_blocked = isBlockedNetworkEvent(&owned);
+        const is_approval = isApprovalEventType(owned.event_type);
+        const should_refresh_approvals = is_approval or is_blocked;
 
         // Baseline + unread update commits atomically under short lock sections with zero alloc/free.
         if (is_blocked) try self.applyLiveBlockedAlloc(owned.host);
@@ -604,12 +646,12 @@ const Hub = struct {
         self.lock.acquire();
         const push_res = self.queue.push(owned); // fixed 256-entry ring push never allocates
         moved_to_queue = true;
-        if (is_approval_opened) self.approvals_dirty = true;
+        if (should_refresh_approvals) self.approvals_dirty = true;
         self.lock.release();
 
         // Outside lock: release overflow-evicted event and wake worker via self-pipe.
         if (push_res.evicted) |old_ev| freeEvent(self.allocator, old_ev);
-        if (push_res.overflowed or is_approval_opened) self.signalWake();
+        if (push_res.overflowed or should_refresh_approvals) self.signalWake();
     }
 
     fn summary(self: *Hub) resync.Summary {
@@ -1103,8 +1145,8 @@ pub const EventWorker = struct {
     fn runPosixSession(self: *EventWorker) void {
         self.last_session_attached = false;
         self.last_session_loop_ms = 0;
-        // Fresh framing state per stream session: never leak partial bytes or discarding across reconnects.
-        self.hub.framer.reset();
+        // Fresh framing and sync state per stream session: never leak partial bytes or snapshot state across reconnects.
+        self.hub.resetStreamSession();
 
         _ = self.spawn_attempts.fetchAdd(1, .acq_rel);
         var argv = [_][]const u8{ self.program, "events", "--no-input", "--json" };
@@ -1223,6 +1265,7 @@ pub const EventWorker = struct {
     }
 
     fn runBackendSession(self: *EventWorker) void {
+        self.hub.resetStreamSession();
         self.last_session_attached = true;
         self.stream_attached.store(true, .release);
         defer self.stream_attached.store(false, .release);
@@ -1539,18 +1582,44 @@ test "SBX-EVT-001.I2 filters arrived events to active sandbox name on ground-tru
     try hub.feedChunk(input);
 
     const s = hub.summary();
-    try std.testing.expectEqual(@as(usize, 3), s.queue_len);
-    try std.testing.expectEqual(@as(u64, 1), s.unread_count); // only evt-2 (network.blocked for claude-demo)
-    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("registry.npmjs.org"));
+    try std.testing.expectEqual(@as(usize, 8), s.queue_len);
+    try std.testing.expectEqual(@as(u64, 2), s.unread_count); // live policy.network blocked + legacy network.blocked
+    try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("registry.npmjs.org")); // pre-sync snapshot replay skipped
+    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("blocked-live.example.com"));
+    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("legacy.example.com"));
     try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("ads.example.com")); // other-sandbox ignored
     try std.testing.expectEqual(@as(u64, 0), s.malformed_count);
 
-    const expected_ids = [_][]const u8{ "evt-1", "evt-2", "evt-4" };
-    for (expected_ids) |expected_id| {
+    const expected_types = [_][]const u8{
+        "sandbox.lifecycle",
+        "sandbox.ports",
+        "policy.network",
+        "policy.network",
+        "policy.network",
+        "policy.approval",
+        "approval.opened",
+        "network.blocked",
+    };
+    const expected_hosts = [_]?[]const u8{
+        null,
+        null,
+        "api.example.com",
+        "blocked-live.example.com",
+        "allowed-live.example.com",
+        null,
+        null,
+        "legacy.example.com",
+    };
+    for (expected_types, expected_hosts) |expected_type, expected_host| {
         const ev = hub.popEvent() orelse return error.MissingExpectedEvent;
         defer freeEvent(allocator, ev);
-        try std.testing.expectEqualStrings(expected_id, ev.id.?);
+        try std.testing.expectEqualStrings(expected_type, ev.event_type);
         try std.testing.expectEqualStrings("claude-demo", ev.sandbox_name.?);
+        if (expected_host) |host| {
+            try std.testing.expectEqualStrings(host, ev.host.?);
+        } else {
+            try std.testing.expect(ev.host == null);
+        }
     }
 
     // Prefix/suffix and case variants of sandbox name must not match.
@@ -1558,7 +1627,7 @@ test "SBX-EVT-001.I2 filters arrived events to active sandbox name on ground-tru
     try hub.feedChunk("{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo.other\",\"data\":{\"host\":\"suffix.example.com\"}}\n");
     try hub.feedChunk("{\"type\":\"network.blocked\",\"data\":{\"host\":\"noname.example.com\"}}\n");
     try std.testing.expectEqual(@as(usize, 0), hub.summary().queue_len);
-    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(u64, 2), hub.summary().unread_count);
     try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
 }
 
@@ -1592,6 +1661,144 @@ test "SBX-EVT-001.S1 live blocked events enqueue, update baselines, and incremen
     hub.setDialogOpen(false);
     try hub.feedChunk(l2);
     try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+}
+
+test "SBX-EVT-001.S1 policy.network snapshot replay, sync complete, and live blocked refresh alerts" {
+    // @test(SBX-EVT-001.S1#cc2dccf9)
+    // @test(SBX-EVT-001.I2#24f053d6)
+    const allocator = std.testing.allocator;
+    var hub = try Hub.init(allocator, "claude-demo");
+    defer hub.deinit();
+
+    // Initial sbx v0.54.1 snapshot burst: pre-sync events carry no seq field.
+    try hub.feedChunk(
+        "{\"type\":\"sandbox.lifecycle\",\"action\":\"started\",\"sandbox_name\":\"claude-demo\",\"data\":{\"status\":\"running\"}}\n" ++
+            "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"protocol\":\"tcp\"}}\n" ++
+            "{\"type\":\"policy.network\",\"action\":\"allowed\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"api.example.com\",\"reason\":\"matched allow rule\"}}\n" ++
+            "{\"type\":\"policy.network\",\"action\":\"blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"snapshot.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n",
+    );
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(usize, 3), hub.summary().queue_len);
+    try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("snapshot.example.com"));
+    try std.testing.expect(!hub.takeApprovalsDirty());
+
+    try hub.feedChunk("{\"type\":\"sync\",\"action\":\"complete\"}\n");
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(usize, 3), hub.summary().queue_len);
+
+    // Live post-sync blocked event WITH seq: unread + baseline + queue + live approvals refresh.
+    try hub.feedChunk("{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":1,\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"live-blocked.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n");
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("live-blocked.example.com"));
+    try std.testing.expectEqual(@as(usize, 4), hub.summary().queue_len);
+    try std.testing.expect(hub.takeApprovalsDirty());
+    try std.testing.expect(!hub.takeApprovalsDirty());
+
+    // Live post-sync blocked event WITHOUT seq is also live once sync_completed is true.
+    try hub.feedChunk("{\"type\":\"policy.network\",\"action\":\"blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"post-sync.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n");
+    try std.testing.expectEqual(@as(u64, 2), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("post-sync.example.com"));
+    try std.testing.expectEqual(@as(usize, 5), hub.summary().queue_len);
+    try std.testing.expect(hub.takeApprovalsDirty());
+
+    // Live blocked event for an unrelated sandbox is ignored (SBX-EVT-001.I2).
+    try hub.feedChunk("{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":2,\"sandbox_name\":\"other-sandbox\",\"data\":{\"host\":\"other-live.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n");
+    try std.testing.expectEqual(@as(u64, 2), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(usize, 5), hub.summary().queue_len);
+    try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("other-live.example.com"));
+
+    // Allowed live event accepted with zero unread and no approvals refresh.
+    try hub.feedChunk("{\"type\":\"policy.network\",\"action\":\"allowed\",\"seq\":3,\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"allowed-live.example.com\",\"reason\":\"matched allow rule\"}}\n");
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(u64, 2), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(usize, 6), hub.summary().queue_len);
+    try std.testing.expect(!hub.takeApprovalsDirty());
+
+    var drained: [8]backend.Event = undefined;
+    const n = hub.drainEvents(&drained);
+    defer for (drained[0..n]) |*ev| ev.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 6), n);
+    for (drained[0..n]) |ev| {
+        if (ev.host) |host| {
+            try std.testing.expect(!std.mem.eql(u8, host, "snapshot.example.com"));
+            try std.testing.expect(!std.mem.eql(u8, host, "other-live.example.com"));
+        }
+    }
+}
+
+test "SBX-EVT-001.S1 policy.network blocked with seq is live even before sync completes" {
+    // @test(SBX-EVT-001.S1#cc2dccf9)
+    const allocator = std.testing.allocator;
+    var hub = try Hub.init(allocator, "claude-demo");
+    defer hub.deinit();
+
+    try hub.feedChunk("{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":7,\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"seq-pre-sync.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n");
+    try std.testing.expectEqual(@as(u64, 0), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(u64, 1), hub.baselineForHost("seq-pre-sync.example.com"));
+    try std.testing.expectEqual(@as(usize, 1), hub.summary().queue_len);
+    try std.testing.expect(hub.takeApprovalsDirty());
+
+    // Unsequenced snapshot event before sync still gets ignored.
+    try hub.feedChunk("{\"type\":\"policy.network\",\"action\":\"blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"snapshot-still-ignored.example.com\",\"reason\":\"No matching allow rule (default deny)\"}}\n");
+    try std.testing.expectEqual(@as(u64, 1), hub.summary().unread_count);
+    try std.testing.expectEqual(@as(usize, 1), hub.summary().queue_len);
+    try std.testing.expectEqual(@as(u64, 0), hub.baselineForHost("snapshot-still-ignored.example.com"));
+}
+
+test "SBX-EVT-001.E1 accepts sbx v0.54.1 event families and rejects truly unknown types" {
+    // @test(SBX-EVT-001.E1#232e46f4)
+    const known = [_][]const u8{
+        "policy.network",
+        "policy.approval",
+        "approval.opened",
+        "approval.resolved",
+        "approval.dismissed",
+        "approval.created",
+        "sandbox.lifecycle",
+        "sandbox.ports",
+        "sync",
+        "network.blocked",
+        "daemon.started",
+    };
+    for (known) |event_type| {
+        try std.testing.expect(isKnownEventType(event_type));
+    }
+    try std.testing.expect(!isKnownEventType("unknown.future.event"));
+    try std.testing.expect(!isKnownEventType("garbage.type"));
+    try std.testing.expect(!isKnownEventType("network.unknown_kind"));
+
+    const allocator = std.testing.allocator;
+    var hub = try Hub.init(allocator, "claude-demo");
+    defer hub.deinit();
+
+    try hub.feedChunk(
+        "{\"type\":\"sandbox.lifecycle\",\"action\":\"started\",\"sandbox_name\":\"claude-demo\",\"data\":{}}\n" ++
+            "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"sandbox_name\":\"claude-demo\",\"data\":{\"protocol\":\"tcp\"}}\n" ++
+            "{\"type\":\"policy.network\",\"action\":\"allowed\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"allowed.example.com\",\"reason\":\"matched allow rule\"}}\n" ++
+            "{\"type\":\"sync\",\"action\":\"complete\"}\n" ++
+            "{\"type\":\"policy.approval\",\"action\":\"opened\",\"sandbox_name\":\"claude-demo\",\"data\":{\"message\":\"a\"}}\n" ++
+            "{\"type\":\"approval.opened\",\"action\":\"opened\",\"sandbox_name\":\"claude-demo\",\"data\":{\"message\":\"b\"}}\n" ++
+            "{\"type\":\"approval.resolved\",\"action\":\"resolved\",\"sandbox_name\":\"claude-demo\",\"data\":{}}\n" ++
+            "{\"type\":\"approval.dismissed\",\"action\":\"dismissed\",\"sandbox_name\":\"claude-demo\",\"data\":{}}\n" ++
+            "{\"type\":\"approval.created\",\"action\":\"created\",\"sandbox_name\":\"claude-demo\",\"data\":{}}\n" ++
+            "{\"type\":\"daemon.started\",\"action\":\"started\",\"data\":{}}\n",
+    );
+    const s = hub.summary();
+    try std.testing.expectEqual(@as(u64, 0), s.malformed_count);
+    try std.testing.expectEqual(@as(u64, 0), s.unread_count);
+    try std.testing.expectEqual(@as(usize, 8), s.queue_len);
+    try std.testing.expect(hub.takeApprovalsDirty()); // policy.approval/approval.* mark approvals dirty
+
+    try hub.feedChunk(
+        "{\"type\":\"unknown.future.event\",\"sandbox_name\":\"claude-demo\"}\n" ++
+            "{\"type\":\"garbage.type\",\"sandbox_name\":\"claude-demo\"}\n",
+    );
+    try std.testing.expectEqual(@as(u64, 2), hub.summary().malformed_count);
+    try std.testing.expectEqual(@as(usize, 8), hub.summary().queue_len);
 }
 
 test "SBX-EVT-001.I5 overflow sets resync flag and drops oldest non-approval via ingestion" {
@@ -1874,6 +2081,189 @@ test "SBX-EVT-001.S1 threaded worker consumes FakeSbxBackend stream with zero po
     try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
     try std.testing.expectEqual(@as(usize, 0), fake.deny_calls);
     try std.testing.expectEqual(@as(usize, 0), fake.approval_responses);
+}
+
+test "SBX-EVT-001.S1 live policy.network blocked refreshes approvals without restarting worker" {
+    // @test(SBX-EVT-001.S1#cc2dccf9)
+    // @integration(SBX-EVT-001.S1#cc2dccf9)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmpl =
+        \\$SIG{TERM} = sub { exit 0; };
+        \\print '{"type":"sandbox.lifecycle","action":"started","sandbox_name":"claude-demo","data":{}}', "\n";
+        \\print '{"type":"sandbox.ports","action":"published","sandbox_name":"claude-demo","data":{"protocol":"tcp"}}', "\n";
+        \\print '{"type":"policy.network","action":"allowed","sandbox_name":"claude-demo","data":{"host":"api.example.com","reason":"matched allow rule"}}', "\n";
+        \\print '{"type":"policy.network","action":"blocked","sandbox_name":"claude-demo","data":{"host":"snapshot.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\print '{"type":"sync","action":"complete"}', "\n";
+        \\until (-e "TRIGGERFILE") { select(undef, undef, undef, 0.01); }
+        \\print '{"type":"policy.network","action":"blocked","seq":1,"sandbox_name":"claude-demo","data":{"host":"live-blocked.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\while (1) { select(undef, undef, undef, 0.05); }
+    ;
+    const trigger_path = try std.fmt.allocPrint(allocator, "{s}/{s}/trigger.flag", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path[0..] });
+    defer allocator.free(trigger_path);
+    const body = try replaceAllAlloc(allocator, tmpl, "TRIGGERFILE", trigger_path);
+    defer allocator.free(body);
+    const script = try writePerlScript(allocator, &tmp, body);
+    defer allocator.free(script);
+
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[]}",
+    });
+    var atomic_b = AtomicBackend{ .fake = &fake };
+
+    const worker = try EventWorker.start(allocator, atomic_b.asBackend(), .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .program = script,
+        .initial_backoff_ms = 40,
+        .max_backoff_ms = 160,
+        .terminate_timeout_ms = 500,
+    });
+    defer worker.deinit();
+
+    const CtxReady = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            const s = w.summary();
+            return s.initialized and w.spawnAttempts() >= 1 and !s.offline;
+        }
+    };
+    CtxReady.w = worker;
+    try std.testing.expect(waitUntil(3000, CtxReady.cond));
+    try std.testing.expectEqual(@as(usize, 0), worker.summary().open_approvals);
+    const approvals_before = atomic_b.approvals_calls.load(.acquire);
+
+    // Daemon now exposes a new pending approval; only the live blocked event can trigger refresh.
+    atomic_b.setApprovals("[{\"id\":\"apr-live\",\"title\":\"Allow live blocked host\",\"sandbox_name\":\"claude-demo\",\"options\":[]}]");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "trigger.flag", .data = "go" });
+
+    const CtxLive = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            const s = w.summary();
+            return s.unread_count == 1 and s.open_approvals == 1;
+        }
+    };
+    CtxLive.w = worker;
+    try std.testing.expect(waitUntil(3000, CtxLive.cond));
+
+    const s = worker.summary();
+    try std.testing.expectEqual(@as(u64, 0), s.malformed_count);
+    try std.testing.expectEqual(@as(u64, 1), s.unread_count);
+    try std.testing.expect(atomic_b.approvals_calls.load(.acquire) >= approvals_before + 1);
+    try std.testing.expectEqual(@as(u64, 1), worker.spawnAttempts()); // no restart/reconnect needed
+
+    var events: [8]backend.Event = undefined;
+    const n = worker.drainEvents(&events);
+    defer for (events[0..n]) |ev| freeEvent(allocator, ev);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    var found_live = false;
+    for (events[0..n]) |ev| {
+        if (ev.host) |host| {
+            try std.testing.expect(!std.mem.eql(u8, host, "snapshot.example.com"));
+            if (std.mem.eql(u8, host, "live-blocked.example.com")) found_live = true;
+        }
+    }
+    try std.testing.expect(found_live);
+
+    worker.stopAndJoin();
+    try std.testing.expect(worker.hasStopped());
+}
+
+test "SBX-EVT-001.S1 reconnect resets sync_completed so snapshot replay is not double-counted" {
+    // @test(SBX-EVT-001.S1#cc2dccf9)
+    // @integration(SBX-EVT-001.S1#cc2dccf9)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body =
+        \\my $cf = "COUNTFILE";
+        \\my $n = 0;
+        \\if (open my $in, "<", $cf) { my $v = <$in>; close $in; $n = int($v // 0); }
+        \\$n++;
+        \\open my $out, ">", $cf or die $!; print $out "$n\n"; close $out;
+        \\$SIG{TERM} = sub { exit 0; };
+        \\print '{"type":"sandbox.lifecycle","action":"started","sandbox_name":"claude-demo","data":{}}', "\n";
+        \\print '{"type":"sandbox.ports","action":"published","sandbox_name":"claude-demo","data":{"protocol":"tcp"}}', "\n";
+        \\print '{"type":"policy.network","action":"allowed","sandbox_name":"claude-demo","data":{"host":"api.example.com","reason":"matched allow rule"}}', "\n";
+        \\if ($n == 1) {
+        \\    print '{"type":"policy.network","action":"blocked","sandbox_name":"claude-demo","data":{"host":"snapshot1.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\    print '{"type":"sync","action":"complete"}', "\n";
+        \\    print '{"type":"policy.network","action":"blocked","seq":1,"sandbox_name":"claude-demo","data":{"host":"live1.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\    exit 0;
+        \\}
+        \\print '{"type":"policy.network","action":"blocked","sandbox_name":"claude-demo","data":{"host":"snapshot2.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\print '{"type":"sync","action":"complete"}', "\n";
+        \\print '{"type":"policy.network","action":"blocked","seq":2,"sandbox_name":"claude-demo","data":{"host":"live2.example.com","reason":"No matching allow rule (default deny)"}}', "\n";
+        \\while (1) { select(undef, undef, undef, 0.05); }
+    ;
+    const cf_path = try std.fmt.allocPrint(allocator, "{s}/{s}/attempts.txt", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path[0..] });
+    defer allocator.free(cf_path);
+    const script_body = try replaceAllAlloc(allocator, body, "COUNTFILE", cf_path);
+    defer allocator.free(script_body);
+    const script = try writePerlScript(allocator, &tmp, script_body);
+    defer allocator.free(script);
+
+    var fake = fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+        .policy_log_json = "{\"blocked\":[{\"host\":\"live1.example.com\",\"count\":1}]}",
+    });
+    var atomic_b = AtomicBackend{ .fake = &fake };
+
+    const worker = try EventWorker.start(allocator, atomic_b.asBackend(), .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .program = script,
+        .initial_backoff_ms = 50,
+        .max_backoff_ms = 160,
+        .terminate_timeout_ms = 500,
+    });
+    defer worker.deinit();
+
+    const Ctx = struct {
+        var w: *EventWorker = undefined;
+        fn cond() bool {
+            const s = w.summary();
+            return w.spawnAttempts() >= 2 and s.queue_len >= 8 and !s.offline;
+        }
+    };
+    Ctx.w = worker;
+    try std.testing.expect(waitUntil(5000, Ctx.cond));
+    sys.sleepMs(120);
+
+    const s = worker.summary();
+    try std.testing.expectEqual(@as(u64, 0), s.malformed_count);
+    try std.testing.expectEqual(@as(u64, 2), s.unread_count); // live1 + live2 only; no reconnect snapshot double-count
+    try std.testing.expectEqual(@as(usize, 8), s.queue_len);
+    try std.testing.expectEqual(@as(u64, 0), worker.baselineForHost("snapshot1.example.com"));
+    try std.testing.expectEqual(@as(u64, 0), worker.baselineForHost("snapshot2.example.com"));
+    try std.testing.expectEqual(@as(u64, 1), worker.baselineForHost("live2.example.com"));
+
+    var events: [12]backend.Event = undefined;
+    const n = worker.drainEvents(&events);
+    defer for (events[0..n]) |ev| freeEvent(allocator, ev);
+    try std.testing.expectEqual(@as(usize, 8), n);
+    var found_live1 = false;
+    var found_live2 = false;
+    for (events[0..n]) |ev| {
+        if (ev.host) |host| {
+            try std.testing.expect(!std.mem.eql(u8, host, "snapshot1.example.com"));
+            try std.testing.expect(!std.mem.eql(u8, host, "snapshot2.example.com"));
+            if (std.mem.eql(u8, host, "live1.example.com")) found_live1 = true;
+            if (std.mem.eql(u8, host, "live2.example.com")) found_live2 = true;
+        }
+    }
+    try std.testing.expect(found_live1);
+    try std.testing.expect(found_live2);
+
+    worker.stopAndJoin();
+    try std.testing.expect(worker.hasStopped());
 }
 
 test "SBX-EVT-001.I3 and ADR zero periodic polling and recreation trigger full resync on healthy stream" {

@@ -25,10 +25,12 @@ fn dotFamilyMatches(text: []const u8, family: []const u8) bool {
         text[family.len] == '.';
 }
 
-/// Returns true when the event type belongs to the approval family (`approval` or
-/// `approval.*`), matching `sbx events` dot-boundary family semantics.
+/// Returns true when the event type belongs to the approval family (`approval`,
+/// `approval.*`, `policy.approval`, or `policy.approval.*`), matching `sbx events`
+/// dot-boundary family semantics.
 pub fn isApprovalType(event_type: []const u8) bool {
-    return dotFamilyMatches(event_type, "approval");
+    return dotFamilyMatches(event_type, "approval") or
+        dotFamilyMatches(event_type, "policy.approval");
 }
 
 /// Returns true when an event is an approval event (protected from eviction by
@@ -251,10 +253,36 @@ test "SBX-EVT-001.I5 approval family matching is dot-boundary exact" {
     try std.testing.expect(isApprovalType("approval"));
     try std.testing.expect(isApprovalType("approval.opened"));
     try std.testing.expect(isApprovalType("approval.resolved"));
+    try std.testing.expect(isApprovalType("policy.approval"));
+    try std.testing.expect(isApprovalType("policy.approval.resolved"));
     try std.testing.expect(!isApprovalType("approvalist"));
     try std.testing.expect(!isApprovalType("approvals.opened"));
+    try std.testing.expect(!isApprovalType("policy.approvalist"));
     try std.testing.expect(!isApprovalType("network.blocked"));
     try std.testing.expect(!isApprovalType(""));
+}
+
+test "SBX-EVT-001.I5 overflow preserves policy.approval events" {
+    // @test(SBX-EVT-001.I5#514aac7d)
+    const allocator = std.testing.allocator;
+    var ring = RingQueue{};
+    defer ring.deinit(allocator);
+
+    for (0..capacity) |i| {
+        var tag: [32]u8 = undefined;
+        const tag_slice = std.fmt.bufPrint(&tag, "tag-{d}", .{i}) catch unreachable;
+        const et = if (i == 0) "policy.approval" else "network.blocked";
+        const res = ring.push(try makeEvent(allocator, et, "claude-demo", tag_slice));
+        if (res.evicted) |old| freeEvent(allocator, old);
+    }
+    const res = ring.push(try makeEvent(allocator, "policy.network", "claude-demo", "overflow-new"));
+    defer if (res.evicted) |old| freeEvent(allocator, old);
+
+    try std.testing.expect(res.overflowed);
+    try std.testing.expectEqualStrings("tag-1", res.evicted.?.id.?);
+    const oldest = ring.getAt(0).?;
+    try std.testing.expectEqualStrings("policy.approval", oldest.event_type);
+    try std.testing.expectEqualStrings("tag-0", oldest.id.?);
 }
 
 test "SBX-EVT-001.I5 overflow drops oldest non-approval and preserves approvals" {

@@ -1174,7 +1174,7 @@ test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {
         .err => return error.TestUnexpectedResult,
     }
     try expectCapturedArgv(&capture, &.{ "sbx", "events", "--no-input", "--json" });
-    try std.testing.expectEqual(@as(usize, 5), collector.events);
+    try std.testing.expectEqual(@as(usize, 12), collector.events);
     try std.testing.expectEqual(@as(usize, 0), collector.malformed);
     try std.testing.expectEqualStrings("daemon.started", collector.last_type_buf[0..collector.last_type_len]);
 }

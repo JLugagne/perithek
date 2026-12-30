@@ -1,5 +1,12 @@
-{"id":"evt-1","type":"sandbox.lifecycle","action":"created","timestamp":"2026-12-29T10:00:00Z","seq":1,"sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{}}
-{"id":"evt-2","type":"network.blocked","action":"blocked","created_at":"2026-12-29T10:00:05Z","seq":2,"sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host":"registry.npmjs.org","port":443,"protocol":"tcp","message":"blocked by default deny"}}
-{"id":"evt-3","type":"network.blocked","action":"blocked","created_at":"2026-12-29T10:00:06Z","seq":3,"sandbox_id":"sbx-456","sandbox_name":"other-sandbox","data":{"host":"ads.example.com","port":443,"protocol":"tcp"}}
-{"id":"evt-4","type":"approval.opened","action":"opened","timestamp":"2026-12-29T10:01:00Z","seq":4,"sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"message":"approval requested"}}
-{"id":"evt-5","type":"daemon.started","action":"started","timestamp":"2026-12-29T09:59:59Z","seq":5,"data":{}}
+{"type":"sandbox.lifecycle","action":"started","timestamp":"2026-12-30T10:00:00Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"status":"running"}}
+{"type":"sandbox.ports","action":"published","timestamp":"2026-12-30T10:00:01Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host_ip":"127.0.0.1","host_port":8080,"sandbox_port":80,"protocol":"tcp","url":"http://localhost:8080","name":"web"}}
+{"type":"policy.network","action":"allowed","timestamp":"2026-12-30T10:00:02Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host":"api.example.com","port":443,"protocol":"tcp","count":7,"rule":"allow api.example.com","reason":"matched allow rule"}}
+{"type":"policy.network","action":"blocked","timestamp":"2026-12-30T10:00:03Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host":"registry.npmjs.org","port":443,"protocol":"tcp","count":3,"rule":"default deny","reason":"No matching allow rule (default deny)"}}
+{"type":"policy.network","action":"blocked","timestamp":"2026-12-30T10:00:04Z","sandbox_id":"sbx-456","sandbox_name":"other-sandbox","data":{"host":"ads.example.com","port":443,"protocol":"tcp","count":1,"reason":"No matching allow rule (default deny)"}}
+{"type":"sync","action":"complete"}
+{"type":"policy.network","action":"blocked","seq":1,"timestamp":"2026-12-30T10:01:00Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host":"blocked-live.example.com","port":443,"protocol":"tcp","count":1,"rule":"default deny","reason":"No matching allow rule (default deny)"}}
+{"type":"policy.network","action":"allowed","seq":2,"timestamp":"2026-12-30T10:01:01Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host":"allowed-live.example.com","port":443,"protocol":"tcp","count":1,"reason":"matched allow rule"}}
+{"type":"policy.approval","action":"opened","seq":3,"timestamp":"2026-12-30T10:01:02Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"id":"apr-123","title":"Allow network access to blocked-live.example.com","message":"approval requested"}}
+{"type":"approval.opened","action":"opened","seq":4,"timestamp":"2026-12-30T10:01:03Z","sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"message":"approval requested"}}
+{"id":"evt-legacy","type":"network.blocked","action":"blocked","created_at":"2026-12-30T10:01:04Z","seq":5,"sandbox_id":"sbx-123","sandbox_name":"claude-demo","data":{"host":"legacy.example.com","port":443,"protocol":"tcp","message":"blocked by default deny"}}
+{"type":"daemon.started","action":"started","timestamp":"2026-12-30T09:59:59Z","seq":6,"data":{}}
