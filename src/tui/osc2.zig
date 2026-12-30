@@ -107,12 +107,15 @@ pub const Osc2Controller = struct {
         self.bell_alert = enabled;
     }
 
-    /// Replace open-approval and unread counters.
+    /// Replace open-approval and unread counters, enforcing zero unread while the
+    /// Notifications & Approvals dialog is open.
     /// @implements(TUI-OSC-001.I1#36a2020f)
+    /// @implements(TUI-OSC-001.I4#b4f510a2)
     pub fn setCounters(self: *Osc2Controller, open_approvals: u64, unread_count: u64) void {
-        if (self.open_approvals == open_approvals and self.unread_count == unread_count) return;
+        const effective_unread: u64 = if (self.dialog_open) 0 else unread_count;
+        if (self.open_approvals == open_approvals and self.unread_count == effective_unread) return;
         self.open_approvals = open_approvals;
-        self.unread_count = unread_count;
+        self.unread_count = effective_unread;
         self.title_dirty = true;
     }
 
@@ -467,6 +470,55 @@ test "TUI-OSC-001.S2 opening approvals resets unread from 3 to 0 and immediately
     const updated = try fw.take(allocator);
     defer allocator.free(updated);
     try expectEqualStrings("\x1b]2;[!1] perithek · opencode (my-box)\x07", updated);
+}
+
+test "TUI-OSC-001.I4 setCounters enforces zero unread while approvals dialog is open" {
+    // @test(TUI-OSC-001.I4#b4f510a2)
+    const allocator = std.testing.allocator;
+    var fw = FakeWriter{};
+    defer fw.deinit(allocator);
+    var ctl = try Osc2Controller.init(allocator, .{
+        .agent = "opencode",
+        .sandbox = "my-box",
+        .writer = fw.port(),
+    });
+    defer ctl.deinit();
+    ctl.setCounters(0, 4);
+    try ctl.flush();
+    {
+        const out = try fw.take(allocator);
+        defer allocator.free(out);
+        try expectEqualStrings("\x1b]2;[!4] perithek · opencode (my-box)\x07", out);
+    }
+
+    try ctl.enterApprovalsDialog();
+    try expect(ctl.dialog_open);
+    {
+        const out = try fw.take(allocator);
+        defer allocator.free(out);
+        try expectEqualStrings("\x1b]2;perithek · opencode (my-box)\x07", out);
+    }
+    // Standalone caller cannot re-inflate unread while dialog remains open.
+    ctl.setCounters(2, 9);
+    try expectEqual(@as(u64, 0), ctl.unread_count);
+    try expectEqual(@as(u64, 2), ctl.totalAlerts());
+    try ctl.flush();
+    {
+        const out = try fw.take(allocator);
+        defer allocator.free(out);
+        try expectEqualStrings("\x1b]2;[!2] perithek · opencode (my-box)\x07", out);
+    }
+    // Leaving the dialog allows unread counts again.
+    ctl.leaveApprovalsDialog();
+    ctl.setCounters(2, 9);
+    try expectEqual(@as(u64, 9), ctl.unread_count);
+    try expectEqual(@as(u64, 11), ctl.totalAlerts());
+    try ctl.flush();
+    {
+        const out = try fw.take(allocator);
+        defer allocator.free(out);
+        try expectEqualStrings("\x1b]2;[!11] perithek · opencode (my-box)\x07", out);
+    }
 }
 
 test "TUI-OSC-001.I4 ResyncState integration suppresses unread while dialog open and counts reconnect deltas" {

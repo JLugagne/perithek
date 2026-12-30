@@ -118,19 +118,45 @@ pub fn captureExitTail(allocator: std.mem.Allocator, vt_state: *terminal.vt.VtSt
     out.len = pos;
 }
 
-fn writeFdRawOnce(fd: c_int, bytes: []const u8) osc2.WriteError!void {
+const max_frame_write_retries: usize = 64;
+const max_write_backoff_ms: u64 = 10;
+
+fn sleepMs(ms: u64) void {
+    var req = std.posix.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * std.time.ns_per_ms),
+    };
+    _ = std.c.nanosleep(&req, null);
+}
+
+fn writeBackoffMs(attempt: usize) u64 {
+    const shift: u6 = @intCast(@min(attempt, 4));
+    return @min(@as(u64, 1) << shift, max_write_backoff_ms);
+}
+
+/// Retry transient EAGAIN on rendered vaxis frames with bounded backoff.
+/// Returns `error.WouldBlock` only when nothing was written yet; once a prefix
+/// is on the wire the remainder is completed so a frame is never left partial.
+fn writeFrameAll(fd: c_int, bytes: []const u8) osc2.WriteError!void {
     if (fd < 0) return error.WriteFailed;
     var offset: usize = 0;
+    var retries: usize = 0;
     while (offset < bytes.len) {
         const rc = std.c.write(fd, bytes[offset..].ptr, bytes.len - offset);
         if (rc > 0) {
             offset += @intCast(rc);
+            retries = 0;
             continue;
         }
         if (rc == 0) return error.WriteFailed;
         const err = std.posix.errno(rc);
         if (err == .INTR) continue;
-        if (err == .AGAIN) return error.WouldBlock;
+        if (err == .AGAIN) {
+            if (offset == 0 and retries >= max_frame_write_retries) return error.WouldBlock;
+            retries += 1;
+            sleepMs(writeBackoffMs(retries));
+            continue;
+        }
         return error.WriteFailed;
     }
 }
@@ -222,10 +248,49 @@ fn mapRouterError(err: router_mod.Error) LoopError {
 
 const OscWriter = struct {
     fd: c_int,
+    partial_retries: usize = 0,
 
     fn write(ctx: ?*anyopaque, bytes: []const u8) osc2.WriteError!void {
         const self: *OscWriter = @ptrCast(@alignCast(ctx.?));
-        return writeFdRawOnce(self.fd, bytes);
+        return self.writeBytes(bytes);
+    }
+
+    const RawWriteFn = *const fn (fd: c_int, ctx: ?*anyopaque, bytes: []const u8) isize;
+
+    fn rawWriteFd(fd: c_int, _: ?*anyopaque, bytes: []const u8) isize {
+        return std.c.write(fd, bytes.ptr, bytes.len);
+    }
+
+    fn writeBytes(self: *OscWriter, bytes: []const u8) osc2.WriteError!void {
+        return self.writeBytesWith(bytes, null, rawWriteFd);
+    }
+
+    fn writeBytesWith(self: *OscWriter, bytes: []const u8, ctx: ?*anyopaque, raw: RawWriteFn) osc2.WriteError!void {
+        if (self.fd < 0) return error.WriteFailed;
+        var offset: usize = 0;
+        var attempt: usize = 0;
+        while (offset < bytes.len) {
+            const rc = raw(self.fd, ctx, bytes[offset..]);
+            if (rc > 0) {
+                offset += @intCast(rc);
+                attempt = 0;
+                continue;
+            }
+            if (rc == 0) return error.WriteFailed;
+            const err = std.posix.errno(rc);
+            if (err == .INTR) continue;
+            if (err == .AGAIN) {
+                if (offset == 0) return error.WouldBlock;
+                // Never leave a partially written OSC 2 prefix on the terminal:
+                // finish the in-flight sequence before returning so subsequent
+                // vaxis frames cannot be glued onto an unterminated escape.
+                self.partial_retries += 1;
+                attempt += 1;
+                sleepMs(writeBackoffMs(attempt));
+                continue;
+            }
+            return error.WriteFailed;
+        }
     }
 
     fn port(self: *OscWriter) osc2.Writer {
@@ -248,19 +313,27 @@ const OverlayState = struct {
 
     fn notice(ctx: ?*anyopaque, note: router_mod.Notice) void {
         const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        self.handleNotice(note);
+    }
+
+    fn handleNotice(self: *OverlayState, note: router_mod.Notice) void {
         switch (note.kind) {
             .dialog_opened => {
-                self.worker.setDialogOpen(true);
                 if (note.dialog_kind) |kind| {
                     if (kind == .approvals) {
+                        self.worker.setDialogOpen(true);
                         self.worker.clearUnread();
                         self.osc2_ctl.enterApprovalsDialog() catch {};
                     }
                 }
             },
             .dialog_closed => {
-                self.worker.setDialogOpen(false);
-                self.osc2_ctl.leaveApprovalsDialog();
+                if (note.dialog_kind) |kind| {
+                    if (kind == .approvals) {
+                        self.worker.setDialogOpen(false);
+                        self.osc2_ctl.leaveApprovalsDialog();
+                    }
+                }
             },
             .recreation_started => {
                 self.osc2_ctl.resetForRecreation();
@@ -274,6 +347,90 @@ const OverlayState = struct {
         .dialogPaste = dialogPaste,
         .overlayMouse = overlayMouse,
         .notice = notice,
+    };
+};
+
+const SessionTerminal = struct {
+    allocator: std.mem.Allocator,
+    mgr: *terminal.manager.Manager,
+    inner: router_mod.TerminalPort,
+    tail: *ExitTail,
+    tail_captured: *bool,
+
+    fn port(self: *SessionTerminal) router_mod.TerminalPort {
+        return .{ .ctx = self, .vtable = &session_terminal_vtable };
+    }
+
+    fn captureAgentExitIfNeeded(self: *SessionTerminal) void {
+        if (self.tail_captured.*) return;
+        const handle = self.mgr.agentHandle() orelse return;
+        const info = handle.pollExit() orelse return;
+        if (info.code == 0) return;
+        if (self.mgr.agentVt()) |vt_state| {
+            captureExitTail(self.allocator, vt_state, self.tail) catch {};
+            self.tail_captured.* = true;
+        }
+    }
+
+    fn writeInput(ctx: ?*anyopaque, bytes: []const u8) router_mod.PortError!void {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.writeInput(self.inner.ctx, bytes);
+    }
+
+    fn writePaste(ctx: ?*anyopaque, text: []const u8) router_mod.PortError!void {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.writePaste(self.inner.ctx, text);
+    }
+
+    fn mouse(ctx: ?*anyopaque, event: router_mod.PtyMouseEvent) router_mod.PortError!router_mod.MouseResult {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.mouse(self.inner.ctx, event);
+    }
+
+    fn scrollShortcut(ctx: ?*anyopaque, key: router_mod.ScrollKey, shift: bool) bool {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.scrollShortcut(self.inner.ctx, key, shift);
+    }
+
+    fn toggleGuest(ctx: ?*anyopaque) router_mod.PortError!void {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.toggleGuest(self.inner.ctx);
+    }
+
+    fn syncFocus(ctx: ?*anyopaque, view: router_mod.FocusStateView) router_mod.PortError!void {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.syncFocus(self.inner.ctx, view);
+    }
+
+    fn pollLifecycle(ctx: ?*anyopaque) router_mod.PortError!router_mod.LifecycleResult {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        // Capture the drained agent VT tail before Manager.tick() can reap and
+        // destroy the PtyHandle on any exit path (including feedHostBytes ->
+        // write failure -> pollLifecycle).
+        self.captureAgentExitIfNeeded();
+        return self.inner.vtable.pollLifecycle(self.inner.ctx);
+    }
+
+    fn hasVm(ctx: ?*anyopaque) bool {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.hasVm(self.inner.ctx);
+    }
+
+    fn hasAgent(ctx: ?*anyopaque) bool {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.hasAgent(self.inner.ctx);
+    }
+
+    const session_terminal_vtable = router_mod.TerminalPort.VTable{
+        .writeInput = writeInput,
+        .writePaste = writePaste,
+        .mouse = mouse,
+        .scrollShortcut = scrollShortcut,
+        .toggleGuest = toggleGuest,
+        .syncFocus = syncFocus,
+        .pollLifecycle = pollLifecycle,
+        .hasVm = hasVm,
+        .hasAgent = hasAgent,
     };
 };
 
@@ -346,6 +503,7 @@ fn runSessionLoop(
     request: terminal.cli.SessionRequest,
     sig_guard: *terminal.cli.SignalGuard,
     tail: *ExitTail,
+    host_terminal: terminal.manager.HostTerminal,
 ) LoopError!SessionResult {
     const dims = queryTermSize(request.streams.stdin_fd, 24, 80);
     var result = SessionResult{};
@@ -355,6 +513,7 @@ fn runSessionLoop(
         .rows = dims.rows,
         .cols = dims.cols,
         .spawner = request.spawner,
+        .hooks = .{ .host_terminal = host_terminal },
         .stderr_fd = request.streams.stderr_fd,
     });
     defer mgr.deinit();
@@ -395,7 +554,10 @@ fn runSessionLoop(
         .y_pixel = 0,
     }) catch return .{ .exit_code = 1 };
     vx.render(&frame_aw.writer) catch return .{ .exit_code = 1 };
-    writeFdRawOnce(request.streams.stdout_fd, frame_aw.written()) catch return .{ .exit_code = 1 };
+    writeFrameAll(request.streams.stdout_fd, frame_aw.written()) catch |err| switch (err) {
+        error.WouldBlock => {},
+        error.WriteFailed => return .{ .exit_code = 1 },
+    };
     frame_aw.writer.end = 0;
 
     const worker = sandbox.events.EventWorker.start(allocator, request.backend, .{
@@ -408,13 +570,23 @@ fn runSessionLoop(
     }
 
     var overlay_state = OverlayState{ .worker = worker, .osc2_ctl = &osc2_ctl };
-    var router = router_mod.Router.initForManager(
-        allocator,
-        &mgr,
-        request.host_config.*,
-        overlay_state.sink(),
-    ) catch |err| return mapRouterError(err);
+    var agent_exit_tail_captured = false;
+    var session_terminal = SessionTerminal{
+        .allocator = allocator,
+        .mgr = &mgr,
+        .inner = router_mod.TerminalPort.fromManager(&mgr),
+        .tail = tail,
+        .tail_captured = &agent_exit_tail_captured,
+    };
+    var router = router_mod.Router.init(allocator, .{
+        .host_shortcut = request.host_config.host_shortcut,
+        .guest_shortcut = request.host_config.guest_shortcut,
+        .terminal = session_terminal.port(),
+        .overlay = overlay_state.sink(),
+    }) catch |err| return mapRouterError(err);
     defer router.deinit();
+    var bar_renderer = status_bar.StatusBarRenderer.init(allocator);
+    defer bar_renderer.deinit();
 
     var bar_state = status_bar.StatusBarState{
         .sandbox_name = request.plan.resolved_name.slice(),
@@ -425,7 +597,6 @@ fn runSessionLoop(
     };
 
     var last_approval_epoch: u64 = 0;
-    var agent_exit_tail_captured = false;
     var iterations: usize = 0;
 
     while (true) {
@@ -457,9 +628,16 @@ fn runSessionLoop(
                 .y_pixel = 0,
             }) catch return error.Failed;
             vx.render(&frame_aw.writer) catch return error.Failed;
-            writeFdRawOnce(request.streams.stdout_fd, frame_aw.written()) catch return error.Failed;
+            writeFrameAll(request.streams.stdout_fd, frame_aw.written()) catch |err| switch (err) {
+                error.WouldBlock => {},
+                error.WriteFailed => return error.Failed,
+            };
             frame_aw.writer.end = 0;
         }
+
+        // Capture an already-exited agent's tail before host input can trigger
+        // a lifecycle poll that reaps and destroys the PTY handle.
+        session_terminal.captureAgentExitIfNeeded();
 
         if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
             var in_buf: [4096]u8 = undefined;
@@ -478,16 +656,6 @@ fn runSessionLoop(
             }
         }
 
-        if (mgr.agentHandle()) |handle| {
-            if (handle.pollExit()) |info| {
-                if (info.code != 0) {
-                    if (mgr.agentVt()) |vt_state| {
-                        captureExitTail(allocator, vt_state, tail) catch {};
-                        agent_exit_tail_captured = true;
-                    }
-                }
-            }
-        }
         router.pollTick() catch |err| return mapRouterError(err);
         if (router.exitRequested()) {
             result.exit_code = router.exitCode();
@@ -552,12 +720,16 @@ fn runSessionLoop(
             const layout = router.chromeLayout(root_win.width, root_win.height);
             drawDialogPlaceholder(root_win, layout, mode);
         }
+        if (mode == .menu or mode == .dialog) root_win.hideCursor();
 
-        status_bar.drawIntoWindow(allocator, root_win, &bar_state) catch |err| return switch (err) {
+        bar_renderer.drawIntoWindow(root_win, &bar_state) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
         };
         vx.render(&frame_aw.writer) catch return error.Failed;
-        writeFdRawOnce(request.streams.stdout_fd, frame_aw.written()) catch return error.Failed;
+        writeFrameAll(request.streams.stdout_fd, frame_aw.written()) catch |err| switch (err) {
+            error.WouldBlock => {},
+            error.WriteFailed => return error.Failed,
+        };
         frame_aw.writer.end = 0;
 
         osc2_ctl.flush() catch |err| switch (err) {
@@ -582,15 +754,19 @@ pub fn run(allocator: std.mem.Allocator, request: terminal.cli.SessionRequest) u
 
     var tail = ExitTail{};
     var result = SessionResult{};
+    var out_of_memory = false;
     {
         defer session.deinit();
-        result = runSessionLoop(allocator, request, &sig_guard, &tail) catch |err| switch (err) {
+        result = runSessionLoop(allocator, request, &sig_guard, &tail, session.hostTerminal()) catch |err| switch (err) {
             error.OutOfMemory => blk: {
-                writeFdBestEffort(request.streams.stderr_fd, "perithek: out of memory in TUI session\n");
+                out_of_memory = true;
                 break :blk SessionResult{ .exit_code = 1 };
             },
             error.Failed => SessionResult{ .exit_code = 1 },
         };
+    }
+    if (out_of_memory) {
+        writeFdBestEffort(request.streams.stderr_fd, "perithek: out of memory in TUI session\n");
     }
     if (result.agent_failed) {
         emitExitDiagnostic(allocator, request.streams.stderr_fd, result.agent_name, result.exit_code, &tail);
@@ -799,6 +975,445 @@ test "SessionRunner hook dispatches via terminal.cli.runCli" {
     try expect(rec.called);
     try expectEqualStrings("bash", rec.vm_shell_buf[0..rec.vm_shell_len]);
     try expectEqualStrings("hook-box", rec.sandbox_buf[0..rec.sandbox_len]);
+}
+
+fn waitUntilDone(ctx: anytype, timeout_ms: usize) bool {
+    var waited: usize = 0;
+    while (waited <= timeout_ms) : (waited += 5) {
+        if (ctx.done()) return true;
+        sleepMs(5);
+    }
+    return ctx.done();
+}
+
+const NoticeTestBackend = struct {
+    inner: sandbox.backend.SbxBackend,
+    events: []const []const u8,
+    released: std.atomic.Value(usize) = .init(0),
+    next_index: std.atomic.Value(usize) = .init(0),
+    shutdown: std.atomic.Value(bool) = .init(false),
+
+    fn from(ctx: ?*anyopaque) *NoticeTestBackend {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn backend(self: *NoticeTestBackend) sandbox.backend.SbxBackend {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn listSandboxes(ctx: ?*anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.SandboxInfo) {
+        return from(ctx).inner.listSandboxes(allocator);
+    }
+    fn loadNetworkLog(ctx: ?*anyopaque, allocator: std.mem.Allocator, sbx: []const u8) sandbox.backend.Outcome([]sandbox.backend.NetworkLogEntry) {
+        return from(ctx).inner.loadNetworkLog(allocator, sbx);
+    }
+    fn listPolicies(ctx: ?*anyopaque, allocator: std.mem.Allocator, sbx: []const u8) sandbox.backend.Outcome([]sandbox.backend.PolicyRule) {
+        return from(ctx).inner.listPolicies(allocator, sbx);
+    }
+    fn listApprovals(ctx: ?*anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.ApprovalRequest) {
+        return from(ctx).inner.listApprovals(allocator);
+    }
+    fn respondApproval(ctx: ?*anyopaque, allocator: std.mem.Allocator, approval_id: []const u8, option_id: []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.respondApproval(allocator, approval_id, option_id);
+    }
+    fn listSecrets(ctx: ?*anyopaque, allocator: std.mem.Allocator, sbx: []const u8) sandbox.backend.Outcome([]sandbox.backend.SecretEntry) {
+        return from(ctx).inner.listSecrets(allocator, sbx);
+    }
+    fn setSecret(ctx: ?*anyopaque, allocator: std.mem.Allocator, service: []const u8, options: sandbox.backend.SetSecretOptions, secret: ?*security.secret_buf.DefaultSecretBuffer) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.setSecret(allocator, service, options, secret);
+    }
+    fn removeSecret(ctx: ?*anyopaque, allocator: std.mem.Allocator, service: []const u8, sbx: []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.removeSecret(allocator, service, sbx);
+    }
+    fn allowNetwork(ctx: ?*anyopaque, allocator: std.mem.Allocator, sbx: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.allowNetwork(allocator, sbx, host);
+    }
+    fn denyNetwork(ctx: ?*anyopaque, allocator: std.mem.Allocator, sbx: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.denyNetwork(allocator, sbx, host);
+    }
+    fn removeNetworkRule(ctx: ?*anyopaque, allocator: std.mem.Allocator, sbx: []const u8, selector: sandbox.backend.RemoveRuleSelector) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.removeNetworkRule(allocator, sbx, selector);
+    }
+    fn removeEnvironment(ctx: ?*anyopaque, allocator: std.mem.Allocator, paths: []const []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.removeEnvironment(allocator, paths);
+    }
+    fn runEnvironment(ctx: ?*anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.runEnvironment(allocator, paths, args);
+    }
+    fn execEnvironment(ctx: ?*anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, command: []const []const u8) sandbox.backend.Outcome(void) {
+        return from(ctx).inner.execEnvironment(allocator, paths, command);
+    }
+
+    fn streamEvents(ctx: ?*anyopaque, allocator: std.mem.Allocator, callback: sandbox.backend.EventCallback) sandbox.backend.Outcome(void) {
+        const self = from(ctx);
+        while (true) {
+            const idx = self.next_index.load(.acquire);
+            if (idx < self.events.len and idx < self.released.load(.acquire)) {
+                self.next_index.store(idx + 1, .release);
+                var event = sandbox.json_parsers.parseEventLine(allocator, self.events[idx]) catch {
+                    return .{ .err = .{ .kind = .malformed_json } };
+                };
+                defer event.deinit(allocator);
+                callback.on_event(callback.ctx, &event);
+                continue;
+            }
+            if (self.shutdown.load(.acquire)) return .{ .ok = {} };
+            sleepMs(2);
+        }
+    }
+
+    const vtable = sandbox.backend.SbxBackend.VTable{
+        .listSandboxes = listSandboxes,
+        .loadNetworkLog = loadNetworkLog,
+        .listPolicies = listPolicies,
+        .listApprovals = listApprovals,
+        .respondApproval = respondApproval,
+        .listSecrets = listSecrets,
+        .setSecret = setSecret,
+        .removeSecret = removeSecret,
+        .allowNetwork = allowNetwork,
+        .denyNetwork = denyNetwork,
+        .removeNetworkRule = removeNetworkRule,
+        .removeEnvironment = removeEnvironment,
+        .runEnvironment = runEnvironment,
+        .execEnvironment = execEnvironment,
+        .streamEvents = streamEvents,
+    };
+};
+
+const RecordingOscWriter = struct {
+    buf: [2048]u8 = undefined,
+    len: usize = 0,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) osc2.WriteError!void {
+        const self: *RecordingOscWriter = @ptrCast(@alignCast(ctx.?));
+        const n = @min(bytes.len, self.buf.len - self.len);
+        @memcpy(self.buf[self.len..][0..n], bytes[0..n]);
+        self.len += n;
+    }
+
+    fn port(self: *RecordingOscWriter) osc2.Writer {
+        return .{ .ctx = self, .writeFn = write };
+    }
+
+    fn take(self: *RecordingOscWriter, dest: []u8) []const u8 {
+        const n = @min(self.len, dest.len);
+        @memcpy(dest[0..n], self.buf[0..n]);
+        self.len = 0;
+        return dest[0..n];
+    }
+};
+
+test "session OverlayState.notice filters non-approvals dialogs and suppresses only approvals unread" {
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"my-box\",\"id\":\"sbx-1\",\"agent\":\"opencode\",\"status\":\"running\"}]",
+        .approvals_json = "[]",
+    });
+    const event_lines = [_][]const u8{
+        "{\"id\":\"e1\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"h1.example.com\"}}",
+        "{\"id\":\"e2\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"h2.example.com\"}}",
+        "{\"id\":\"e3\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"h3.example.com\"}}",
+        "{\"id\":\"e4\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"h4.example.com\"}}",
+        "{\"id\":\"e5\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"h5.example.com\"}}",
+    };
+    var backend = NoticeTestBackend{
+        .inner = fake.asBackend(),
+        .events = &event_lines,
+    };
+    backend.released.store(1, .release);
+
+    const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+        .sandbox_name = "my-box",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        backend.shutdown.store(true, .release);
+        worker.deinit();
+    }
+
+    var rec = RecordingOscWriter{};
+    var ctl = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "opencode",
+        .sandbox = "my-box",
+        .writer = rec.port(),
+    });
+    defer ctl.deinit();
+
+    const Wait = struct {
+        worker: *sandbox.events.EventWorker,
+        unread: ?u64 = null,
+        baseline: ?[]const u8 = null,
+        fn done(self: *@This()) bool {
+            if (self.unread) |expected| {
+                if (self.worker.summary().unread_count != expected) return false;
+            }
+            if (self.baseline) |host| {
+                if (self.worker.baselineForHost(host) < 1) return false;
+            }
+            return true;
+        }
+    };
+
+    var wait = Wait{ .worker = worker, .unread = 1 };
+    try expect(waitUntilDone(&wait, 3000));
+
+    var overlay = OverlayState{ .worker = worker, .osc2_ctl = &ctl };
+    // Network/Secrets/Folders openings never clear unread or suppress increments.
+    overlay.handleNotice(.{ .kind = .dialog_opened, .dialog_kind = .network });
+    try expectEqual(@as(u64, 1), worker.summary().unread_count);
+    try expect(!ctl.dialog_open);
+
+    backend.released.store(2, .release);
+    wait = .{ .worker = worker, .unread = 2 };
+    try expect(waitUntilDone(&wait, 3000));
+
+    overlay.handleNotice(.{ .kind = .dialog_opened, .dialog_kind = .secrets });
+    try expectEqual(@as(u64, 2), worker.summary().unread_count);
+    try expect(!ctl.dialog_open);
+
+    backend.released.store(3, .release);
+    wait = .{ .worker = worker, .unread = 3 };
+    try expect(waitUntilDone(&wait, 3000));
+
+    overlay.handleNotice(.{ .kind = .dialog_opened, .dialog_kind = .folders });
+    try expectEqual(@as(u64, 3), worker.summary().unread_count);
+    try expect(!ctl.dialog_open);
+    overlay.handleNotice(.{ .kind = .dialog_closed, .dialog_kind = .folders });
+    try expectEqual(@as(u64, 3), worker.summary().unread_count);
+    try expect(!ctl.dialog_open);
+
+    // Approvals dialog resets unread and immediately updates OSC 2.
+    ctl.setCounters(0, 3);
+    try ctl.flush();
+    var out_buf: [512]u8 = undefined;
+    _ = rec.take(&out_buf);
+    overlay.handleNotice(.{ .kind = .dialog_opened, .dialog_kind = .approvals });
+    try expect(ctl.dialog_open);
+    try expectEqual(@as(u64, 0), worker.summary().unread_count);
+    const emitted = rec.take(&out_buf);
+    try expect(std.mem.indexOf(u8, emitted, "perithek · opencode (my-box)\x07") != null);
+    try expect(std.mem.indexOf(u8, emitted, "[!") == null);
+
+    // Alerts arriving while approvals is open update baselines but stay suppressed.
+    backend.released.store(4, .release);
+    wait = .{ .worker = worker, .unread = 0, .baseline = "h4.example.com" };
+    try expect(waitUntilDone(&wait, 3000));
+    try expectEqual(@as(u64, 0), worker.summary().unread_count);
+
+    // Closing non-approvals does not affect approvals dialog state; closing approvals resumes unread.
+    overlay.handleNotice(.{ .kind = .dialog_closed, .dialog_kind = .network });
+    try expect(ctl.dialog_open);
+    overlay.handleNotice(.{ .kind = .dialog_closed, .dialog_kind = .approvals });
+    try expect(!ctl.dialog_open);
+    try expectEqual(@as(u64, 0), worker.summary().unread_count);
+    backend.released.store(5, .release);
+    wait = .{ .worker = worker, .unread = 1, .baseline = "h5.example.com" };
+    try expect(waitUntilDone(&wait, 3000));
+}
+
+const SessionFakeSpawner = struct {
+    exit_code: u8 = 7,
+    output: []const u8 = "boom-error\r\n",
+
+    fn spawn(ctx: ?*anyopaque, allocator: std.mem.Allocator, request: terminal.manager.SpawnRequest) terminal.manager.Error!*terminal.pty.PtyHandle {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const handle = try terminal.pty.PtyHandle.initFakeWithSize(
+            allocator,
+            .{ .code = self.exit_code },
+            request.rows,
+            request.cols,
+        );
+        handle.pushOutput(self.output);
+        return handle;
+    }
+};
+
+fn makeSessionTerminalFixture(
+    allocator: std.mem.Allocator,
+    spawner: *SessionFakeSpawner,
+    mgr: *terminal.manager.Manager,
+    tail: *ExitTail,
+    captured: *bool,
+) !SessionTerminal {
+    mgr.* = terminal.manager.Manager.init(allocator, .{
+        .context = .{ .env_paths = &.{} },
+        .rows = 24,
+        .cols = 80,
+        .spawner = .{ .ctx = spawner, .spawnFn = SessionFakeSpawner.spawn },
+        .stderr_fd = null,
+    });
+    try mgr.startup();
+    return .{
+        .allocator = allocator,
+        .mgr = mgr,
+        .inner = router_mod.TerminalPort.fromManager(mgr),
+        .tail = tail,
+        .tail_captured = captured,
+    };
+}
+
+test "session immediate non-zero exit captures sanitized tail before Manager.tick reaps agent" {
+    const allocator = std.testing.allocator;
+    var spawner = SessionFakeSpawner{ .exit_code = 7, .output = "\x1b[31mboom-error\x1b]2;hijack\x07\r\n" };
+    var mgr: terminal.manager.Manager = undefined;
+    var tail = ExitTail{};
+    var captured = false;
+    var st = try makeSessionTerminalFixture(allocator, &spawner, &mgr, &tail, &captured);
+    defer mgr.deinit();
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = st.port(),
+        .overlay = router_mod.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    // Host stdin bytes arrive on the same tick as the child's exit.
+    _ = try router.feedHostBytes("x");
+    try router.pollTick();
+    try expect(router.exitRequested());
+    try expectEqual(@as(u8, 7), router.exitCode());
+    try expect(captured);
+    try expectEqual(@as(usize, 1), tail.count);
+    const line = tail.line(0);
+    try expect(std.mem.indexOf(u8, line, "boom-error") != null);
+    try expect(std.mem.indexOf(u8, line, "hijack") == null);
+    try expect(std.mem.indexOfScalar(u8, line, 0x1b) == null);
+    try expect(mgr.agentHandle() == null);
+}
+
+test "session feedHostBytes lifecycle path captures exit tail before reaping" {
+    const allocator = std.testing.allocator;
+    var spawner = SessionFakeSpawner{ .exit_code = 9, .output = "late-stderr\r\n" };
+    var mgr: terminal.manager.Manager = undefined;
+    var tail = ExitTail{};
+    var captured = false;
+    var st = try makeSessionTerminalFixture(allocator, &spawner, &mgr, &tail, &captured);
+    defer mgr.deinit();
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = st.port(),
+        .overlay = router_mod.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    // A blocked write on host input routes through writeActivePty's blocked
+    // branch, which triggers pollLifecycleAndApply -> our capture wrapper.
+    router.agent_write_blocked = true;
+    _ = try router.feedHostBytes("x");
+    try expect(captured);
+    try expectEqual(@as(usize, 1), tail.count);
+    try expect(std.mem.indexOf(u8, tail.line(0), "late-stderr") != null);
+    try expect(router.exitRequested());
+    try expectEqual(@as(u8, 9), router.exitCode());
+    try expect(mgr.agentHandle() == null);
+}
+
+fn setNonblockingFd(fd: c_int) bool {
+    const flags_raw = std.c.fcntl(fd, std.c.F.GETFL);
+    if (flags_raw < 0) return false;
+    var flags: std.c.O = @bitCast(@as(u32, @intCast(flags_raw)));
+    flags.NONBLOCK = true;
+    return std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(flags))) >= 0;
+}
+
+fn fillPipeToEagain(fd: c_int) !usize {
+    const chunk: [4096]u8 = @splat('F');
+    var filled: usize = 0;
+    while (true) {
+        const rc = std.c.write(fd, &chunk, chunk.len);
+        if (rc > 0) {
+            filled += @intCast(rc);
+            continue;
+        }
+        if (rc < 0 and std.posix.errno(rc) == .AGAIN) break;
+        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+        return error.TestUnexpectedResult;
+    }
+    var one = [1]u8{'F'};
+    while (true) {
+        const rc = std.c.write(fd, &one, 1);
+        if (rc > 0) {
+            filled += @intCast(rc);
+            continue;
+        }
+        if (rc < 0 and std.posix.errno(rc) == .AGAIN) break;
+        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+        return error.TestUnexpectedResult;
+    }
+    return filled;
+}
+
+test "session OscWriter returns WouldBlock on offset 0 and completes partial sequences" {
+    const osc = "\x1b]2;[!2] perithek · opencode (my-box)\x07";
+    {
+        var fds: [2]c_int = .{ -1, -1 };
+        try expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        defer {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+        }
+        try expect(setNonblockingFd(fds[1]));
+        try expect(setNonblockingFd(fds[0]));
+        const filled = try fillPipeToEagain(fds[1]);
+        var writer = OscWriter{ .fd = fds[1] };
+        try std.testing.expectError(error.WouldBlock, writer.writeBytes(osc));
+        // Nothing from the OSC sequence may have leaked into the full pipe.
+        var drained: usize = 0;
+        var buf: [4096]u8 = undefined;
+        while (drained < filled) {
+            const rc = std.c.read(fds[0], &buf, @min(buf.len, filled - drained));
+            if (rc > 0) {
+                const n: usize = @intCast(rc);
+                for (buf[0..n]) |b| try expectEqual(@as(u8, 'F'), b);
+                drained += n;
+                continue;
+            }
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            return error.TestUnexpectedResult;
+        }
+        const extra = std.c.read(fds[0], &buf, 1);
+        try expect(extra < 0 and std.posix.errno(extra) == .AGAIN);
+
+        // Retry on the now-empty pipe succeeds with the complete sequence.
+        try writer.writeBytes(osc);
+        var osc_read: [128]u8 = undefined;
+        const got = std.c.read(fds[0], &osc_read, osc_read.len);
+        try expect(got == @as(isize, @intCast(osc.len)));
+        try std.testing.expectEqualStrings(osc, osc_read[0..@intCast(got)]);
+    }
+
+    {
+        const Partial = struct {
+            buf: [128]u8 = undefined,
+            written: usize = 0,
+            calls: usize = 0,
+
+            fn raw(fd: c_int, ctx: ?*anyopaque, bytes: []const u8) isize {
+                _ = fd;
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.calls += 1;
+                if (self.calls == 1) {
+                    const n = @min(bytes.len, 8);
+                    @memcpy(self.buf[self.written..][0..n], bytes[0..n]);
+                    self.written += n;
+                    return @intCast(n);
+                }
+                if (self.calls == 2) {
+                    std.c._errno().* = @intCast(@backingInt(std.c.E.AGAIN));
+                    return -1;
+                }
+                @memcpy(self.buf[self.written..][0..bytes.len], bytes);
+                self.written += bytes.len;
+                return @intCast(bytes.len);
+            }
+        };
+        var partial = Partial{};
+        var writer = OscWriter{ .fd = 1 };
+        try writer.writeBytesWith(osc, &partial, Partial.raw);
+        try expectEqual(@as(usize, 3), partial.calls);
+        try expect(writer.partial_retries > 0);
+        try std.testing.expectEqualStrings(osc, partial.buf[0..partial.written]);
+    }
 }
 
 extern "c" fn openpty(
