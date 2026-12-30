@@ -1,0 +1,2460 @@
+const std = @import("std");
+const security = @import("security");
+const sandbox = @import("sandbox");
+const tui = @import("tui");
+const vaxis = @import("vaxis");
+const policy = @import("policy.zig");
+const approvals = @import("approvals.zig");
+const notifications = @import("notifications.zig");
+const notifs_dialog = @import("notifs_dialog.zig");
+
+/// Focused section inside the Network modal dialog.
+pub const Section = enum { connections, rules, approvals };
+
+/// Connection log filter cycled with `f`.
+pub const ConnectionFilter = enum { all, blocked, allowed };
+
+/// Nested modal layer inside the Network dialog.
+pub const Layer = enum { root, sub_form, confirm };
+
+/// Confirmation modal kind.
+pub const ConfirmKind = enum { conflict, remove_rule };
+
+/// Normalized key input for the Network dialog state machine.
+pub const Key = union(enum) {
+    up,
+    down,
+    left,
+    right,
+    tab,
+    escape,
+    enter,
+    backspace,
+    char: u8,
+};
+
+/// Explicit error set for Network dialog operations.
+pub const Error = policy.Error || approvals.Error;
+
+const RequestOutcome = enum { completed, prompted, failed };
+
+fn scrollStart(selected: usize, total: usize, rows: usize) usize {
+    if (rows == 0 or total <= rows) return 0;
+    if (selected >= rows) return @min(selected - rows + 1, total - rows);
+    return 0;
+}
+
+fn decisionWord(decision: sandbox.backend.Decision) []const u8 {
+    return switch (decision) {
+        .allow => "allow",
+        .deny => "deny",
+    };
+}
+
+fn filterWord(filter: ConnectionFilter) []const u8 {
+    return switch (filter) {
+        .all => "All",
+        .blocked => "Blocked",
+        .allowed => "Allowed",
+    };
+}
+
+fn scopeWord(scope: policy.RuleScope) []const u8 {
+    return switch (scope) {
+        .sandbox => "sandbox",
+        .global => "global",
+        .org => "org",
+        .kit => "kit",
+    };
+}
+
+fn validationMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.Empty => "invalid hostname: empty",
+        error.InitialHyphen => "invalid hostname: initial hyphen",
+        error.ControlCharacter => "invalid hostname: control character",
+        error.Whitespace => "invalid hostname: whitespace",
+        error.InvalidHostname => "invalid hostname",
+        error.InvalidSandboxName => "invalid sandbox name",
+        else => "invalid input",
+    };
+}
+
+/// Network policy management modal dialog state machine (`NET-POL-001`).
+/// @implements(NET-POL-001#dec96cb1)
+/// @implements(NET-POL-001.I4#a3e5e0fb)
+/// @implements(NET-POL-001.I5#5f8c6eb9)
+/// @implements(NET-POL-001.I6#0650faca)
+/// @implements(NET-POL-001.I7#f2e474de)
+/// @implements(NET-POL-001.I8#b340ad02)
+/// @implements(NET-POL-001.E1#49fd0345)
+/// @implements(NET-POL-001.E2#7acc63a5)
+pub const NetworkDialog = struct {
+    allocator: std.mem.Allocator,
+    sandbox_name: []u8,
+    connections: []sandbox.backend.NetworkLogEntry = &.{},
+    rules: []sandbox.backend.PolicyRule = &.{},
+    approvals: approvals.ApprovalStore,
+    section: Section = .connections,
+    filter: ConnectionFilter = .all,
+    selected_connection: usize = 0,
+    selected_rule: usize = 0,
+    layer: Layer = .root,
+    manual_mode: sandbox.backend.Decision = .allow,
+    manual_buf: [512]u8 = @splat(0),
+    manual_len: usize = 0,
+    error_text: ?[]u8 = null,
+    notice_text: ?[]u8 = null,
+    pending_kind: ?ConfirmKind = null,
+    pending_host: ?[]u8 = null,
+    pending_decision: sandbox.backend.Decision = .allow,
+    pending_rule: ?*const sandbox.backend.PolicyRule = null,
+    pending_opposite: std.ArrayListUnmanaged(*const sandbox.backend.PolicyRule) = .empty,
+    pending_fallback_resource: bool = false,
+    pending_conflict_message: ?[]u8 = null,
+    status_bar: ?*tui.status_bar.StatusBarState = null,
+    osc2: ?*tui.osc2.Osc2Controller = null,
+    unread_count: u32 = 0,
+
+    /// Initialize an empty Network dialog for `sandbox_name`.
+    pub fn init(allocator: std.mem.Allocator, sandbox_name: []const u8) Error!NetworkDialog {
+        const owned = allocator.dupe(u8, sandbox_name) catch return error.OutOfMemory;
+        errdefer allocator.free(owned);
+        const store = try approvals.ApprovalStore.init(allocator, sandbox_name);
+        return .{
+            .allocator = allocator,
+            .sandbox_name = owned,
+            .approvals = store,
+        };
+    }
+
+    /// Release all owned connection, rule, approval and feedback memory.
+    pub fn deinit(self: *NetworkDialog) void {
+        self.freeConnections();
+        self.freeRules();
+        self.clearPending();
+        self.clearFeedback();
+        self.approvals.deinit();
+        self.allocator.free(self.sandbox_name);
+        self.* = undefined;
+    }
+
+    fn freeConnections(self: *NetworkDialog) void {
+        const old = self.connections;
+        self.connections = &.{};
+        sandbox.backend.freeItems(sandbox.backend.NetworkLogEntry, self.allocator, old);
+    }
+
+    fn freeRules(self: *NetworkDialog) void {
+        const old = self.rules;
+        self.rules = &.{};
+        sandbox.backend.freeItems(sandbox.backend.PolicyRule, self.allocator, old);
+    }
+
+    fn clearPending(self: *NetworkDialog) void {
+        if (self.pending_host) |host| self.allocator.free(host);
+        self.pending_host = null;
+        if (self.pending_conflict_message) |message| self.allocator.free(message);
+        self.pending_conflict_message = null;
+        self.pending_opposite.deinit(self.allocator);
+        self.pending_opposite = .empty;
+        self.pending_kind = null;
+        self.pending_rule = null;
+        self.pending_fallback_resource = false;
+    }
+
+    fn clearFeedback(self: *NetworkDialog) void {
+        if (self.error_text) |text| self.allocator.free(text);
+        if (self.notice_text) |text| self.allocator.free(text);
+        self.error_text = null;
+        self.notice_text = null;
+    }
+
+    fn setError(self: *NetworkDialog, text: []const u8) Error!void {
+        const clean = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        if (self.error_text) |old| self.allocator.free(old);
+        if (self.notice_text) |old| {
+            self.allocator.free(old);
+            self.notice_text = null;
+        }
+        self.error_text = clean;
+    }
+
+    fn setBackendError(self: *NetworkDialog, prefix: []const u8, be: *const sandbox.backend.BackendError) Error!void {
+        const stderr = be.sanitizedStderr();
+        const raw = if (stderr.len > 0)
+            std.fmt.allocPrint(self.allocator, "{s}: {s}: {s}", .{ prefix, be.summary(), stderr }) catch return error.OutOfMemory
+        else
+            std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ prefix, be.summary() }) catch return error.OutOfMemory;
+        defer self.allocator.free(raw);
+        try self.setError(raw);
+    }
+
+    fn setErrorFmt(self: *NetworkDialog, comptime fmt: []const u8, args: anytype) Error!void {
+        const raw = std.fmt.allocPrint(self.allocator, fmt, args) catch return error.OutOfMemory;
+        defer self.allocator.free(raw);
+        try self.setError(raw);
+    }
+
+    /// Sanitized inline error currently displayed, if any.
+    pub fn inlineError(self: *const NetworkDialog) ?[]const u8 {
+        if (self.error_text) |text| return text;
+        return self.approvals.inlineError();
+    }
+
+    /// Sanitized inline notice currently displayed, if any.
+    pub fn notice(self: *const NetworkDialog) ?[]const u8 {
+        if (self.notice_text) |text| return text;
+        return self.approvals.notice();
+    }
+
+    /// Attach optional TUI counter holders.
+    pub fn attachTui(
+        self: *NetworkDialog,
+        status_bar: ?*tui.status_bar.StatusBarState,
+        osc2: ?*tui.osc2.Osc2Controller,
+        unread_count: u32,
+    ) void {
+        self.status_bar = status_bar;
+        self.osc2 = osc2;
+        self.unread_count = unread_count;
+    }
+
+    fn syncTuiCounters(self: *NetworkDialog) void {
+        if (self.status_bar) |bar| self.approvals.applyToStatusBar(bar);
+        if (self.osc2) |osc| self.approvals.applyToOsc2(osc, self.unread_count);
+    }
+
+    fn clampConnections(self: *NetworkDialog) void {
+        const count = self.connectionCount();
+        if (count == 0) {
+            self.selected_connection = 0;
+        } else if (self.selected_connection >= count) {
+            self.selected_connection = count - 1;
+        }
+    }
+
+    fn clampRules(self: *NetworkDialog) void {
+        if (self.rules.len == 0) {
+            self.selected_rule = 0;
+        } else if (self.selected_rule >= self.rules.len) {
+            self.selected_rule = self.rules.len - 1;
+        }
+    }
+
+    /// Refresh connection log, active rules and open approvals from `backend`.
+    /// @implements(NET-POL-001.I7#f2e474de)
+    pub fn refreshFromBackend(self: *NetworkDialog, backend: sandbox.backend.SbxBackend) Error!void {
+        self.clearFeedback();
+        var failed = false;
+
+        switch (backend.loadNetworkLog(self.allocator, self.sandbox_name)) {
+            .ok => |items| {
+                self.freeConnections();
+                self.connections = items;
+                self.clampConnections();
+            },
+            .err => |be_val| {
+                var be = be_val;
+                defer be.deinit(self.allocator);
+                try self.setBackendError("policy log failed", &be);
+                failed = true;
+            },
+        }
+
+        switch (backend.listPolicies(self.allocator, self.sandbox_name)) {
+            .ok => |items| {
+                self.freeRules();
+                self.rules = items;
+                self.clampRules();
+            },
+            .err => |be_val| {
+                var be = be_val;
+                defer be.deinit(self.allocator);
+                try self.setBackendError("policy ls failed", &be);
+                failed = true;
+            },
+        }
+
+        self.approvals.loadFromBackend(backend) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => failed = true,
+        };
+        if (failed) return error.BackendFailed;
+    }
+
+    /// Alias for entry refresh (`NET-POL-001.I7`).
+    pub fn loadFromBackend(self: *NetworkDialog, backend: sandbox.backend.SbxBackend) Error!void {
+        try self.refreshFromBackend(backend);
+    }
+
+    fn safeRefresh(self: *NetworkDialog, backend: sandbox.backend.SbxBackend) Error!void {
+        self.refreshFromBackend(backend) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+
+    /// Number of connection rows passing the current filter.
+    pub fn connectionCount(self: *const NetworkDialog) usize {
+        var count: usize = 0;
+        for (self.connections) |entry| {
+            if (matchesFilter(self.filter, entry.decision)) count += 1;
+        }
+        return count;
+    }
+
+    /// Connection row at filtered index `index`, or null.
+    pub fn connectionAt(self: *const NetworkDialog, index: usize) ?*const sandbox.backend.NetworkLogEntry {
+        var seen: usize = 0;
+        for (self.connections) |*entry| {
+            if (!matchesFilter(self.filter, entry.decision)) continue;
+            if (seen == index) return entry;
+            seen += 1;
+        }
+        return null;
+    }
+
+    /// Currently selected filtered connection row, or null.
+    pub fn selectedConnection(self: *const NetworkDialog) ?*const sandbox.backend.NetworkLogEntry {
+        return self.connectionAt(self.selected_connection);
+    }
+
+    /// Currently selected rule row, or null.
+    pub fn selectedRule(self: *const NetworkDialog) ?*const sandbox.backend.PolicyRule {
+        if (self.selected_rule >= self.rules.len) return null;
+        return &self.rules[self.selected_rule];
+    }
+
+    fn matchesFilter(filter: ConnectionFilter, decision: sandbox.backend.Decision) bool {
+        return switch (filter) {
+            .all => true,
+            .blocked => decision == .deny,
+            .allowed => decision == .allow,
+        };
+    }
+
+    /// Handle one normalized key. Rejects non-host origins at the very top.
+    pub fn handleKey(
+        self: *NetworkDialog,
+        key: Key,
+        origin: security.authz.Origin,
+        backend: sandbox.backend.SbxBackend,
+    ) Error!void {
+        if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
+        switch (self.layer) {
+            .root => try self.handleRootKey(key, backend, origin),
+            .sub_form => try self.handleSubFormKey(key, backend, origin),
+            .confirm => try self.handleConfirmKey(key, backend, origin),
+        }
+    }
+
+    fn handleRootKey(
+        self: *NetworkDialog,
+        key: Key,
+        backend: sandbox.backend.SbxBackend,
+        origin: security.authz.Origin,
+    ) Error!void {
+        switch (key) {
+            .tab => {
+                self.section = switch (self.section) {
+                    .connections => .rules,
+                    .rules => .approvals,
+                    .approvals => .connections,
+                };
+                self.clearFeedback();
+                return;
+            },
+            .escape, .left, .right, .enter, .backspace, .up, .down => {},
+            .char => |ch| {
+                switch (ch) {
+                    'f' => {
+                        self.filter = switch (self.filter) {
+                            .all => .blocked,
+                            .blocked => .allowed,
+                            .allowed => .all,
+                        };
+                        self.clampConnections();
+                        return;
+                    },
+                    'j' => {
+                        self.moveSelectionDown();
+                        return;
+                    },
+                    'k' => {
+                        self.moveSelectionUp();
+                        return;
+                    },
+                    'a' => {
+                        if (self.section == .connections) {
+                            if (self.selectedConnection()) |entry| {
+                                _ = try self.requestDecision(backend, entry.host, .allow, origin);
+                            }
+                        }
+                        return;
+                    },
+                    'b' => {
+                        if (self.section == .connections) {
+                            if (self.selectedConnection()) |entry| {
+                                _ = try self.requestDecision(backend, entry.host, .deny, origin);
+                            }
+                        }
+                        return;
+                    },
+                    'm' => {
+                        self.layer = .sub_form;
+                        self.manual_mode = .allow;
+                        self.manual_len = 0;
+                        @memset(&self.manual_buf, 0);
+                        self.clearFeedback();
+                        return;
+                    },
+                    'r' => {
+                        if (self.section == .rules) try self.promptRemoveSelectedRule();
+                        return;
+                    },
+                    'y' => {
+                        if (self.section == .approvals) {
+                            const outcome = try self.approvals.approveSelected(backend, origin);
+                            if (outcome == .responded) {
+                                _ = self.approvals.consumeCounterUpdate();
+                                self.syncTuiCounters();
+                            }
+                        }
+                        return;
+                    },
+                    'x' => {
+                        if (self.section == .approvals) {
+                            const outcome = try self.approvals.dismissSelected(backend, origin);
+                            if (outcome == .responded) {
+                                _ = self.approvals.consumeCounterUpdate();
+                                self.syncTuiCounters();
+                            }
+                        }
+                        return;
+                    },
+                    else => return,
+                }
+            },
+        }
+
+        switch (key) {
+            .up => self.moveSelectionUp(),
+            .down => self.moveSelectionDown(),
+            .left => {
+                if (self.section == .approvals) self.approvals.cycleGrantPrev();
+            },
+            .right => {
+                if (self.section == .approvals) self.approvals.cycleGrantNext();
+            },
+            else => {},
+        }
+    }
+
+    fn moveSelectionDown(self: *NetworkDialog) void {
+        switch (self.section) {
+            .connections => {
+                const count = self.connectionCount();
+                if (count > 0 and self.selected_connection + 1 < count) self.selected_connection += 1;
+            },
+            .rules => {
+                if (self.selected_rule + 1 < self.rules.len) self.selected_rule += 1;
+            },
+            .approvals => self.approvals.moveDown(),
+        }
+    }
+
+    fn moveSelectionUp(self: *NetworkDialog) void {
+        switch (self.section) {
+            .connections => {
+                if (self.selected_connection > 0) self.selected_connection -= 1;
+            },
+            .rules => {
+                if (self.selected_rule > 0) self.selected_rule -= 1;
+            },
+            .approvals => self.approvals.moveUp(),
+        }
+    }
+
+    fn handleSubFormKey(
+        self: *NetworkDialog,
+        key: Key,
+        backend: sandbox.backend.SbxBackend,
+        origin: security.authz.Origin,
+    ) Error!void {
+        switch (key) {
+            .tab => {
+                self.manual_mode = if (self.manual_mode == .allow) .deny else .allow;
+                self.clearFeedback();
+            },
+            .escape => self.cancelSublayer(),
+            .backspace => {
+                if (self.manual_len > 0) {
+                    var index = self.manual_len - 1;
+                    while (index > 0 and (self.manual_buf[index] & 0xC0) == 0x80) : (index -= 1) {}
+                    @memset(self.manual_buf[index..self.manual_len], 0);
+                    self.manual_len = index;
+                }
+            },
+            .enter => {
+                self.clearFeedback();
+                const host = self.manual_buf[0..self.manual_len];
+                security.input.validateHostname(host) catch |err| {
+                    try self.setError(validationMessage(err));
+                    return;
+                };
+                const outcome = try self.requestDecision(backend, host, self.manual_mode, origin);
+                if (outcome == .completed) {
+                    self.layer = .root;
+                    self.manual_len = 0;
+                    @memset(&self.manual_buf, 0);
+                }
+            },
+            .char => |ch| {
+                if (ch >= 0x20 and ch < 0x7f and self.manual_len < self.manual_buf.len - 1) {
+                    self.manual_buf[self.manual_len] = ch;
+                    self.manual_len += 1;
+                    self.manual_buf[self.manual_len] = 0;
+                }
+            },
+            .up, .down, .left, .right => {},
+        }
+    }
+
+    fn handleConfirmKey(
+        self: *NetworkDialog,
+        key: Key,
+        backend: sandbox.backend.SbxBackend,
+        origin: security.authz.Origin,
+    ) Error!void {
+        const confirm = switch (key) {
+            .enter => true,
+            .escape => false,
+            .char => |ch| switch (ch) {
+                'y', 'Y' => true,
+                'n', 'N', 'q' => false,
+                else => return,
+            },
+            else => return,
+        };
+        if (!confirm) {
+            self.cancelSublayer();
+            return;
+        }
+        const kind = self.pending_kind orelse {
+            self.cancelSublayer();
+            return;
+        };
+        switch (kind) {
+            .remove_rule => {
+                const rule = self.pending_rule orelse {
+                    self.cancelSublayer();
+                    return;
+                };
+                const result = policy.removeRule(self.allocator, backend, self.sandbox_name, rule, origin);
+                if (result) |_| {
+                    self.clearPending();
+                    self.layer = .root;
+                    try self.safeRefresh(backend);
+                } else |err| {
+                    self.clearPending();
+                    self.layer = .root;
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.ExplicitHostUserActionRequired => return err,
+                        error.NonRemovableRule => try self.setError("refused: rule is not a removable sandbox network rule"),
+                        error.InvalidRuleId => try self.setError("invalid rule identifier"),
+                        else => try self.setError(validationMessage(err)),
+                    }
+                }
+            },
+            .conflict => {
+                const decision = self.pending_decision;
+                if (self.pending_fallback_resource) {
+                    const host = self.pending_host orelse {
+                        self.cancelSublayer();
+                        return;
+                    };
+                    const host_copy = self.allocator.dupe(u8, host) catch return error.OutOfMemory;
+                    defer self.allocator.free(host_copy);
+                    switch (backend.removeNetworkRule(self.allocator, self.sandbox_name, .{ .resource = host_copy })) {
+                        .ok => {},
+                        .err => |be_val| {
+                            var be = be_val;
+                            defer be.deinit(self.allocator);
+                            self.clearPending();
+                            self.layer = .root;
+                            try self.setBackendError("policy rm failed", &be);
+                            return;
+                        },
+                    }
+                    const retry = if (decision == .allow)
+                        policy.allowHost(self.allocator, backend, self.sandbox_name, host_copy, origin)
+                    else
+                        policy.denyHost(self.allocator, backend, self.sandbox_name, host_copy, origin);
+                    if (retry) |_| {
+                        self.clearPending();
+                        self.layer = .root;
+                        try self.safeRefresh(backend);
+                    } else |err| {
+                        self.clearPending();
+                        self.layer = .root;
+                        switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.ExplicitHostUserActionRequired => return err,
+                            error.Conflict => try self.setError("conflict: opposite sandbox rule still exists"),
+                            else => try self.setError(validationMessage(err)),
+                        }
+                    }
+                } else {
+                    const result = policy.resolveConflictAndRetryNoRefresh(
+                        self.allocator,
+                        backend,
+                        self.sandbox_name,
+                        self.pending_host orelse "",
+                        decision,
+                        self.pending_opposite.items,
+                        origin,
+                    );
+                    if (result) |_| {
+                        self.clearPending();
+                        self.layer = .root;
+                        try self.safeRefresh(backend);
+                    } else |err| {
+                        self.clearPending();
+                        self.layer = .root;
+                        switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.ExplicitHostUserActionRequired => return err,
+                            error.Conflict => try self.setError("conflict: opposite sandbox rule still exists"),
+                            else => try self.setError(validationMessage(err)),
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn requestDecision(
+        self: *NetworkDialog,
+        backend: sandbox.backend.SbxBackend,
+        host_in: []const u8,
+        decision: sandbox.backend.Decision,
+        origin: security.authz.Origin,
+    ) Error!RequestOutcome {
+        self.clearFeedback();
+        const host = self.allocator.dupe(u8, host_in) catch return error.OutOfMemory;
+        defer self.allocator.free(host);
+        security.input.validateHostname(host) catch |err| {
+            try self.setError(validationMessage(err));
+            return .failed;
+        };
+
+        const opposite = policy.findOppositeSandboxRules(
+            self.allocator,
+            self.rules,
+            self.sandbox_name,
+            host,
+            decision,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BackendFailed,
+        };
+        defer self.allocator.free(opposite);
+        if (opposite.len > 0) {
+            try self.openConflictConfirm(host, decision, opposite, false, null);
+            return .prompted;
+        }
+
+        var backend_message: ?[]u8 = null;
+        defer if (backend_message) |message| self.allocator.free(message);
+        const result = if (decision == .allow)
+            policy.allowHostWithMessage(self.allocator, backend, self.sandbox_name, host, origin, &backend_message)
+        else
+            policy.denyHostWithMessage(self.allocator, backend, self.sandbox_name, host, origin, &backend_message);
+        if (result) |_| {
+            try self.safeRefresh(backend);
+            return .completed;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ExplicitHostUserActionRequired => return err,
+            error.Conflict => {
+                // E2: sbx reported a conflict for an opposite rule not in the last policy snapshot.
+                // Fall back to resource-based removal after explicit host-user confirmation.
+                try self.openConflictConfirm(host, decision, &.{}, true, backend_message);
+                return .prompted;
+            },
+            else => {
+                if (backend_message) |message| {
+                    try self.setError(message);
+                } else {
+                    try self.setError(validationMessage(err));
+                }
+                return .failed;
+            },
+        }
+    }
+
+    fn openConflictConfirm(
+        self: *NetworkDialog,
+        host: []const u8,
+        decision: sandbox.backend.Decision,
+        opposite: []const *const sandbox.backend.PolicyRule,
+        fallback_resource: bool,
+        conflict_message: ?[]const u8,
+    ) Error!void {
+        self.clearPending();
+        self.pending_host = self.allocator.dupe(u8, host) catch return error.OutOfMemory;
+        errdefer self.clearPending();
+        self.pending_kind = .conflict;
+        self.pending_decision = decision;
+        self.pending_fallback_resource = fallback_resource;
+        if (conflict_message) |message| {
+            const clean = security.display.sanitizeUiText(self.allocator, message) catch return error.OutOfMemory;
+            self.pending_conflict_message = clean;
+        }
+        if (!fallback_resource) {
+            self.pending_opposite.ensureTotalCapacity(self.allocator, opposite.len) catch return error.OutOfMemory;
+            for (opposite) |rule_ptr| self.pending_opposite.appendAssumeCapacity(rule_ptr);
+        }
+        self.layer = .confirm;
+    }
+
+    fn promptRemoveSelectedRule(self: *NetworkDialog) Error!void {
+        const rule = self.selectedRule() orelse return;
+        const scope = policy.classifyScope(rule);
+        if (scope != .sandbox) {
+            try self.setErrorFmt("refused: {s} rules are not removable", .{scopeWord(scope)});
+            return;
+        }
+        if (!std.mem.eql(u8, rule.resource_type, "network")) {
+            try self.setError("refused: non-network rules are not removable");
+            return;
+        }
+        if (!rule.editable) {
+            try self.setError("refused: non-editable rules are not removable");
+            return;
+        }
+        if (!policy.isRemovableSandboxNetworkRule(rule, self.sandbox_name)) {
+            try self.setError("refused: rule does not belong to the active sandbox");
+            return;
+        }
+        self.clearPending();
+        self.pending_kind = .remove_rule;
+        self.pending_rule = rule;
+        self.layer = .confirm;
+    }
+
+    /// Cancel any nested sub-form or confirmation, returning to the root dialog.
+    pub fn cancelSublayer(self: *NetworkDialog) void {
+        self.clearPending();
+        self.manual_len = 0;
+        @memset(&self.manual_buf, 0);
+        self.clearFeedback();
+        self.layer = .root;
+    }
+};
+
+/// `vaxis` modal renderer for `NetworkDialog` using frame arena sanitized
+/// grapheme slices and display widths computed via `vaxis.gwidth`.
+/// @implements(NET-POL-001.I4#a3e5e0fb)
+pub const NetworkDialogRenderer = struct {
+    arena: std.heap.ArenaAllocator,
+
+    /// Create a renderer backed by `allocator`.
+    pub fn init(allocator: std.mem.Allocator) NetworkDialogRenderer {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    /// Release the frame arena.
+    pub fn deinit(self: *NetworkDialogRenderer) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn cleanField(arena: std.mem.Allocator, text: []const u8) Error![]const u8 {
+        return security.display.sanitizeUiText(arena, text) catch return error.OutOfMemory;
+    }
+
+    fn drawCleanText(
+        win: vaxis.Window,
+        col: u16,
+        row: u16,
+        text: []const u8,
+        max_cols: u16,
+        fg: tui.tokens.Rgb,
+        bg: tui.tokens.Rgb,
+        bold: bool,
+    ) usize {
+        if (max_cols == 0 or row >= win.height or col >= win.width) return 0;
+        const limit: usize = @min(@as(usize, max_cols), @as(usize, win.width - col));
+        if (limit == 0) return 0;
+        const start: usize = col;
+        var x: usize = col;
+        const style = vaxis.Cell.Style{ .fg = fg.toVaxis(), .bg = bg.toVaxis(), .bold = bold };
+        var iterator = vaxis.unicode.graphemeIterator(text);
+        while (iterator.next()) |grapheme| {
+            const bytes = text[grapheme.start .. grapheme.start + grapheme.len];
+            const width = vaxis.gwidth.gwidth(bytes, .unicode);
+            if (width == 0 or width > 2) continue;
+            if (x + width > start + limit) break;
+            win.writeCell(@intCast(x), row, .{
+                .char = .{ .grapheme = bytes, .width = @intCast(width) },
+                .style = style,
+            });
+            if (width == 2 and x + 1 < win.width) {
+                win.writeCell(@intCast(x + 1), row, .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = style,
+                });
+            }
+            x += width;
+        }
+        return x - start;
+    }
+
+    fn drawBorder(win: vaxis.Window, boundary: tui.tokens.Rgb, bg: tui.tokens.Rgb) void {
+        const border_style = vaxis.Cell.Style{ .fg = boundary.toVaxis(), .bg = bg.toVaxis(), .bold = true };
+        var col: u16 = 0;
+        while (col < win.width) : (col += 1) {
+            win.writeCell(col, 0, .{ .char = .{ .grapheme = "-", .width = 1 }, .style = border_style });
+            if (win.height > 1) {
+                win.writeCell(col, win.height - 1, .{ .char = .{ .grapheme = "-", .width = 1 }, .style = border_style });
+            }
+        }
+        if (win.height > 2) {
+            var row: u16 = 1;
+            while (row + 1 < win.height) : (row += 1) {
+                win.writeCell(0, row, .{ .char = .{ .grapheme = "|", .width = 1 }, .style = border_style });
+                if (win.width > 1) {
+                    win.writeCell(win.width - 1, row, .{ .char = .{ .grapheme = "|", .width = 1 }, .style = border_style });
+                }
+            }
+        }
+    }
+
+    /// Draw the Network dialog into `win` with zero column overflow.
+    pub fn drawIntoWindow(self: *NetworkDialogRenderer, win: vaxis.Window, dialog: *const NetworkDialog) Error!void {
+        if (win.width == 0 or win.height == 0) return;
+        _ = self.arena.reset(.retain_capacity);
+        const arena = self.arena.allocator();
+        const bg = tui.tokens.dialog_bg_color;
+        const fg = tui.tokens.text_primary;
+
+        win.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() },
+        });
+        const boundary = if (dialog.layer == .confirm) tui.tokens.danger_color else tui.tokens.dialog_border_color;
+        drawBorder(win, boundary, bg);
+        if (win.width < 6 or win.height < 4) return;
+
+        const inner_x: u16 = 1;
+        const inner_w: u16 = win.width - 2;
+        if (dialog.layer == .confirm) {
+            try self.drawConfirm(win, arena, dialog, inner_x, inner_w, bg);
+            return;
+        }
+        if (dialog.layer == .sub_form) {
+            try self.drawManualForm(win, arena, dialog, inner_x, inner_w, bg);
+            return;
+        }
+
+        _ = drawCleanText(win, inner_x, 1, "Network Policy", inner_w, fg, bg, true);
+        const has_footer = win.height >= 6;
+        const content_top: u16 = 2;
+        const content_bottom: u16 = if (has_footer) win.height - 2 else win.height - 1;
+        if (content_top >= content_bottom) return;
+        const content_rows: usize = content_bottom - content_top;
+        const section_rows = [3]usize{
+            if (content_rows >= 3) content_rows / 3 + @as(usize, if (content_rows % 3 > 0) 1 else 0) else @as(usize, if (content_rows > 0) 1 else 0),
+            if (content_rows >= 3) content_rows / 3 + @as(usize, if (content_rows % 3 > 1) 1 else 0) else @as(usize, if (content_rows > 1) 1 else 0),
+            if (content_rows >= 3) content_rows / 3 else @as(usize, if (content_rows > 2) 1 else 0),
+        };
+
+        var row_cursor: u16 = content_top;
+        const remaining_rows = content_bottom - content_top;
+        const actual = blk: {
+            var total: usize = 0;
+            for (section_rows) |n| total += @min(n, @as(usize, remaining_rows) - @min(total, @as(usize, remaining_rows)));
+            break :blk section_rows;
+        };
+
+        // Connections
+        if (actual[0] > 0 and row_cursor < content_bottom) {
+            const focused = dialog.section == .connections;
+            const header_fmt = std.fmt.allocPrint(
+                arena,
+                "Connections [{s}] ({d})",
+                .{ filterWord(dialog.filter), dialog.connectionCount() },
+            ) catch return error.OutOfMemory;
+            _ = drawCleanText(win, inner_x, row_cursor, header_fmt, inner_w, if (focused) fg else tui.tokens.text_secondary, bg, focused);
+            row_cursor += 1;
+            var rows_left = @min(actual[0], @as(usize, content_bottom - content_top)) -| 1;
+            if (rows_left > 0 and row_cursor < content_bottom) {
+                const total = dialog.connectionCount();
+                if (total == 0) {
+                    _ = drawCleanText(win, inner_x, row_cursor, "(no connections)", inner_w, tui.tokens.text_secondary, bg, false);
+                } else {
+                    const start = scrollStart(dialog.selected_connection, total, rows_left);
+                    const visible = @min(rows_left, total - start);
+                    for (0..visible) |offset| {
+                        const index = start + offset;
+                        const entry = dialog.connectionAt(index).?;
+                        const row: u16 = row_cursor + @as(u16, @intCast(offset));
+                        const selected = index == dialog.selected_connection;
+                        const clean_host = try cleanField(arena, entry.host);
+                        const line = std.fmt.allocPrint(
+                            arena,
+                            "{s}{s} {s} x{d}",
+                            .{
+                                if (selected) "> " else "  ",
+                                clean_host,
+                                if (entry.decision == .allow) "allowed" else "blocked",
+                                entry.count,
+                            },
+                        ) catch return error.OutOfMemory;
+                        const row_fg = if (entry.decision == .allow) tui.tokens.success_color else tui.tokens.danger_color;
+                        _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, bg, selected);
+                    }
+                }
+                row_cursor += @intCast(@min(rows_left, @as(usize, content_bottom - row_cursor)));
+                rows_left = 0;
+            }
+        }
+
+        // Active Rules
+        if (actual[1] > 0 and row_cursor < content_bottom) {
+            const focused = dialog.section == .rules;
+            const header = std.fmt.allocPrint(arena, "Active Rules ({d})", .{dialog.rules.len}) catch return error.OutOfMemory;
+            _ = drawCleanText(win, inner_x, row_cursor, header, inner_w, if (focused) tui.tokens.warning_color else tui.tokens.text_secondary, bg, focused);
+            row_cursor += 1;
+            const rows_left = @min(actual[1], @as(usize, content_bottom - content_top)) -| 1;
+            if (rows_left > 0 and row_cursor < content_bottom) {
+                if (dialog.rules.len == 0) {
+                    _ = drawCleanText(win, inner_x, row_cursor, "(no rules)", inner_w, tui.tokens.text_secondary, bg, false);
+                } else {
+                    const start = scrollStart(dialog.selected_rule, dialog.rules.len, rows_left);
+                    const visible = @min(rows_left, dialog.rules.len - start);
+                    for (0..visible) |offset| {
+                        const index = start + offset;
+                        const rule = &dialog.rules[index];
+                        const row: u16 = row_cursor + @as(u16, @intCast(offset));
+                        const selected = index == dialog.selected_rule;
+                        const scope = policy.classifyScope(rule);
+                        const clean_id = try cleanField(arena, rule.id orelse "-");
+                        const clean_type = try cleanField(arena, rule.resource_type);
+                        const clean_resource = try cleanField(arena, if (rule.resources.len > 0) rule.resources[0] else "-");
+                        var shadowed = false;
+                        if (scope == .sandbox and std.mem.eql(u8, rule.decision, "allow")) {
+                            for (rule.resources) |resource| {
+                                if (policy.isShadowedByOuterDeny(dialog.rules, resource)) {
+                                    shadowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        const line = std.fmt.allocPrint(
+                            arena,
+                            "{s}[{s}] {s} {s} {s}: {s}{s}",
+                            .{
+                                if (selected) "> " else "  ",
+                                scopeWord(scope),
+                                if (std.mem.eql(u8, rule.decision, "deny")) "deny" else "allow",
+                                clean_type,
+                                clean_id,
+                                clean_resource,
+                                if (shadowed) " [!] shadowed" else "",
+                            },
+                        ) catch return error.OutOfMemory;
+                        const row_fg = if (shadowed)
+                            tui.tokens.warning_color
+                        else if (scope == .sandbox)
+                            fg
+                        else
+                            tui.tokens.text_secondary;
+                        _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, bg, selected);
+                    }
+                }
+                row_cursor += @intCast(@min(rows_left, @as(usize, content_bottom - row_cursor)));
+            }
+        }
+
+        // Approvals
+        if (actual[2] > 0 and row_cursor < content_bottom) {
+            const focused = dialog.section == .approvals;
+            const header = std.fmt.allocPrint(arena, "Approvals ({d})", .{dialog.approvals.count()}) catch return error.OutOfMemory;
+            _ = drawCleanText(win, inner_x, row_cursor, header, inner_w, if (focused) tui.tokens.warning_color else tui.tokens.text_secondary, bg, focused);
+            row_cursor += 1;
+            const rows_left = @min(actual[2], @as(usize, content_bottom - content_top)) -| 1;
+            if (rows_left > 0 and row_cursor < content_bottom) {
+                if (dialog.approvals.count() == 0) {
+                    _ = drawCleanText(win, inner_x, row_cursor, "(no open approvals)", inner_w, tui.tokens.text_secondary, bg, false);
+                } else {
+                    const total = dialog.approvals.count();
+                    const start = scrollStart(dialog.approvals.selectedIndex(), total, rows_left);
+                    const visible = @min(rows_left, total - start);
+                    for (0..visible) |offset| {
+                        const index = start + offset;
+                        const item = dialog.approvals.itemAt(index).?;
+                        const row: u16 = row_cursor + @as(u16, @intCast(offset));
+                        const selected = index == dialog.approvals.selectedIndex();
+                        const clean_title = try cleanField(arena, item.title());
+                        const grant_count = approvals.grantOptionCount(&item.request);
+                        const suffix = if (grant_count > 0) blk: {
+                            const option = approvals.nthGrantOption(&item.request, item.selected_grant % grant_count).?;
+                            const clean_label = try cleanField(arena, option.label);
+                            break :blk std.fmt.allocPrint(arena, " [{s}]{s}", .{
+                                clean_label,
+                                if (grant_count > 1) blk2: {
+                                    break :blk2 std.fmt.allocPrint(arena, " ({d}/{d})", .{ (item.selected_grant % grant_count) + 1, grant_count }) catch return error.OutOfMemory;
+                                } else "",
+                            }) catch return error.OutOfMemory;
+                        } else " [no grant option]";
+                        const line = std.fmt.allocPrint(arena, "{s}{s}{s}", .{ if (selected) "> " else "  ", clean_title, suffix }) catch return error.OutOfMemory;
+                        _ = drawCleanText(win, inner_x, row, line, inner_w, if (selected) fg else tui.tokens.warning_color, bg, selected);
+                    }
+                }
+            }
+        }
+
+        if (has_footer) {
+            const footer_row: u16 = win.height - 2;
+            if (dialog.inlineError()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+            } else if (dialog.notice()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.warning_color, bg, false);
+            } else {
+                _ = drawCleanText(
+                    win,
+                    inner_x,
+                    footer_row,
+                    "Tab section  f filter  j/k move  a allow  b deny  m manual  r remove",
+                    inner_w,
+                    tui.tokens.text_secondary,
+                    bg,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn drawManualForm(
+        self: *NetworkDialogRenderer,
+        win: vaxis.Window,
+        arena: std.mem.Allocator,
+        dialog: *const NetworkDialog,
+        inner_x: u16,
+        inner_w: u16,
+        bg: tui.tokens.Rgb,
+    ) Error!void {
+        _ = self;
+        const fg = tui.tokens.text_primary;
+        _ = drawCleanText(win, inner_x, 1, "Manual Host Policy", inner_w, fg, bg, true);
+        if (win.height <= 4) return;
+        const allow_box = if (dialog.manual_mode == .allow) "[x]" else "[ ]";
+        const deny_box = if (dialog.manual_mode == .deny) "[x]" else "[ ]";
+        const mode_line = std.fmt.allocPrint(arena, "{s} Allow   {s} Deny", .{ allow_box, deny_box }) catch return error.OutOfMemory;
+        _ = drawCleanText(win, inner_x, 2, mode_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+        const clean_input = try cleanField(arena, dialog.manual_buf[0..dialog.manual_len]);
+        const host_line = std.fmt.allocPrint(arena, "Host: {s}", .{clean_input}) catch return error.OutOfMemory;
+        _ = drawCleanText(win, inner_x, 3, host_line, inner_w, fg, bg, false);
+        if (win.height >= 7) {
+            if (dialog.inlineError()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, 4, clean, inner_w, tui.tokens.danger_color, bg, true);
+            }
+            _ = drawCleanText(win, inner_x, win.height - 2, "Tab allow/deny  Enter submit  Esc cancel", inner_w, tui.tokens.text_secondary, bg, false);
+        }
+    }
+
+    fn drawConfirm(
+        self: *NetworkDialogRenderer,
+        win: vaxis.Window,
+        arena: std.mem.Allocator,
+        dialog: *const NetworkDialog,
+        inner_x: u16,
+        inner_w: u16,
+        bg: tui.tokens.Rgb,
+    ) Error!void {
+        _ = self;
+        _ = drawCleanText(win, inner_x, 1, "Confirm Network Policy Change", inner_w, tui.tokens.danger_color, bg, true);
+        if (win.height <= 4) return;
+        var row: u16 = 2;
+        const kind = dialog.pending_kind orelse .conflict;
+        if (kind == .remove_rule) {
+            const rule = dialog.pending_rule;
+            const clean_id = if (rule) |r| try cleanField(arena, r.id orelse "-") else "-";
+            const clean_resource = if (rule) |r| try cleanField(arena, if (r.resources.len > 0) r.resources[0] else "-") else "-";
+            const line = std.fmt.allocPrint(arena, "Remove sandbox network rule {s} ({s})?", .{ clean_id, clean_resource }) catch return error.OutOfMemory;
+            _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+            row += 1;
+        } else {
+            const clean_host = try cleanField(arena, dialog.pending_host orelse "");
+            const verb = if (dialog.pending_decision == .allow) "allow" else "deny";
+            if (dialog.pending_conflict_message) |message| {
+                const clean_message = try cleanField(arena, message);
+                const prefix = std.fmt.allocPrint(arena, "Conflict: {s}", .{clean_message}) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, row, prefix, inner_w, tui.tokens.danger_color, bg, true);
+                row += 1;
+            }
+            if (dialog.pending_fallback_resource) {
+                const line = std.fmt.allocPrint(arena, "Remove opposite sandbox rule by resource {s} and {s} it?", .{ clean_host, verb }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+                row += 1;
+            } else {
+                const line = std.fmt.allocPrint(arena, "Remove {d} opposite sandbox rule(s) and {s} {s}?", .{ dialog.pending_opposite.items.len, verb, clean_host }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+                row += 1;
+                for (dialog.pending_opposite.items) |rule| {
+                    if (row + 1 >= win.height - 1) break;
+                    const clean_id = try cleanField(arena, rule.id orelse "-");
+                    const clean_resource = try cleanField(arena, if (rule.resources.len > 0) rule.resources[0] else "-");
+                    const rline = std.fmt.allocPrint(arena, "  - {s} [{s}] {s}", .{
+                        clean_id,
+                        if (std.mem.eql(u8, rule.decision, "deny")) "deny" else "allow",
+                        clean_resource,
+                    }) catch return error.OutOfMemory;
+                    _ = drawCleanText(win, inner_x, row, rline, inner_w, tui.tokens.danger_color, bg, false);
+                    row += 1;
+                }
+            }
+        }
+        if (win.height >= 6) {
+            _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Live session DialogProvider wiring (NET-IN-001, NET-POL-001)
+// ---------------------------------------------------------------------------
+
+fn ensureNotEmpty(text: []const u8, fallback: []const u8) []const u8 {
+    return if (text.len > 0) text else fallback;
+}
+
+/// Session-scoped dialog controller implementing the `tui.session.DialogProvider`
+/// vtable for the Approvals and Network modals.
+/// @implements(NET-IN-001#94a69b9d)
+/// @implements(NET-POL-001.I7#f2e474de)
+pub const SessionDialogs = struct {
+    allocator: ?std.mem.Allocator = null,
+    notifs: ?notifs_dialog.NotifsDialog = null,
+    notifs_renderer: ?notifs_dialog.NotifsDialogRenderer = null,
+    network: ?NetworkDialog = null,
+    network_renderer: ?NetworkDialogRenderer = null,
+    active_host: ?*tui.session.DialogHost = null,
+    pending_quick_host: ?[]u8 = null,
+    quick_policies: []sandbox.backend.PolicyRule = &.{},
+    quick_opposite: std.ArrayListUnmanaged(*const sandbox.backend.PolicyRule) = .empty,
+    quick_fallback_resource: bool = false,
+    open_error: ?[]u8 = null,
+
+    /// Construct a controller with no active dialogs.
+    pub fn init() SessionDialogs {
+        return .{};
+    }
+
+    /// Release all dialog state, feeds, snapshots and pending confirmations.
+    pub fn deinit(self: *SessionDialogs) void {
+        self.clearQuick();
+        if (self.open_error) |text| {
+            if (self.allocator) |a| a.free(text);
+            self.open_error = null;
+        }
+        if (self.notifs) |*dialog| {
+            dialog.deinit();
+            self.notifs = null;
+        }
+        if (self.notifs_renderer) |*renderer| {
+            renderer.deinit();
+            self.notifs_renderer = null;
+        }
+        if (self.network) |*dialog| {
+            dialog.deinit();
+            self.network = null;
+        }
+        if (self.network_renderer) |*renderer| {
+            renderer.deinit();
+            self.network_renderer = null;
+        }
+        self.* = .{};
+    }
+
+    /// Build the vtable hook handed to `tui.session.runnerWithProvider`.
+    pub fn provider(self: *SessionDialogs) tui.session.DialogProvider {
+        return .{ .ctx = self, .vtable = &provider_vtable };
+    }
+
+    fn allocatorFor(self: *SessionDialogs, host: *tui.session.DialogHost) std.mem.Allocator {
+        if (self.allocator == null) self.allocator = host.allocator;
+        return host.allocator;
+    }
+
+    fn clearQuick(self: *SessionDialogs) void {
+        if (self.pending_quick_host) |host| {
+            if (self.allocator) |a| a.free(host);
+            self.pending_quick_host = null;
+        }
+        self.quick_opposite.deinit(self.allocator orelse return);
+        self.quick_opposite = .empty;
+        if (self.quick_policies.len > 0) {
+            if (self.allocator) |a| sandbox.backend.freeItems(sandbox.backend.PolicyRule, a, self.quick_policies);
+            self.quick_policies = &.{};
+        }
+        self.quick_fallback_resource = false;
+    }
+
+    fn pushDiagnostic(self: *SessionDialogs, host: *tui.session.DialogHost, text: []const u8) void {
+        self.ensureNotifs(host) catch return;
+        if (self.notifs) |*dialog| dialog.pushDiagnostic(text, 0) catch {};
+    }
+
+    fn ensureNotifs(self: *SessionDialogs, host: *tui.session.DialogHost) Error!void {
+        const alloc = self.allocatorFor(host);
+        if (self.notifs) |*existing| {
+            if (!std.mem.eql(u8, existing.approvals.activeSandbox(), host.sandbox_name)) {
+                existing.deinit();
+                self.notifs = null;
+            }
+        }
+        if (self.notifs == null) {
+            self.notifs = try notifs_dialog.NotifsDialog.init(alloc, host.sandbox_name);
+            if (self.notifs_renderer == null) self.notifs_renderer = notifs_dialog.NotifsDialogRenderer.init(alloc);
+        }
+    }
+
+    fn ensureNetwork(self: *SessionDialogs, host: *tui.session.DialogHost) Error!void {
+        const alloc = self.allocatorFor(host);
+        if (self.network) |*existing| {
+            if (!std.mem.eql(u8, existing.sandbox_name, host.sandbox_name)) {
+                existing.deinit();
+                self.network = null;
+            }
+        }
+        if (self.network == null) {
+            self.network = try NetworkDialog.init(alloc, host.sandbox_name);
+            if (self.network_renderer == null) self.network_renderer = NetworkDialogRenderer.init(alloc);
+        }
+    }
+
+    fn open(self: *SessionDialogs, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        switch (kind) {
+            .approvals => {
+                self.ensureNotifs(host) catch return;
+                if (self.notifs) |*dialog| {
+                    const summary = host.worker.summary();
+                    dialog.attachTui(host.status_bar, host.osc2);
+                    dialog.setUnreadCount(0);
+                    dialog.loadFromBackend(host.backend) catch {};
+                    dialog.syncTuiCounters();
+                    _ = summary;
+                }
+            },
+            .network => {
+                self.ensureNetwork(host) catch return;
+                if (self.network) |*dialog| {
+                    const summary = host.worker.summary();
+                    dialog.attachTui(host.status_bar, host.osc2, @intCast(@min(summary.unread_count, std.math.maxInt(u32))));
+                    dialog.refreshFromBackend(host.backend) catch {};
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn close(self: *SessionDialogs, kind: tui.focus.DialogKind) void {
+        if (kind == .approvals) self.clearQuick();
+    }
+
+    fn quickAllowCallback(ctx: ?*anyopaque, host_name: []const u8) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        const host = self.active_host orelse return;
+        self.startQuickAllow(host, host_name);
+    }
+
+    fn startQuickAllow(self: *SessionDialogs, host: *tui.session.DialogHost, host_name: []const u8) void {
+        self.clearQuick();
+        const alloc = self.allocatorFor(host);
+        self.quick_policies = switch (host.backend.listPolicies(alloc, host.sandbox_name)) {
+            .ok => |items| items,
+            .err => |be_val| {
+                var be = be_val;
+                defer be.deinit(alloc);
+                const msg = std.fmt.allocPrint(alloc, "policy ls failed: {s}", .{be.summary()}) catch return;
+                defer alloc.free(msg);
+                self.pushDiagnostic(host, msg);
+                return;
+            },
+        };
+        const opposite = policy.findOppositeSandboxRules(
+            alloc,
+            self.quick_policies,
+            host.sandbox_name,
+            host_name,
+            .allow,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.clearQuick();
+                return;
+            },
+            else => {
+                self.clearQuick();
+                return;
+            },
+        };
+        defer alloc.free(opposite);
+        if (opposite.len > 0) {
+            self.pending_quick_host = alloc.dupe(u8, host_name) catch {
+                self.clearQuick();
+                return;
+            };
+            self.quick_opposite.ensureTotalCapacity(alloc, opposite.len) catch {
+                self.clearQuick();
+                return;
+            };
+            for (opposite) |rule| self.quick_opposite.appendAssumeCapacity(rule);
+            self.quick_fallback_resource = false;
+            return;
+        }
+        if (policy.allowHost(alloc, host.backend, host.sandbox_name, host_name, .host_user_key)) |_| {
+            switch (host.backend.listPolicies(alloc, host.sandbox_name)) {
+                .ok => |items| sandbox.backend.freeItems(sandbox.backend.PolicyRule, alloc, items),
+                .err => |be_val| {
+                    var be = be_val;
+                    be.deinit(alloc);
+                },
+            }
+            self.clearQuick();
+        } else |err| switch (err) {
+            error.Conflict => {
+                self.pending_quick_host = alloc.dupe(u8, host_name) catch {
+                    self.clearQuick();
+                    return;
+                };
+                self.quick_fallback_resource = true;
+            },
+            else => {
+                self.pushDiagnostic(host, "policy allow failed");
+                self.clearQuick();
+            },
+        }
+    }
+
+    fn confirmQuick(self: *SessionDialogs, host: *tui.session.DialogHost) void {
+        const pending = self.pending_quick_host orelse return;
+        const host_copy = host.allocator.dupe(u8, pending) catch return;
+        defer host.allocator.free(host_copy);
+        if (self.quick_fallback_resource) {
+            switch (host.backend.removeNetworkRule(host.allocator, host.sandbox_name, .{ .resource = host_copy })) {
+                .ok => {},
+                .err => |be_val| {
+                    var be = be_val;
+                    defer be.deinit(host.allocator);
+                    const msg = std.fmt.allocPrint(host.allocator, "policy rm failed: {s}", .{be.summary()}) catch null;
+                    defer if (msg) |m| host.allocator.free(m);
+                    if (msg) |m| self.pushDiagnostic(host, m);
+                    self.clearQuick();
+                    return;
+                },
+            }
+            if (policy.allowHost(host.allocator, host.backend, host.sandbox_name, host_copy, .host_user_key)) |_| {
+                switch (host.backend.listPolicies(host.allocator, host.sandbox_name)) {
+                    .ok => |items| sandbox.backend.freeItems(sandbox.backend.PolicyRule, host.allocator, items),
+                    .err => |be_val| {
+                        var be = be_val;
+                        be.deinit(host.allocator);
+                    },
+                }
+            } else |_| {
+                self.pushDiagnostic(host, "policy allow failed after removing opposite rule");
+            }
+            self.clearQuick();
+            return;
+        }
+        const result = policy.resolveConflictAndRetry(
+            host.allocator,
+            host.backend,
+            host.sandbox_name,
+            host_copy,
+            .allow,
+            self.quick_opposite.items,
+            .host_user_key,
+        );
+        if (result) |_| {} else |err| switch (err) {
+            error.OutOfMemory => {},
+            else => {
+                const msg = std.fmt.allocPrint(host.allocator, "conflict resolution failed: {s}", .{@errorName(err)}) catch null;
+                defer if (msg) |m| host.allocator.free(m);
+                if (msg) |m| self.pushDiagnostic(host, m);
+            },
+        }
+        self.clearQuick();
+    }
+
+    fn key(self: *SessionDialogs, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, vkey: vaxis.Key) void {
+        const alloc = self.allocatorFor(host);
+        _ = alloc;
+        self.active_host = host;
+        defer self.active_host = null;
+        switch (kind) {
+            .approvals => {
+                if (self.pending_quick_host != null) {
+                    const ch = plainChar(vkey);
+                    if (vkey.codepoint == vaxis.Key.enter or (ch != null and (ch.? == 'y' or ch.? == 'Y'))) {
+                        self.confirmQuick(host);
+                    } else if (vkey.codepoint == vaxis.Key.escape or (ch != null and (ch.? == 'n' or ch.? == 'N'))) {
+                        self.clearQuick();
+                    }
+                    return;
+                }
+                if (self.notifs) |*dialog| {
+                    const nkey = mapNotifsKey(vkey) orelse return;
+                    dialog.handleKey(nkey, .host_user_key, host.backend, .{
+                        .ctx = self,
+                        .call = quickAllowCallback,
+                    }) catch {};
+                }
+            },
+            .network => {
+                if (self.network) |*dialog| {
+                    const nkey = mapKey(vkey) orelse return;
+                    dialog.handleKey(nkey, .host_user_key, host.backend) catch {};
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn paste(self: *SessionDialogs, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, text: []const u8) void {
+        if (kind != .network) return;
+        const dialog = if (self.network) |*d| d else return;
+        if (dialog.layer != .sub_form) return;
+        for (text) |ch| {
+            if (ch >= 0x20 and ch < 0x7f and dialog.manual_len < dialog.manual_buf.len - 1) {
+                dialog.manual_buf[dialog.manual_len] = ch;
+                dialog.manual_len += 1;
+            }
+        }
+        dialog.manual_buf[dialog.manual_len] = 0;
+        _ = host;
+    }
+
+    fn event(self: *SessionDialogs, host: *tui.session.DialogHost, ev: *const sandbox.backend.Event) void {
+        const is_blocked = std.mem.eql(u8, ev.event_type, "network.blocked") or
+            (std.mem.eql(u8, ev.event_type, "policy.network") and
+                if (ev.action) |action| std.mem.eql(u8, action, "blocked") else false);
+        if (!is_blocked) return;
+        const raw_host = ev.host orelse "<unknown>";
+        self.ensureNotifs(host) catch return;
+        if (self.notifs) |*dialog| {
+            dialog.setUnreadCount(@intCast(@min(host.worker.summary().unread_count, std.math.maxInt(u32))));
+            dialog.pushBlocked(raw_host, ev.seq orelse 0, ev.message) catch {};
+        }
+    }
+
+    fn draw(self: *SessionDialogs, host: *tui.session.DialogHost, win: vaxis.Window, kind: tui.focus.DialogKind) bool {
+        switch (kind) {
+            .approvals => {
+                if (self.pending_quick_host != null) {
+                    drawQuickConfirm(self, host, win) catch {};
+                    return true;
+                }
+                if (self.notifs_renderer) |*renderer| {
+                    if (self.notifs) |*dialog| {
+                        renderer.drawIntoWindow(win, dialog) catch {};
+                        return true;
+                    }
+                }
+                return false;
+            },
+            .network => {
+                if (self.network_renderer) |*renderer| {
+                    if (self.network) |*dialog| {
+                        renderer.drawIntoWindow(win, dialog) catch {};
+                        return true;
+                    }
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn drawQuickConfirm(self: *SessionDialogs, host: *tui.session.DialogHost, win: vaxis.Window) Error!void {
+        if (win.width == 0 or win.height == 0) return;
+        var arena_state = std.heap.ArenaAllocator.init(host.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const bg = tui.tokens.dialog_bg_color;
+        const fg = tui.tokens.text_primary;
+        win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() } });
+        NetworkDialogRenderer.drawBorder(win, tui.tokens.danger_color, bg);
+        if (win.width < 6 or win.height < 4) return;
+        const inner_x: u16 = 1;
+        const inner_w: u16 = win.width - 2;
+        _ = NetworkDialogRenderer.drawCleanText(win, inner_x, 1, "Confirm Network Allow", inner_w, tui.tokens.danger_color, bg, true);
+        const clean_host = try NetworkDialogRenderer.cleanField(arena, self.pending_quick_host orelse "");
+        if (self.quick_fallback_resource) {
+            const line = std.fmt.allocPrint(arena, "Remove opposite sandbox rule by resource {s} and allow it?", .{clean_host}) catch return error.OutOfMemory;
+            _ = NetworkDialogRenderer.drawCleanText(win, inner_x, 2, line, inner_w, fg, bg, false);
+        } else {
+            const line = std.fmt.allocPrint(arena, "Remove {d} opposite sandbox rule(s) and allow {s}?", .{ self.quick_opposite.items.len, clean_host }) catch return error.OutOfMemory;
+            _ = NetworkDialogRenderer.drawCleanText(win, inner_x, 2, line, inner_w, fg, bg, false);
+            var row: u16 = 3;
+            for (self.quick_opposite.items) |rule| {
+                if (row + 1 >= win.height - 1) break;
+                const clean_id = try NetworkDialogRenderer.cleanField(arena, rule.id orelse "-");
+                const clean_resource = try NetworkDialogRenderer.cleanField(arena, if (rule.resources.len > 0) rule.resources[0] else "-");
+                const rline = std.fmt.allocPrint(arena, "  - {s} [{s}] {s}", .{
+                    clean_id,
+                    if (std.mem.eql(u8, rule.decision, "deny")) "deny" else "allow",
+                    clean_resource,
+                }) catch return error.OutOfMemory;
+                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, row, rline, inner_w, tui.tokens.danger_color, bg, false);
+                row += 1;
+            }
+        }
+        if (win.height >= 6) {
+            _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+        }
+    }
+
+    fn layer(self: *SessionDialogs, kind: tui.focus.DialogKind) tui.focus.DialogLayer {
+        return switch (kind) {
+            .approvals => if (self.pending_quick_host != null) .confirm else .root,
+            .network => if (self.network) |*dialog| switch (dialog.layer) {
+                .root => .root,
+                .sub_form => .sub_form,
+                .confirm => .confirm,
+            } else .root,
+            else => .root,
+        };
+    }
+
+    fn escapeSublayer(self: *SessionDialogs, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        _ = host;
+        switch (kind) {
+            .approvals => self.clearQuick(),
+            .network => if (self.network) |*dialog| dialog.cancelSublayer(),
+            else => {},
+        }
+    }
+
+    fn plainChar(vkey: vaxis.Key) ?u8 {
+        if (vkey.mods.ctrl or vkey.mods.alt or vkey.mods.super or vkey.mods.meta) return null;
+        if (vkey.codepoint < 0x20 or vkey.codepoint >= 0x7f) return null;
+        return @intCast(vkey.codepoint);
+    }
+
+    fn mapKey(vkey: vaxis.Key) ?Key {
+        if (vkey.codepoint == vaxis.Key.up) return .up;
+        if (vkey.codepoint == vaxis.Key.down) return .down;
+        if (vkey.codepoint == vaxis.Key.left) return .left;
+        if (vkey.codepoint == vaxis.Key.right) return .right;
+        if (vkey.codepoint == vaxis.Key.tab) return .tab;
+        if (vkey.codepoint == vaxis.Key.escape) return .escape;
+        if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
+        if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
+        if (plainChar(vkey)) |ch| return .{ .char = ch };
+        return null;
+    }
+
+    fn mapNotifsKey(vkey: vaxis.Key) ?notifs_dialog.Key {
+        if (vkey.codepoint == vaxis.Key.up) return .up;
+        if (vkey.codepoint == vaxis.Key.down) return .down;
+        if (vkey.codepoint == vaxis.Key.left) return .left;
+        if (vkey.codepoint == vaxis.Key.right) return .right;
+        if (vkey.codepoint == vaxis.Key.tab) return .tab;
+        if (vkey.codepoint == vaxis.Key.escape) return .escape;
+        if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
+        if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
+        if (plainChar(vkey)) |ch| return .{ .char = ch };
+        return null;
+    }
+
+    const provider_vtable = tui.session.DialogProvider.VTable{
+        .open = openVtable,
+        .close = closeVtable,
+        .key = keyVtable,
+        .paste = pasteVtable,
+        .event = eventVtable,
+        .draw = drawVtable,
+        .layer = layerVtable,
+        .escapeSublayer = escapeVtable,
+    };
+
+    fn openVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        self.open(host, kind);
+    }
+    fn closeVtable(ctx: ?*anyopaque, kind: tui.focus.DialogKind) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        self.close(kind);
+    }
+    fn keyVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, vkey: vaxis.Key) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        self.key(host, kind, vkey);
+    }
+    fn pasteVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, text: []const u8) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        self.paste(host, kind, text);
+    }
+    fn eventVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, ev: *const sandbox.backend.Event) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        self.event(host, ev);
+    }
+    fn drawVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, win: vaxis.Window, kind: tui.focus.DialogKind) bool {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        return self.draw(host, win, kind);
+    }
+    fn layerVtable(ctx: ?*anyopaque, kind: tui.focus.DialogKind) tui.focus.DialogLayer {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        return self.layer(kind);
+    }
+    fn escapeVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        const self: *SessionDialogs = @ptrCast(@alignCast(ctx.?));
+        self.escapeSublayer(host, kind);
+    }
+};
+
+fn readFixture(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(1024 * 1024));
+}
+
+fn rootWindow(screen: *vaxis.Screen) vaxis.Window {
+    return .{
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = screen.width,
+        .height = screen.height,
+        .screen = screen,
+    };
+}
+
+fn expectCellSafe(grapheme: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(grapheme));
+    try std.testing.expect(std.mem.indexOfScalar(u8, grapheme, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, grapheme, 0x07) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, grapheme, '\n') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, grapheme, '\r') == null);
+    try std.testing.expect(std.mem.indexOf(u8, grapheme, "\u{202E}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, grapheme, "hijack") == null);
+}
+
+test "NET-POL-001.I7 NetworkDialog entry refresh loads policy ls, log and approvals" {
+    // @test(NET-POL-001.I7#f2e474de)
+    // @test(NET-POL-001.I6#0650faca)
+    const allocator = std.testing.allocator;
+    const ls_json = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_ls.json");
+    defer allocator.free(ls_json);
+    const log_json = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_log.json");
+    defer allocator.free(log_json);
+    const apr_json = try readFixture(allocator, "testdata/sbx/json/real_v054_approval_ls.json");
+    defer allocator.free(apr_json);
+
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = ls_json,
+        .policy_log_json = log_json,
+        .approvals_json = apr_json,
+    });
+    var dialog = try NetworkDialog.init(allocator, "opencode-capsilo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(fake.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_list_calls);
+    try std.testing.expectEqual(@as(usize, 6), dialog.connections.len);
+    try std.testing.expectEqual(@as(usize, 6), dialog.rules.len);
+    try std.testing.expectEqual(@as(usize, 6), dialog.connectionCount());
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls + fake.deny_calls + fake.rule_removals);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+}
+
+test "NET-POL-001.I8 NetworkDialog Tab/filter/navigation and scope rules" {
+    // @test(NET-POL-001.I8#b340ad02)
+    const allocator = std.testing.allocator;
+    const log_json = try readFixture(allocator, "testdata/sbx/json/policy_log.json");
+    defer allocator.free(log_json);
+    const ls_json = try readFixture(allocator, "testdata/sbx/json/policy_ls.json");
+    defer allocator.free(ls_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = ls_json,
+    });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try std.testing.expectEqual(Section.connections, dialog.section);
+    try std.testing.expectEqual(@as(usize, 3), dialog.connectionCount());
+    try std.testing.expectEqualStrings("api.example.com", dialog.selectedConnection().?.host);
+
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try std.testing.expectEqual(ConnectionFilter.blocked, dialog.filter);
+    try std.testing.expectEqual(@as(usize, 2), dialog.connectionCount());
+    try std.testing.expectEqualStrings("registry.npmjs.org", dialog.selectedConnection().?.host);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected_connection);
+    try std.testing.expectEqualStrings("ads.example.com", dialog.selectedConnection().?.host);
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try std.testing.expectEqual(ConnectionFilter.allowed, dialog.filter);
+    try std.testing.expectEqual(@as(usize, 1), dialog.connectionCount());
+    try std.testing.expectEqual(@as(usize, 0), dialog.selected_connection);
+    try std.testing.expectEqualStrings("api.example.com", dialog.selectedConnection().?.host);
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try std.testing.expectEqual(ConnectionFilter.all, dialog.filter);
+    try std.testing.expectEqual(@as(usize, 3), dialog.connectionCount());
+
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.rules, dialog.section);
+    try dialog.handleKey(.down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected_rule);
+    try dialog.handleKey(.up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 0), dialog.selected_rule);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.connections, dialog.section);
+}
+
+test "NET-POL-001.S1 S2 allow and deny selected connection host refresh all views" {
+    // @test(NET-POL-001.S1#b9ae69c5)
+    // @test(NET-POL-001.S2#92b4d3dc)
+    // @test(NET-POL-001.I1#3f7471d6)
+    // @test(NET-POL-001.I2#25cfe3cc)
+    // @test(NET-POL-001.I3#6b8b9d92)
+    const allocator = std.testing.allocator;
+    const log_json = try readFixture(allocator, "testdata/sbx/json/policy_log.json");
+    defer allocator.free(log_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_log_json = log_json });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try std.testing.expectEqual(@as(usize, 1), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_list_calls);
+
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.deny_calls);
+    try std.testing.expectEqualStrings("registry.npmjs.org", fake.lastHost());
+    try std.testing.expectEqualStrings("claude-demo", fake.lastSandbox());
+    try std.testing.expectEqual(@as(usize, 2), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_list_calls);
+
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'b' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), fake.deny_calls);
+    try std.testing.expectEqualStrings("api.example.com", fake.lastHost());
+    try std.testing.expectEqual(@as(usize, 3), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 3), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 3), fake.approval_list_calls);
+}
+
+test "NET-POL-001.S3 E2 conflict confirm removes opposite rule and retries allow" {
+    // @test(NET-POL-001.S3#daa9da5f)
+    // @test(NET-POL-001.E2#7acc63a5)
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    const allocator = std.testing.allocator;
+    const ls_json = try readFixture(allocator, "testdata/sbx/json/policy_ls.json");
+    defer allocator.free(ls_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_ls_json = ls_json });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+
+    try dialog.handleKey(.{ .char = 'm' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.sub_form, dialog.layer);
+    for ("api.example.com") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, sx);
+    try dialog.handleKey(.enter, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+    try std.testing.expectEqualStrings("api.example.com", fake.lastHost());
+    try std.testing.expectEqual(@as(usize, 2), fake.policy_list_calls);
+}
+
+test "NET-POL-001.E1 manual entry rejects invalid hosts inline without backend calls" {
+    // @test(NET-POL-001.E1#49fd0345)
+    // @test(NET-POL-001.I3#6b8b9d92)
+    // @test(NET-POL-001.I8#b340ad02)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.handleKey(.{ .char = 'm' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.sub_form, dialog.layer);
+    for ("-bad") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, sx);
+    try dialog.handleKey(.enter, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.sub_form, dialog.layer);
+    try std.testing.expect(dialog.inlineError() != null);
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls + fake.deny_calls);
+    try dialog.handleKey(.escape, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(dialog.inlineError() == null);
+
+    try dialog.handleKey(.{ .char = 'm' }, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(sandbox.backend.Decision.deny, dialog.manual_mode);
+    for ("ads.example.com") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, sx);
+    try dialog.handleKey(.enter, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), fake.deny_calls);
+    try std.testing.expectEqualStrings("ads.example.com", fake.lastHost());
+}
+
+test "NET-POL-001.I8 NetworkDialog refuses non-removable rules and confirms removable rule removal" {
+    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    const allocator = std.testing.allocator;
+    const ls_json = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_ls.json");
+    defer allocator.free(ls_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_ls_json = ls_json });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "opencode-perithek");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.rules, dialog.section);
+
+    var kit_index: ?usize = null;
+    var added_index: ?usize = null;
+    var fs_index: ?usize = null;
+    var global_deny_index: ?usize = null;
+    for (dialog.rules, 0..) |*rule, idx| {
+        if (rule.provenance) |prov| {
+            if (prov.created_via) |via| {
+                if (std.mem.eql(u8, via, "provisioned")) kit_index = idx;
+            }
+        }
+        if (rule.editable and std.mem.eql(u8, rule.resource_type, "network")) added_index = idx;
+        if (std.mem.eql(u8, rule.resource_type, "filesystem:read")) fs_index = idx;
+        if (std.mem.eql(u8, rule.decision, "deny") and std.mem.eql(u8, rule.resource_type, "network")) global_deny_index = idx;
+    }
+    try std.testing.expect(kit_index != null and added_index != null and fs_index != null and global_deny_index != null);
+
+    dialog.selected_rule = kit_index.?;
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "kit") != null);
+
+    dialog.selected_rule = fs_index.?;
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, sx);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "not removable") != null);
+
+    dialog.selected_rule = global_deny_index.?;
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, sx);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "global") != null);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+
+    dialog.selected_rule = added_index.?;
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try dialog.handleKey(.{ .char = 'n' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try dialog.handleKey(.enter, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), fake.rule_removals);
+}
+
+test "NET-POL-001.I8 NetworkDialog approvals section delegates Left/Right/y/x" {
+    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.E2#7acc63a5)
+    const allocator = std.testing.allocator;
+    const apr_json = try readFixture(allocator, "testdata/sbx/json/real_v054_approval_ls.json");
+    defer allocator.free(apr_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = apr_json });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-capsilo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.count());
+    try dialog.handleKey(.right, .host_user_key, sx);
+    try dialog.handleKey(.left, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_responses);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.count());
+    try dialog.handleKey(.{ .char = 'x' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_responses);
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.count());
+}
+
+test "NET-POL-001.I6 I8 NetworkDialog rejects non-host origins at handleKey top in every layer" {
+    // @test(NET-POL-001.I6#0650faca)
+    // @test(NET-POL-001.I8#b340ad02)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    const sx = fake.asBackend();
+    const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
+    const keys = [_]Key{ .tab, .{ .char = 'f' }, .{ .char = 'a' }, .{ .char = 'b' }, .{ .char = 'm' }, .{ .char = 'r' }, .enter, .escape };
+    for (origins) |origin| {
+        var dialog = try NetworkDialog.init(allocator, "claude-demo");
+        defer dialog.deinit();
+        for ([_]Layer{ .root, .sub_form, .confirm }) |layer| {
+            dialog.layer = layer;
+            for (keys) |key| {
+                try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(key, origin, sx));
+                try std.testing.expectEqual(layer, dialog.layer);
+                try std.testing.expectEqual(@as(usize, 0), fake.allow_calls + fake.deny_calls + fake.rule_removals);
+            }
+        }
+    }
+}
+
+test "NET-POL-001.I4 renderer sanitizes every field with tokens, shadows, wide graphemes and bounds" {
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    // @test(NET-POL-001.E1#49fd0345)
+    const allocator = std.testing.allocator;
+    const log_json =
+        "{\"allowed\":[{\"host\":\"wide \\u65e5\\u672c\\u8a9e \\ud83d\\ude80 \\u001b]2;hijack\\u0007.example.com\\u202e\",\"count\":7,\"proxy_type\":\"forward\"}]," ++
+        "\"blocked\":[{\"host\":\"evil\\u001b[31m.example.com\\u202e\",\"reason\":\"bad\\u001b]2;hijack\\u0007\",\"count\":2}]}";
+    const ls_json =
+        "{\"rules\":[{\"id\":\"rule-42\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"wide \\u65e5\\u672c\\u8a9e\\ud83d\\ude80.example.com\"],\"editable\":true,\"provenance\":{\"created_via\":\"added\"}}," ++
+        "{\"id\":\"global-deny\",\"scope\":\"global\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"**\"],\"editable\":false}]}";
+    const apr_json =
+        "[{\"id\":\"apr-ui\",\"title\":\"wide \\u65e5\\u672c\\u8a9e \\ud83d\\ude80 \\u001b]2;hijack\\u0007\\u202e title\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow \\u65e5\\u672c\\u8a9e\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = ls_json,
+        .approvals_json = apr_json,
+    });
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(fake.asBackend());
+    dialog.section = .rules;
+    dialog.selected_rule = 0;
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 30, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+
+    const border_cell = screen.readCell(0, 0).?;
+    try std.testing.expectEqual(tui.tokens.dialog_border_color.toVaxis(), border_cell.style.fg);
+    const interior = screen.readCell(1, 1).?;
+    try std.testing.expectEqual(tui.tokens.dialog_bg_color.toVaxis(), interior.style.bg);
+
+    var found_wide = false;
+    var found_warning = false;
+    var found_danger = false;
+    var found_success = false;
+    var found_shadow = false;
+    var found_sandbox = false;
+    var found_global = false;
+    var found_allowed_text = false;
+    var row_buf: [4096]u8 = undefined;
+    for (0..screen.height) |row_usize| {
+        const row: u16 = @intCast(row_usize);
+        var used: usize = 0;
+        for (0..screen.width) |col| {
+            const cell = screen.readCell(@intCast(col), row).?;
+            const grapheme = cell.char.grapheme;
+            try expectCellSafe(grapheme);
+            if (cell.char.width == 2) {
+                found_wide = true;
+                try std.testing.expect(col + 2 <= screen.width);
+            }
+            if (cell.style.fg.eql(tui.tokens.warning_color.toVaxis())) found_warning = true;
+            if (cell.style.fg.eql(tui.tokens.danger_color.toVaxis())) found_danger = true;
+            if (cell.style.fg.eql(tui.tokens.success_color.toVaxis())) found_success = true;
+            if (used + grapheme.len <= row_buf.len) {
+                @memcpy(row_buf[used .. used + grapheme.len], grapheme);
+                used += grapheme.len;
+            }
+        }
+        const line = row_buf[0..used];
+        if (std.mem.indexOf(u8, line, "shadowed") != null) found_shadow = true;
+        if (std.mem.indexOf(u8, line, "[sandbox]") != null) found_sandbox = true;
+        if (std.mem.indexOf(u8, line, "[global]") != null) found_global = true;
+        if (std.mem.indexOf(u8, line, "allowed x7") != null) found_allowed_text = true;
+        try std.testing.expect(std.mem.indexOf(u8, line, "hijack") == null);
+    }
+    try std.testing.expect(found_wide);
+    try std.testing.expect(found_warning);
+    try std.testing.expect(found_danger);
+    try std.testing.expect(found_success);
+    try std.testing.expect(found_shadow);
+    try std.testing.expect(found_sandbox);
+    try std.testing.expect(found_global);
+    try std.testing.expect(found_allowed_text);
+
+    // Confirm modal uses destructive red border and stays safe.
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, fake.asBackend());
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    var screen2 = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen2.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen2), &dialog);
+    try std.testing.expectEqual(tui.tokens.danger_color.toVaxis(), screen2.readCell(0, 0).?.style.fg);
+    for (0..screen2.height) |row_usize| {
+        for (0..screen2.width) |col_usize| {
+            const cell = screen2.readCell(@intCast(col_usize), @intCast(row_usize)).?;
+            try expectCellSafe(cell.char.grapheme);
+        }
+    }
+
+    // Narrow and wide viewports never overflow.
+    const widths = [_]u16{ 1, 2, 3, 4, 5, 6, 8, 10, 16, 24, 40, 80, 160 };
+    const heights = [_]u16{ 1, 2, 3, 4, 5, 6, 8, 12, 24 };
+    for (widths) |width| {
+        for (heights) |height| {
+            var small = try vaxis.Screen.init(allocator, .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
+            defer small.deinit(allocator);
+            try renderer.drawIntoWindow(rootWindow(&small), &dialog);
+            for (0..small.height) |row_usize| {
+                for (0..small.width) |col_usize| {
+                    const cell = small.readCell(@intCast(col_usize), @intCast(row_usize)).?;
+                    try expectCellSafe(cell.char.grapheme);
+                    if (cell.char.width == 2) try std.testing.expect(col_usize + 2 <= small.width);
+                }
+            }
+        }
+    }
+}
+
+test "NET-POL-001.I4 renderer draw passes checkAllAllocationFailures without leaks" {
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    const Impl = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+            defer screen.deinit(allocator);
+            var dialog = try NetworkDialog.init(allocator, "s");
+            defer dialog.deinit();
+            var renderer = NetworkDialogRenderer.init(allocator);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+const ConflictBackend = struct {
+    fake: *sandbox.fake_backend.FakeSbxBackend,
+    conflicts_left: usize = 1,
+    allow_attempts: usize = 0,
+    removed_resource: [128]u8 = @splat(0),
+    removed_resource_len: usize = 0,
+    removed_was_resource: bool = false,
+
+    fn asBackend(self: *ConflictBackend) sandbox.backend.SbxBackend {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn listSandboxes(ctx: *anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.SandboxInfo) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().listSandboxes(allocator);
+    }
+    fn loadNetworkLog(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8) sandbox.backend.Outcome([]sandbox.backend.NetworkLogEntry) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().loadNetworkLog(allocator, sandbox_name);
+    }
+    fn listPolicies(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8) sandbox.backend.Outcome([]sandbox.backend.PolicyRule) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().listPolicies(allocator, sandbox_name);
+    }
+    fn listApprovals(ctx: *anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.ApprovalRequest) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().listApprovals(allocator);
+    }
+    fn respondApproval(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, option_id: []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().respondApproval(allocator, id, option_id);
+    }
+    fn listSecrets(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8) sandbox.backend.Outcome([]sandbox.backend.SecretEntry) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().listSecrets(allocator, sandbox_name);
+    }
+    fn setSecret(ctx: *anyopaque, allocator: std.mem.Allocator, service: []const u8, options: sandbox.backend.SetSecretOptions, secret: ?*security.secret_buf.DefaultSecretBuffer) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().setSecret(allocator, service, options, secret);
+    }
+    fn removeSecret(ctx: *anyopaque, allocator: std.mem.Allocator, service: []const u8, sandbox_name: []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().removeSecret(allocator, service, sandbox_name);
+    }
+    fn allowNetwork(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        self.allow_attempts += 1;
+        if (self.conflicts_left > 0) {
+            self.conflicts_left -= 1;
+            const stderr = allocator.dupe(u8, "\x1b]2;hijack\x07 conflict: opposite sandbox rule exists") catch return .{ .err = .{ .kind = .io_failed } };
+            return .{ .err = .{ .kind = .non_zero_exit, .stderr = stderr } };
+        }
+        return self.fake.asBackend().allowNetwork(allocator, sandbox_name, host);
+    }
+    fn denyNetwork(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().denyNetwork(allocator, sandbox_name, host);
+    }
+    fn removeNetworkRule(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, selector: sandbox.backend.RemoveRuleSelector) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        switch (selector) {
+            .id => |id| {
+                self.removed_was_resource = false;
+                const n = @min(id.len, self.removed_resource.len);
+                @memcpy(self.removed_resource[0..n], id[0..n]);
+                self.removed_resource_len = n;
+            },
+            .resource => |resource| {
+                self.removed_was_resource = true;
+                const n = @min(resource.len, self.removed_resource.len);
+                @memcpy(self.removed_resource[0..n], resource[0..n]);
+                self.removed_resource_len = n;
+            },
+        }
+        return self.fake.asBackend().removeNetworkRule(allocator, sandbox_name, selector);
+    }
+    fn removeEnvironment(ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().removeEnvironment(allocator, paths);
+    }
+    fn runEnvironment(ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().runEnvironment(allocator, paths, args);
+    }
+    fn execEnvironment(ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, command: []const []const u8) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().execEnvironment(allocator, paths, command);
+    }
+    fn streamEvents(ctx: *anyopaque, allocator: std.mem.Allocator, callback: sandbox.backend.EventCallback) sandbox.backend.Outcome(void) {
+        const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        return self.fake.asBackend().streamEvents(allocator, callback);
+    }
+
+    const vtable = sandbox.backend.SbxBackend.VTable{
+        .listSandboxes = listSandboxes,
+        .loadNetworkLog = loadNetworkLog,
+        .listPolicies = listPolicies,
+        .listApprovals = listApprovals,
+        .respondApproval = respondApproval,
+        .listSecrets = listSecrets,
+        .setSecret = setSecret,
+        .removeSecret = removeSecret,
+        .allowNetwork = allowNetwork,
+        .denyNetwork = denyNetwork,
+        .removeNetworkRule = removeNetworkRule,
+        .removeEnvironment = removeEnvironment,
+        .runEnvironment = runEnvironment,
+        .execEnvironment = execEnvironment,
+        .streamEvents = streamEvents,
+    };
+};
+
+test "NET-POL-001.E2 backend conflict displays sanitized conflict modal then removes resource and retries" {
+    // @test(NET-POL-001.E2#7acc63a5)
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    // @test(NET-POL-001.I7#f2e474de)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    var conflict_backend = ConflictBackend{ .fake = &fake, .conflicts_left = 1 };
+    const sx = conflict_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+
+    try dialog.handleKey(.{ .char = 'm' }, .host_user_key, sx);
+    for ("registry.npmjs.org") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, sx);
+    try dialog.handleKey(.enter, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try std.testing.expect(conflict_backend.conflicts_left == 0);
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try std.testing.expect(dialog.pending_conflict_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.pending_conflict_message.?, "conflict") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, dialog.pending_conflict_message.?, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.pending_conflict_message.?, "hijack") == null);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(tui.tokens.danger_color.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    var found_conflict = false;
+    var row_buf: [2048]u8 = undefined;
+    for (0..screen.height) |row_usize| {
+        var used: usize = 0;
+        for (0..screen.width) |col| {
+            const grapheme = screen.readCell(@intCast(col), @intCast(row_usize)).?.char.grapheme;
+            try expectCellSafe(grapheme);
+            if (used + grapheme.len <= row_buf.len) {
+                @memcpy(row_buf[used .. used + grapheme.len], grapheme);
+                used += grapheme.len;
+            }
+        }
+        const line = row_buf[0..used];
+        if (std.mem.indexOf(u8, line, "Conflict:") != null and std.mem.indexOf(u8, line, "conflict") != null) found_conflict = true;
+        try std.testing.expect(std.mem.indexOf(u8, line, "hijack") == null);
+    }
+    try std.testing.expect(found_conflict);
+
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(conflict_backend.removed_was_resource);
+    try std.testing.expectEqualStrings(
+        "registry.npmjs.org",
+        conflict_backend.removed_resource[0..conflict_backend.removed_resource_len],
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 2), conflict_backend.allow_attempts);
+    try std.testing.expect(dialog.inlineError() == null);
+}
+
+const TestPort = struct {
+    fn writeInput(_: ?*anyopaque, _: []const u8) tui.router.PortError!void {}
+    fn writePaste(_: ?*anyopaque, _: []const u8) tui.router.PortError!void {}
+    fn mouse(_: ?*anyopaque, _: tui.router.PtyMouseEvent) tui.router.PortError!tui.router.MouseResult {
+        return .ignored;
+    }
+    fn scrollShortcut(_: ?*anyopaque, _: tui.router.ScrollKey, _: bool) bool {
+        return false;
+    }
+    fn toggleGuest(_: ?*anyopaque) tui.router.PortError!void {}
+    fn syncFocus(_: ?*anyopaque, _: tui.router.FocusStateView) tui.router.PortError!void {}
+    fn pollLifecycle(_: ?*anyopaque) tui.router.PortError!tui.router.LifecycleResult {
+        return .{ .kind = .none };
+    }
+    fn hasVm(_: ?*anyopaque) bool {
+        return false;
+    }
+    fn hasAgent(_: ?*anyopaque) bool {
+        return true;
+    }
+    const vtable = tui.router.TerminalPort.VTable{
+        .writeInput = writeInput,
+        .writePaste = writePaste,
+        .mouse = mouse,
+        .scrollShortcut = scrollShortcut,
+        .toggleGuest = toggleGuest,
+        .syncFocus = syncFocus,
+        .pollLifecycle = pollLifecycle,
+        .hasVm = hasVm,
+        .hasAgent = hasAgent,
+    };
+};
+
+const DummyOscWriter = struct {
+    fn write(_: ?*anyopaque, _: []const u8) tui.osc2.WriteError!void {}
+};
+
+test "NET-IN-001 SessionDialogs provider opens network dialog, refreshes, confirms conflict and drains live events" {
+    // @test(NET-IN-001#94a69b9d)
+    // @test(NET-POL-001.I7#f2e474de)
+    // @test(NET-POL-001.S3#daa9da5f)
+    const allocator = std.testing.allocator;
+    const ls_json = try readFixture(allocator, "testdata/sbx/json/policy_ls.json");
+    defer allocator.free(ls_json);
+    const log_json = try readFixture(allocator, "testdata/sbx/json/policy_log.json");
+    defer allocator.free(log_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = ls_json,
+        .policy_log_json = log_json,
+        .approvals_json = "[]",
+        .events_json = "",
+    });
+    const sx = fake.asBackend();
+    const worker = try sandbox.events.EventWorker.start(allocator, sx, .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer worker.deinit();
+    for (0..300) |_| {
+        const summary = worker.summary();
+        if (summary.initialized and summary.resync_generation > 0) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    fake.policy_list_calls = 0;
+    fake.network_log_loads = 0;
+    fake.approval_list_calls = 0;
+
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = sx,
+        .worker = worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+
+    var controller = SessionDialogs.init();
+    defer controller.deinit();
+    const provider = controller.provider();
+    const open_fn = provider.vtable.open.?;
+    const key_fn = provider.vtable.key.?;
+    const event_fn = provider.vtable.event.?;
+    const draw_fn = provider.vtable.draw.?;
+    const layer_fn = provider.vtable.layer.?;
+    const escape_fn = provider.vtable.escapeSublayer.?;
+
+    open_fn(provider.ctx, &host, .network);
+    try std.testing.expectEqual(@as(usize, 1), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_list_calls);
+    try std.testing.expectEqual(tui.focus.DialogLayer.root, layer_fn(provider.ctx, .network));
+
+    key_fn(provider.ctx, &host, .network, .{ .codepoint = 'm' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.sub_form, layer_fn(provider.ctx, .network));
+    for ("api.example.com") |ch| key_fn(provider.ctx, &host, .network, .{ .codepoint = ch });
+    key_fn(provider.ctx, &host, .network, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(tui.focus.DialogLayer.confirm, layer_fn(provider.ctx, .network));
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    key_fn(provider.ctx, &host, .network, .{ .codepoint = 'y' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.root, layer_fn(provider.ctx, .network));
+    try std.testing.expectEqual(@as(usize, 1), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+
+    // Live drained event feeds the persistent NotificationFeed.
+    var ev = sandbox.backend.Event{
+        .event_type = @constCast("policy.network"),
+        .sandbox_name = @constCast("claude-demo"),
+        .action = @constCast("blocked"),
+        .host = @constCast("blocked-live.example.com:443"),
+        .message = @constCast("No matching allow rule"),
+        .seq = 9,
+    };
+    event_fn(provider.ctx, &host, &ev);
+    try std.testing.expect(controller.notifs != null);
+    try std.testing.expectEqual(@as(usize, 1), controller.notifs.?.feed.len);
+    try std.testing.expectEqualStrings(
+        "blocked-live.example.com:443",
+        controller.notifs.?.feed.entryAt(0).?.text(),
+    );
+    try std.testing.expectEqual(@as(u64, 1), controller.notifs.?.feed.entryAt(0).?.count);
+
+    // Draw returns true and renders the active dialog.
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try std.testing.expect(draw_fn(provider.ctx, &host, rootWindow(&screen), .network));
+
+    // Escape sublayer cancels any nested state cleanly.
+    key_fn(provider.ctx, &host, .network, .{ .codepoint = 'm' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.sub_form, layer_fn(provider.ctx, .network));
+    escape_fn(provider.ctx, &host, .network);
+    try std.testing.expectEqual(tui.focus.DialogLayer.root, layer_fn(provider.ctx, .network));
+}
+
+test "NET-IN-001 SessionDialogs approvals quick-allow routes through policy conflict confirm" {
+    // @test(NET-IN-001#94a69b9d)
+    // @test(NET-POL-001.E2#7acc63a5)
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    const allocator = std.testing.allocator;
+    const ls_json = try readFixture(allocator, "testdata/sbx/json/policy_ls.json");
+    defer allocator.free(ls_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = ls_json,
+        .approvals_json = "[]",
+        .events_json = "",
+    });
+    const sx = fake.asBackend();
+    const worker = try sandbox.events.EventWorker.start(allocator, sx, .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer worker.deinit();
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = sx,
+        .worker = worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+    var controller = SessionDialogs.init();
+    defer controller.deinit();
+    const provider = controller.provider();
+    const open_fn = provider.vtable.open.?;
+    const key_fn = provider.vtable.key.?;
+    const event_fn = provider.vtable.event.?;
+    const layer_fn = provider.vtable.layer.?;
+    const escape_fn = provider.vtable.escapeSublayer.?;
+
+    var ev = sandbox.backend.Event{
+        .event_type = @constCast("policy.network"),
+        .sandbox_name = @constCast("claude-demo"),
+        .action = @constCast("blocked"),
+        .host = @constCast("api.example.com:443"),
+        .message = @constCast("No matching allow rule"),
+        .seq = 1,
+    };
+    event_fn(provider.ctx, &host, &ev);
+    open_fn(provider.ctx, &host, .approvals);
+    try std.testing.expect(controller.notifs != null);
+    try std.testing.expectEqual(@as(usize, 1), controller.notifs.?.feed.len);
+    key_fn(provider.ctx, &host, .approvals, .{ .codepoint = vaxis.Key.tab });
+    key_fn(provider.ctx, &host, .approvals, .{ .codepoint = 'a' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.confirm, layer_fn(provider.ctx, .approvals));
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
+    key_fn(provider.ctx, &host, .approvals, .{ .codepoint = 'n' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.root, layer_fn(provider.ctx, .approvals));
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    key_fn(provider.ctx, &host, .approvals, .{ .codepoint = 'a' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.confirm, layer_fn(provider.ctx, .approvals));
+    key_fn(provider.ctx, &host, .approvals, .{ .codepoint = 'y' });
+    try std.testing.expectEqual(tui.focus.DialogLayer.root, layer_fn(provider.ctx, .approvals));
+    try std.testing.expectEqual(@as(usize, 1), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+    escape_fn(provider.ctx, &host, .approvals);
+}

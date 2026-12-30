@@ -205,13 +205,53 @@ pub fn emitExitDiagnostic(
     }
 }
 
+/// Runtime handles passed to optional `DialogProvider` modal controllers.
+pub const DialogHost = struct {
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    worker: *sandbox.events.EventWorker,
+    sandbox_name: []const u8,
+    status_bar: *status_bar.StatusBarState,
+    osc2: *osc2.Osc2Controller,
+    menu_model: *menu.MenuModel,
+    router: *router_mod.Router,
+};
+
+/// Optional vtable seam allowing the composition root to inject modal dialog
+/// controllers (network approvals/network, S-06 secrets/folders) without
+/// `tui` importing those higher-level modules.
+/// @implements(NET-IN-001#94a69b9d)
+pub const DialogProvider = struct {
+    ctx: ?*anyopaque = null,
+    vtable: *const VTable = &VTable{},
+
+    /// Callback table; all entries are optional.
+    pub const VTable = struct {
+        open: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind) void = null,
+        close: ?*const fn (ctx: ?*anyopaque, kind: focus.DialogKind) void = null,
+        key: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind, key: vaxis.Key) void = null,
+        paste: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind, text: []const u8) void = null,
+        event: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, event: *const sandbox.backend.Event) void = null,
+        draw: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, win: vaxis.Window, kind: focus.DialogKind) bool = null,
+        layer: ?*const fn (ctx: ?*anyopaque, kind: focus.DialogKind) focus.DialogLayer = null,
+        escapeSublayer: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind) void = null,
+    };
+};
+
 /// Session runner vtable entry wired into `terminal.cli.SessionRunner`.
 pub fn runner() terminal.cli.SessionRunner {
     return .{ .ctx = null, .vtable = &runner_vtable };
 }
 
-fn runnerRun(_: ?*anyopaque, allocator: std.mem.Allocator, request: terminal.cli.SessionRequest) u8 {
-    return run(allocator, request);
+/// Session runner wired with a composition-root dialog provider.
+/// The caller keeps `provider` alive until the runner completes.
+pub fn runnerWithProvider(provider: *const DialogProvider) terminal.cli.SessionRunner {
+    return .{ .ctx = @constCast(provider), .vtable = &runner_vtable };
+}
+
+fn runnerRun(ctx: ?*anyopaque, allocator: std.mem.Allocator, request: terminal.cli.SessionRequest) u8 {
+    const provider: ?*const DialogProvider = if (ctx) |ptr| @ptrCast(@alignCast(ptr)) else null;
+    return runWithProvider(allocator, request, provider);
 }
 
 const runner_vtable = terminal.cli.SessionRunner.VTable{ .run = runnerRun };
@@ -301,14 +341,57 @@ const OscWriter = struct {
 const OverlayState = struct {
     worker: *sandbox.events.EventWorker,
     osc2_ctl: *osc2.Osc2Controller,
+    provider: ?*const DialogProvider = null,
+    dialog_host: ?*DialogHost = null,
     menu_open: bool = false,
 
     fn sink(self: *OverlayState) router_mod.OverlaySink {
         return .{ .ctx = self, .vtable = &overlay_vtable };
     }
 
-    fn dialogKey(_: ?*anyopaque, _: vaxis.Key) void {}
-    fn dialogPaste(_: ?*anyopaque, _: []const u8) void {}
+    fn syncDialogLayer(self: *OverlayState) void {
+        const provider = self.provider orelse return;
+        const host = self.dialog_host orelse return;
+        if (host.router.currentFocus() != .dialog) return;
+        const dlg = host.router.focus.dialog orelse return;
+        const get_layer = provider.vtable.layer orelse return;
+        const desired = get_layer(provider.ctx, dlg.kind);
+        if (desired == dlg.layer) return;
+        switch (desired) {
+            .sub_form => {
+                if (dlg.layer == .root) host.router.enterSubForm() catch {};
+            },
+            .confirm => {
+                if (dlg.layer == .root or dlg.layer == .sub_form) host.router.enterConfirm() catch {};
+            },
+            .root => {
+                if (dlg.layer == .sub_form or dlg.layer == .confirm) host.router.focus.dialog.?.layer = .root;
+            },
+            else => host.router.focus.dialog.?.layer = desired,
+        }
+    }
+
+    fn dialogKey(ctx: ?*anyopaque, key: vaxis.Key) void {
+        const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        const provider = self.provider orelse return;
+        const host = self.dialog_host orelse return;
+        const caller = provider.vtable.key orelse return;
+        if (host.router.currentFocus() != .dialog) return;
+        const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        caller(provider.ctx, host, kind, key);
+        self.syncDialogLayer();
+    }
+
+    fn dialogPaste(ctx: ?*anyopaque, text: []const u8) void {
+        const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        const provider = self.provider orelse return;
+        const host = self.dialog_host orelse return;
+        const caller = provider.vtable.paste orelse return;
+        if (host.router.currentFocus() != .dialog) return;
+        const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        caller(provider.ctx, host, kind, text);
+    }
+
     fn overlayMouse(_: ?*anyopaque, _: focus.Focus, _: terminal.vt.MouseEvent) void {}
 
     fn notice(ctx: ?*anyopaque, note: router_mod.Notice) void {
@@ -325,6 +408,11 @@ const OverlayState = struct {
                         self.worker.clearUnread();
                         self.osc2_ctl.enterApprovalsDialog() catch {};
                     }
+                    if (self.provider) |provider| {
+                        if (self.dialog_host) |host| {
+                            if (provider.vtable.open) |open_fn| open_fn(provider.ctx, host, kind);
+                        }
+                    }
                 }
             },
             .dialog_closed => {
@@ -332,6 +420,18 @@ const OverlayState = struct {
                     if (kind == .approvals) {
                         self.worker.setDialogOpen(false);
                         self.osc2_ctl.leaveApprovalsDialog();
+                    }
+                    if (self.provider) |provider| {
+                        if (provider.vtable.close) |close_fn| close_fn(provider.ctx, kind);
+                    }
+                }
+            },
+            .sub_overlay_cancelled => {
+                if (note.dialog_kind) |kind| {
+                    if (self.provider) |provider| {
+                        if (self.dialog_host) |host| {
+                            if (provider.vtable.escapeSublayer) |escape_fn| escape_fn(provider.ctx, host, kind);
+                        }
                     }
                 }
             },
@@ -504,6 +604,7 @@ fn runSessionLoop(
     sig_guard: *terminal.cli.SignalGuard,
     tail: *ExitTail,
     host_terminal: terminal.manager.HostTerminal,
+    dialog_provider: ?*const DialogProvider,
 ) LoopError!SessionResult {
     const dims = queryTermSize(request.streams.stdin_fd, 24, 80);
     var result = SessionResult{};
@@ -569,7 +670,11 @@ fn runSessionLoop(
         worker.deinit();
     }
 
-    var overlay_state = OverlayState{ .worker = worker, .osc2_ctl = &osc2_ctl };
+    var overlay_state = OverlayState{
+        .worker = worker,
+        .osc2_ctl = &osc2_ctl,
+        .provider = dialog_provider,
+    };
     var agent_exit_tail_captured = false;
     var session_terminal = SessionTerminal{
         .allocator = allocator,
@@ -595,6 +700,17 @@ fn runSessionLoop(
         .host_shortcut = request.host_config.host_shortcut,
         .guest_shortcut = request.host_config.guest_shortcut,
     };
+    var dialog_host = DialogHost{
+        .allocator = allocator,
+        .backend = request.backend,
+        .worker = worker,
+        .sandbox_name = request.plan.resolved_name.slice(),
+        .status_bar = &bar_state,
+        .osc2 = &osc2_ctl,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+    overlay_state.dialog_host = &dialog_host;
 
     var last_approval_epoch: u64 = 0;
     var iterations: usize = 0;
@@ -692,7 +808,12 @@ fn runSessionLoop(
 
         var ev_buf: [32]sandbox.backend.Event = undefined;
         const ev_count = worker.drainEvents(&ev_buf);
-        for (ev_buf[0..ev_count]) |*ev| worker.freeEvent(ev);
+        for (ev_buf[0..ev_count]) |*ev| {
+            if (dialog_provider) |provider| {
+                if (provider.vtable.event) |event_fn| event_fn(provider.ctx, &dialog_host, ev);
+            }
+            worker.freeEvent(ev);
+        }
 
         const mode = router.currentFocus();
         bar_state.focus = mode;
@@ -718,7 +839,24 @@ fn runSessionLoop(
         }
         if (mode == .dialog) {
             const layout = router.chromeLayout(root_win.width, root_win.height);
-            drawDialogPlaceholder(root_win, layout, mode);
+            var drew = false;
+            if (dialog_provider) |provider| {
+                if (provider.vtable.draw) |draw_fn| {
+                    if (layout.dialog_box) |box| {
+                        if (box.width >= 2 and box.height >= 2) {
+                            const child = root_win.child(.{
+                                .x_off = @intCast(box.x),
+                                .y_off = @intCast(box.y),
+                                .width = box.width,
+                                .height = box.height,
+                            });
+                            const kind = if (router.focus.dialog) |dlg| dlg.kind else .approvals;
+                            drew = draw_fn(provider.ctx, &dialog_host, child, kind);
+                        }
+                    }
+                }
+            }
+            if (!drew) drawDialogPlaceholder(root_win, layout, mode);
         }
         if (mode == .menu or mode == .dialog) root_win.hideCursor();
 
@@ -741,6 +879,10 @@ fn runSessionLoop(
 
 /// Run the live interactive TUI session for `request`, returning the process exit code.
 pub fn run(allocator: std.mem.Allocator, request: terminal.cli.SessionRequest) u8 {
+    return runWithProvider(allocator, request, null);
+}
+
+fn runWithProvider(allocator: std.mem.Allocator, request: terminal.cli.SessionRequest, dialog_provider: ?*const DialogProvider) u8 {
     var session = terminal.cli.TerminalSession.init(request.streams);
     var sig_guard = terminal.cli.SignalGuard.init() catch {
         writeFdBestEffort(request.streams.stderr_fd, "perithek: failed to install signal handlers\n");
@@ -757,7 +899,7 @@ pub fn run(allocator: std.mem.Allocator, request: terminal.cli.SessionRequest) u
     var out_of_memory = false;
     {
         defer session.deinit();
-        result = runSessionLoop(allocator, request, &sig_guard, &tail, session.hostTerminal()) catch |err| switch (err) {
+        result = runSessionLoop(allocator, request, &sig_guard, &tail, session.hostTerminal(), dialog_provider) catch |err| switch (err) {
             error.OutOfMemory => blk: {
                 out_of_memory = true;
                 break :blk SessionResult{ .exit_code = 1 };
@@ -1426,3 +1568,152 @@ extern "c" fn openpty(
 ) c_int;
 
 const expectEqualStrings = std.testing.expectEqualStrings;
+
+const ProviderTestPort = struct {
+    fn writeInput(_: ?*anyopaque, _: []const u8) router_mod.PortError!void {}
+    fn writePaste(_: ?*anyopaque, _: []const u8) router_mod.PortError!void {}
+    fn mouse(_: ?*anyopaque, _: router_mod.PtyMouseEvent) router_mod.PortError!router_mod.MouseResult {
+        return .ignored;
+    }
+    fn scrollShortcut(_: ?*anyopaque, _: router_mod.ScrollKey, _: bool) bool {
+        return false;
+    }
+    fn toggleGuest(_: ?*anyopaque) router_mod.PortError!void {}
+    fn syncFocus(_: ?*anyopaque, _: router_mod.FocusStateView) router_mod.PortError!void {}
+    fn pollLifecycle(_: ?*anyopaque) router_mod.PortError!router_mod.LifecycleResult {
+        return .{ .kind = .none };
+    }
+    fn hasVm(_: ?*anyopaque) bool {
+        return false;
+    }
+    fn hasAgent(_: ?*anyopaque) bool {
+        return true;
+    }
+    const vtable = router_mod.TerminalPort.VTable{
+        .writeInput = writeInput,
+        .writePaste = writePaste,
+        .mouse = mouse,
+        .scrollShortcut = scrollShortcut,
+        .toggleGuest = toggleGuest,
+        .syncFocus = syncFocus,
+        .pollLifecycle = pollLifecycle,
+        .hasVm = hasVm,
+        .hasAgent = hasAgent,
+    };
+};
+
+test "NET-IN-001 DialogProvider hook opens dialogs, forwards keys and syncs FocusMachine subform/confirm/escape" {
+    // @test(NET-IN-001#94a69b9d)
+    const allocator = std.testing.allocator;
+    const Harness = struct {
+        opened: usize = 0,
+        keyed: usize = 0,
+        closed: usize = 0,
+        escaped: usize = 0,
+        layer: focus.DialogLayer = .root,
+        next_layer: ?focus.DialogLayer = null,
+
+        fn open(ctx: ?*anyopaque, _: *DialogHost, _: focus.DialogKind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.opened += 1;
+        }
+        fn close(ctx: ?*anyopaque, _: focus.DialogKind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.closed += 1;
+        }
+        fn key(ctx: ?*anyopaque, _: *DialogHost, _: focus.DialogKind, _: vaxis.Key) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.keyed += 1;
+            if (self.next_layer) |layer| {
+                self.layer = layer;
+                self.next_layer = null;
+            }
+        }
+        fn paste(_: ?*anyopaque, _: *DialogHost, _: focus.DialogKind, _: []const u8) void {}
+        fn event(_: ?*anyopaque, _: *DialogHost, _: *const sandbox.backend.Event) void {}
+        fn draw(_: ?*anyopaque, _: *DialogHost, _: vaxis.Window, _: focus.DialogKind) bool {
+            return true;
+        }
+        fn layerFn(ctx: ?*anyopaque, _: focus.DialogKind) focus.DialogLayer {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.layer;
+        }
+        fn escape(ctx: ?*anyopaque, _: *DialogHost, _: focus.DialogKind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.escaped += 1;
+            self.layer = .root;
+        }
+        const vtable = DialogProvider.VTable{
+            .open = open,
+            .close = close,
+            .key = key,
+            .paste = paste,
+            .event = event,
+            .draw = draw,
+            .layer = layerFn,
+            .escapeSublayer = escape,
+        };
+    };
+
+    var harness = Harness{};
+    const provider = DialogProvider{ .ctx = &harness, .vtable = &Harness.vtable };
+    const worker: *sandbox.events.EventWorker = undefined;
+    var osc_writer = OscWriter{ .fd = -1 };
+    var osc = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "my-box",
+        .writer = osc_writer.port(),
+    });
+    defer osc.deinit();
+    var overlay = OverlayState{
+        .worker = worker,
+        .osc2_ctl = &osc,
+        .provider = &provider,
+    };
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &ProviderTestPort.vtable },
+        .overlay = overlay.sink(),
+    });
+    defer router.deinit();
+    var bar = status_bar.StatusBarState{};
+    var host = DialogHost{
+        .allocator = allocator,
+        .backend = undefined,
+        .worker = worker,
+        .sandbox_name = "my-box",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+    overlay.dialog_host = &host;
+
+    try router.openDialogForHost(.network);
+    try expectEqual(@as(usize, 1), harness.opened);
+    try expectEqual(focus.DialogLayer.root, router.focus.dialog.?.layer);
+
+    harness.next_layer = .sub_form;
+    _ = try router.handleKey(.{ .codepoint = 'm' });
+    try expectEqual(@as(usize, 1), harness.keyed);
+    try expectEqual(focus.DialogLayer.sub_form, router.focus.dialog.?.layer);
+
+    harness.next_layer = .confirm;
+    _ = try router.handleKey(.{ .codepoint = 'a' });
+    try expectEqual(focus.DialogLayer.confirm, router.focus.dialog.?.layer);
+
+    harness.next_layer = .root;
+    _ = try router.handleKey(.{ .codepoint = 'y' });
+    try expectEqual(focus.DialogLayer.root, router.focus.dialog.?.layer);
+
+    harness.layer = .confirm;
+    try router.enterConfirm();
+    try expectEqual(focus.DialogLayer.confirm, router.focus.dialog.?.layer);
+    _ = try router.handleKey(.{ .codepoint = vaxis.Key.escape });
+    try expectEqual(@as(usize, 1), harness.escaped);
+    try expectEqual(focus.DialogLayer.root, router.focus.dialog.?.layer);
+    try expect(router.currentFocus() == .dialog);
+
+    _ = try router.handleKey(.{ .codepoint = vaxis.Key.escape });
+    try expectEqual(@as(usize, 1), harness.closed);
+    try expectEqual(focus.Focus.agent, router.currentFocus());
+}

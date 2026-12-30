@@ -13,11 +13,19 @@ pub const approvals = @import("approvals.zig");
 pub const notifications = @import("notifications.zig");
 /// Notifications and Approvals modal dialog and vaxis renderer.
 pub const notifs_dialog = @import("notifs_dialog.zig");
+/// Network policy scope classification, conflict resolution and host actions.
+pub const policy = @import("policy.zig");
+/// Network modal dialog state machine, vaxis renderer and session provider.
+pub const network_dialog = @import("network_dialog.zig");
+/// Session-scoped dialog controller wiring network dialogs into `tui.session`.
+pub const SessionDialogs = network_dialog.SessionDialogs;
 
 test {
     _ = approvals;
     _ = notifications;
     _ = notifs_dialog;
+    _ = policy;
+    _ = network_dialog;
 }
 
 test "network: module bootstrap smoke test" {
