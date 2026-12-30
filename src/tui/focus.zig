@@ -284,6 +284,7 @@ pub const FocusMachine = struct {
 
     /// Programmatically close an unlocked top-level or nested dialog; locked recreation layers refuse.
     pub fn closeDialog(self: *FocusMachine) Error!void {
+        if (self.exit_requested or self.session_ended) return error.InvalidOverlayFocus;
         if (self.mode != .dialog or self.dialog == null) return error.InvalidOverlayFocus;
         switch (self.dialog.?.layer) {
             .recreating, .recovery_error => return error.InvalidOverlayFocus,
@@ -736,6 +737,10 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
     try expectEqual(Focus.agent, v3.mode);
 
     const Runner = struct {
+        // Accumulated ONLY inside the unconstrained random walk below (never from the guided prefix),
+        // then asserted after testutil.forAll completes across all iterations:
+        var walk_visits: [5]usize = @splat(0);
+
         fn recordVisit(fm: FocusMachine, visits: *[5]usize) void {
             if (fm.mode == .dialog and fm.dialog != null) {
                 visits[@backingInt(fm.dialog.?.layer)] += 1;
@@ -754,12 +759,12 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
         }
 
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
+            const RunnerT = @This();
             _ = allocator;
             var fm = FocusMachine.init();
             const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
             const chars = [_]u8{ 'a', 'n', 's', 'f', 'r', 'q', 'x', 'z', '1' };
-            var visits: [5]usize = @splat(0);
-            recordVisit(fm, &visits);
+            var guided_visits: [5]usize = @splat(0);
 
             // Guided coverage prefix with randomized dialog kind, return target, layer path and outcome
             // so pushSubForm, pushConfirm, beginRecreation (from .root and .confirm without escape closing
@@ -771,11 +776,11 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
             const menu_chars = [_]u8{ 'a', 'n', 's', 'f' };
             const dk_char = menu_chars[rng.uintLessThan(usize, menu_chars.len)];
             try expectEqual(Decision.open_dialog, fm.handleKey(.{ .class = .char, .ch = dk_char }));
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
 
             try fm.pushSubForm();
             try expectEqual(DialogLayer.sub_form, fm.dialog.?.layer);
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
 
             const pre_steps = rng.uintLessThan(u8, 3);
             for (0..pre_steps) |_| {
@@ -788,7 +793,7 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
 
             try fm.pushConfirm();
             try expectEqual(DialogLayer.confirm, fm.dialog.?.layer);
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
 
             // Randomly start recreation directly from .confirm or from .root after escaping .confirm:
             const from_confirm = rng.uintLessThan(u8, 2) == 0;
@@ -799,7 +804,7 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
             try fm.beginRecreation(.host_user_key);
             try expectEqual(DialogLayer.recreating, fm.dialog.?.layer);
             try expectEqual(PtyTarget.agent, fm.returnTarget());
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
 
             const rec_snap = fm;
             try expectEqual(Decision.ignore, fm.handleKey(.{ .class = .escape }));
@@ -807,14 +812,14 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
 
             try fm.finishRecreation(.failed);
             try expectEqual(DialogLayer.recovery_error, fm.dialog.?.layer);
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
 
             const re_snap = fm;
             try expectEqual(Decision.ignore, fm.handleKey(.{ .class = .escape }));
             try expectSameState(re_snap, fm);
             try expectEqual(Decision.retry_recreation, fm.handleKey(.{ .class = .char, .ch = 'r' }));
             try expectEqual(DialogLayer.recreating, fm.dialog.?.layer);
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
 
             try fm.finishRecreation(.succeeded);
             try expectEqual(Focus.agent, fm.mode);
@@ -825,10 +830,10 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
             try expectEqual(Decision.open_dialog, fm.handleKey(.{ .class = .char, .ch = dk_char }));
             try fm.beginRecreation(.host_user_key);
             try expectEqual(DialogLayer.recreating, fm.dialog.?.layer);
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
             const out2: RecreationOutcome = if (rng.uintLessThan(u8, 2) == 0) .succeeded else .failed;
             try fm.finishRecreation(out2);
-            recordVisit(fm, &visits);
+            recordVisit(fm, &guided_visits);
             if (out2 == .failed) {
                 try expectEqual(DialogLayer.recovery_error, fm.dialog.?.layer);
                 try expectEqual(Decision.retry_recreation, fm.handleKey(.{ .class = .char, .ch = 'r' }));
@@ -836,12 +841,15 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
             }
             try expectEqual(Focus.agent, fm.mode);
             try expect(fm.dialog == null);
+            try expectEqual(PtyTarget.agent, fm.return_target);
+            try expect(!fm.exit_requested);
+            try expect(!fm.session_ended);
 
-            // All four non-root layers genuinely visited in this property run:
-            try expect(visits[@backingInt(DialogLayer.sub_form)] > 0);
-            try expect(visits[@backingInt(DialogLayer.confirm)] > 0);
-            try expect(visits[@backingInt(DialogLayer.recreating)] > 0);
-            try expect(visits[@backingInt(DialogLayer.recovery_error)] > 0);
+            // Guided-prefix checks only inspect guided_visits (never walk_visits):
+            try expect(guided_visits[@backingInt(DialogLayer.sub_form)] > 0);
+            try expect(guided_visits[@backingInt(DialogLayer.confirm)] > 0);
+            try expect(guided_visits[@backingInt(DialogLayer.recreating)] > 0);
+            try expect(guided_visits[@backingInt(DialogLayer.recovery_error)] > 0);
 
             // Unconstrained random walk across keys, layer pushes, recreation, close, VM exit and background:
             for (0..96) |_| {
@@ -916,7 +924,12 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
                         fm.finishRecreation(outcome) catch |err| try expect(err == error.InvalidOverlayFocus);
                     },
                     20 => {
-                        fm.closeDialog() catch |err| try expect(err == error.InvalidOverlayFocus);
+                        if (snap.exit_requested or snap.session_ended) {
+                            try expectError(error.InvalidOverlayFocus, fm.closeDialog());
+                            try expectSameState(snap, fm);
+                        } else {
+                            fm.closeDialog() catch |err| try expect(err == error.InvalidOverlayFocus);
+                        }
                     },
                     else => {
                         const origin = origins[rng.uintLessThan(usize, origins.len)];
@@ -925,18 +938,20 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
                     },
                 }
 
-                recordVisit(fm, &visits);
+                recordVisit(fm, &RunnerT.walk_visits);
                 if (choice == 12) try expectEqual(snap.exit_requested, fm.exit_requested);
                 try expectGlobalInvariants(snap, fm, choice == 12);
             }
-
-            try expect(visits[@backingInt(DialogLayer.sub_form)] > 0);
-            try expect(visits[@backingInt(DialogLayer.confirm)] > 0);
-            try expect(visits[@backingInt(DialogLayer.recreating)] > 0);
-            try expect(visits[@backingInt(DialogLayer.recovery_error)] > 0);
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+
+    // Unconstrained random-walk coverage aggregated across ALL forAll iterations, with ZERO
+    // contribution from the scripted guided prefix above:
+    try expect(Runner.walk_visits[@backingInt(DialogLayer.sub_form)] > 0);
+    try expect(Runner.walk_visits[@backingInt(DialogLayer.confirm)] > 0);
+    try expect(Runner.walk_visits[@backingInt(DialogLayer.recreating)] > 0);
+    try expect(Runner.walk_visits[@backingInt(DialogLayer.recovery_error)] > 0);
 }
 
 test "FocusMachine exit-requested and session-ended latches independently block input and programmatic opens" {
@@ -957,6 +972,7 @@ test "FocusMachine exit-requested and session-ended latches independently block 
     try expectError(error.InvalidOverlayFocus, qfm.pushSubForm());
     try expectError(error.InvalidOverlayFocus, qfm.pushConfirm());
     try expectError(error.InvalidOverlayFocus, qfm.beginRecreation(.host_user_key));
+    try expectError(error.InvalidOverlayFocus, qfm.closeDialog());
 
     // session_ended without exit_requested:
     var se = FocusMachine{ .session_ended = true, .exit_requested = false };
@@ -998,6 +1014,49 @@ test "FocusMachine exit-requested and session-ended latches independently block 
     try expectEqual(PtyTarget.vm, m.return_target);
     try m.pushSubForm();
     try expectEqual(DialogLayer.sub_form, m.dialog.?.layer);
+}
+
+test "FocusMachine closeDialog refuses unlocked dialogs when exit or session latches are set" {
+    // @test(TUI-NAV-001.I3#ea024270)
+    // Agent exit while a .root dialog is still open must refuse programmatic closeDialog:
+    var aex = FocusMachine.init();
+    try aex.openDialog(.secrets);
+    try expectEqual(DialogLayer.root, aex.dialog.?.layer);
+    aex.onAgentExited();
+    try expect(aex.exit_requested and aex.session_ended);
+    try expectEqual(Focus.dialog, aex.mode);
+    const aex_snap = aex;
+    try expectError(error.InvalidOverlayFocus, aex.closeDialog());
+    try expectSameState(aex_snap, aex);
+
+    // Agent exit while a sub_form dialog is open:
+    var aex_sub = makeDialogState(.folders, .sub_form, .vm);
+    aex_sub.onAgentExited();
+    const aex_sub_snap = aex_sub;
+    try expectError(error.InvalidOverlayFocus, aex_sub.closeDialog());
+    try expectSameState(aex_sub_snap, aex_sub);
+
+    // exit_requested without session_ended on an otherwise-unlocked .root layer:
+    var qroot = makeDialogState(.network, .root, .vm);
+    qroot.exit_requested = true;
+    qroot.exit_code = 1;
+    const q_snap = qroot;
+    try expectError(error.InvalidOverlayFocus, qroot.closeDialog());
+    try expectSameState(q_snap, qroot);
+
+    // session_ended without exit_requested on an otherwise-unlocked .sub_form layer:
+    var se_root = makeDialogState(.approvals, .sub_form, .agent);
+    se_root.session_ended = true;
+    se_root.exit_requested = false;
+    const se_snap = se_root;
+    try expectError(error.InvalidOverlayFocus, se_root.closeDialog());
+    try expectSameState(se_snap, se_root);
+
+    // Sanity: identical unlocked dialog without latches closes normally to return_target:
+    var ok_fm = makeDialogState(.network, .root, .vm);
+    try ok_fm.closeDialog();
+    try expectEqual(Focus.vm, ok_fm.mode);
+    try expect(ok_fm.dialog == null);
 }
 
 test "FocusMachine invalid layer operations are refused with typed errors" {

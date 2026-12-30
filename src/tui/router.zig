@@ -48,6 +48,8 @@ pub const parser_paste_limit: usize = 64 * 1024;
 /// Bracketed paste start/end markers (DEC 2004).
 const bp_start = "\x1b[200~";
 const bp_end = "\x1b[201~";
+/// Double-ESC paste marker that would otherwise trigger `vaxis.Parser`'s alt-prefix recursion into paste mode.
+const double_bp_start = "\x1b" ++ bp_start;
 /// Upper bound on retained paste-collection bytes in `pending` (payload <= `parser_paste_limit`).
 const max_paste_collect_bytes: usize = parser_paste_limit + bp_start.len + bp_end.len;
 
@@ -993,6 +995,31 @@ pub const Router = struct {
         return input.len;
     }
 
+    /// Compact consumed bytes `0..pos.*` out of `self.pending` so unconsumed items start at index 0.
+    fn compactPending(self: *Router, pos: *usize) void {
+        const p = pos.*;
+        if (p == 0) return;
+        const avail = self.pending.items.len - p;
+        if (avail > 0) {
+            std.mem.copyForwards(u8, self.pending.items[0..avail], self.pending.items[p..]);
+            self.pending.shrinkRetainingCapacity(avail);
+        } else {
+            self.pending.clearRetainingCapacity();
+        }
+        pos.* = 0;
+    }
+
+    /// Compact `self.pending` first, then append from `bytes[in_pos.*..]` up to `target_len` retained items.
+    /// Guarantees `self.pending.items.len <= max(old_avail, target_len)` and bounds `pending.capacity`.
+    fn topUpPending(self: *Router, pos: *usize, target_len: usize, bytes: []const u8, in_pos: *usize) Error!void {
+        self.compactPending(pos);
+        const avail = self.pending.items.len;
+        if (avail >= target_len or in_pos.* >= bytes.len) return;
+        const n = @min(bytes.len - in_pos.*, target_len - avail);
+        self.pending.appendSlice(self.allocator, bytes[in_pos.*..][0..n]) catch return error.OutOfMemory;
+        in_pos.* += n;
+    }
+
     /// Bounded-chunk normal-mode streaming pass over `pending` and `bytes[in_pos.*..]`.
     /// Bracketed pastes (payload <= `parser_paste_limit`) and OSC sequences are framed here so their
     /// payload bytes are never handed to ground-state key parsing, even across arbitrary chunk splits.
@@ -1014,9 +1041,18 @@ pub const Router = struct {
             const avail = self.pending.items.len - pos;
             if (avail == 0) {
                 if (in_pos.* >= bytes.len) return;
-                const n = @min(bytes.len - in_pos.*, max_pending_bytes);
-                self.pending.appendSlice(self.allocator, bytes[in_pos.*..][0..n]) catch return error.OutOfMemory;
-                in_pos.* += n;
+                try self.topUpPending(&pos, max_pending_bytes, bytes, in_pos);
+                continue;
+            }
+
+            // Safe lookahead refill BEFORE Branches 1-4: compact consumed prefix and top up whenever
+            // `avail` is small or starts with ESC and has room left. Prevents a `0x1b` at byte index
+            // `max_pending_bytes - 1` (or `"\x1b\x1b[D"`, multi-byte UTF-8, paste markers) from being
+            // split into a spurious plain Escape / Alt+Esc while bytes remain in `bytes`.
+            if (in_pos.* < bytes.len and
+                (avail < 16 or (self.pending.items[pos] == 0x1b and avail < max_pending_bytes)))
+            {
+                try self.topUpPending(&pos, max_pending_bytes, bytes, in_pos);
                 continue;
             }
 
@@ -1074,10 +1110,7 @@ pub const Router = struct {
                 }
 
                 if (in_pos.* < bytes.len) {
-                    const room = max_paste_collect_bytes - slice.len;
-                    const n = @min(bytes.len - in_pos.*, room);
-                    self.pending.appendSlice(self.allocator, bytes[in_pos.*..][0..n]) catch return error.OutOfMemory;
-                    in_pos.* += n;
+                    try self.topUpPending(&pos, max_paste_collect_bytes, bytes, in_pos);
                     continue;
                 }
                 return;
@@ -1086,10 +1119,7 @@ pub const Router = struct {
             // 2. Proper prefix of bp_start (>= 2 bytes, e.g. "\x1b[", "\x1b[20"): await enough to disambiguate.
             if (slice.len >= 2 and slice.len < bp_start.len and std.mem.eql(u8, slice, bp_start[0..slice.len])) {
                 if (in_pos.* < bytes.len) {
-                    const need = bp_start.len - slice.len;
-                    const n = @min(bytes.len - in_pos.*, need);
-                    self.pending.appendSlice(self.allocator, bytes[in_pos.*..][0..n]) catch return error.OutOfMemory;
-                    in_pos.* += n;
+                    try self.topUpPending(&pos, bp_start.len, bytes, in_pos);
                     continue;
                 }
                 return;
@@ -1130,6 +1160,7 @@ pub const Router = struct {
                     };
                     pos += end_r;
                     if (res.event) |ev| try self.handleParsedEvent(ev, summary);
+                    std.debug.assert(self.parser.paste == null);
                     continue;
                 }
 
@@ -1151,10 +1182,7 @@ pub const Router = struct {
                     return;
                 }
                 if (in_pos.* < bytes.len) {
-                    const room = max_pending_bytes - slice.len;
-                    const n = @min(bytes.len - in_pos.*, room);
-                    self.pending.appendSlice(self.allocator, bytes[in_pos.*..][0..n]) catch return error.OutOfMemory;
-                    in_pos.* += n;
+                    try self.topUpPending(&pos, max_pending_bytes, bytes, in_pos);
                     continue;
                 }
                 return;
@@ -1164,6 +1192,31 @@ pub const Router = struct {
             self.osc_scan_rel = null;
             self.paste_scan_rel = null;
             self.paste_match = 0;
+
+            // Intercept double-ESC paste markers (and proper prefixes of them) BEFORE `vaxis.Parser.parse`
+            // so its ESC ESC '[' recursion can NEVER set `self.parser.paste`. Dropping ONLY the redundant
+            // leading ESC routes the remaining "\x1b[200~..." exclusively through Branch 1's bounded paste
+            // state machine: overlays never close from a smuggled ESC, oversized bodies are discarded,
+            // and `self.parser.paste == null` is preserved as an invariant on every step.
+            if (slice.len >= 2 and slice[0] == 0x1b and slice[1] == 0x1b) {
+                if (slice.len >= double_bp_start.len and
+                    std.mem.eql(u8, slice[0..double_bp_start.len], double_bp_start))
+                {
+                    pos += 1;
+                    summary.dropped_bytes += 1;
+                    continue;
+                }
+                if (slice.len < double_bp_start.len and
+                    std.mem.eql(u8, slice, double_bp_start[0..slice.len]))
+                {
+                    if (in_pos.* < bytes.len) {
+                        try self.topUpPending(&pos, max_pending_bytes, bytes, in_pos);
+                        continue;
+                    }
+                    return;
+                }
+            }
+
             const res = self.parser.parse(slice, self.allocator) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 // Malformed host sequence byte: advance one byte deterministically to resync.
@@ -1196,10 +1249,7 @@ pub const Router = struct {
                     return;
                 }
                 if (in_pos.* < bytes.len) {
-                    const room = max_pending_bytes - slice.len;
-                    const n = @min(bytes.len - in_pos.*, room);
-                    self.pending.appendSlice(self.allocator, bytes[in_pos.*..][0..n]) catch return error.OutOfMemory;
-                    in_pos.* += n;
+                    try self.topUpPending(&pos, max_pending_bytes, bytes, in_pos);
                     continue;
                 }
                 return;
@@ -1207,6 +1257,7 @@ pub const Router = struct {
 
             pos += @min(res.n, slice.len);
             if (res.event) |ev| try self.handleParsedEvent(ev, summary);
+            std.debug.assert(self.parser.paste == null);
         }
     }
 
@@ -3682,7 +3733,8 @@ test "TUI-NAV-002 oversized OSC CSI DCS drain to real terminator and >64KiB vali
         try expectEqualStrings("normal-paste", ft.last_paste[0..ft.last_paste_len]);
     }
 
-    // Valid > 64 KiB ground keystream is streamed incrementally with zero dropped bytes:
+    // Valid > 64 KiB ground keystream is streamed incrementally with zero dropped bytes
+    // AND pending backing capacity stays bounded DURING the loop (not merely shrunk in defer):
     {
         var ft = FakeTerminal{};
         var fo = FakeOverlay{};
@@ -3697,6 +3749,31 @@ test "TUI-NAV-002 oversized OSC CSI DCS drain to real terminator and >64KiB vali
         try expectEqual(@as(usize, 0), s.dropped_bytes);
         try expectEqual(@as(usize, 0), s.pending_bytes);
         try expectEqual(total, ft.agent_write_calls);
+        try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
+        try expect(r.pending.items.len <= max_paste_collect_bytes);
+
+        // Multi-megabyte single feedHostBytes call with interleaved CSI/OSC/paste sequences also
+        // keeps pending.items.len and pending.capacity bounded to O(max_paste_collect_bytes):
+        var mb: std.ArrayList(u8) = .empty;
+        defer mb.deinit(allocator);
+        while (mb.items.len < 3 * 1024 * 1024) {
+            try mb.appendNTimes(allocator, 'z', 997);
+            try mb.appendSlice(allocator, "\x1b[A\x1b]0;t\x07\x1b[200~ok\x1b[201~");
+        }
+        ft.agent_len = 0;
+        ft.agent_write_calls = 0;
+        ft.paste_calls = 0;
+        const s_mb = try r.feedHostBytes(mb.items);
+        try expect(s_mb.events_handled > 0);
+        try expectEqual(@as(usize, 0), s_mb.dropped_bytes);
+        try expectEqual(@as(usize, 0), s_mb.pending_bytes);
+        try expect(r.pending.items.len <= max_paste_collect_bytes);
+        try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
+        try expect(ft.paste_calls > 1000);
+        try expect(ft.last_paste_len >= 2);
+        for (ft.last_paste[0..ft.last_paste_len]) |b| {
+            try expect(b == 'o' or b == 'k'); // every paste delivery carried only clean "ok" payload bytes
+        }
     }
 
     // Bracketed paste with payload of exactly parser_paste_limit preserves single-paste framing
@@ -3882,5 +3959,387 @@ test "TUI-NAV-002 paste limit exact boundary and normal OSC framing remain faith
         try expectEqual(@as(usize, 0), s4.events_handled);
         try expectEqual(@as(usize, 0), ft.agent_len);
         try expectEqual(@as(usize, 0), ft.paste_calls);
+    }
+}
+
+test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Left sequences" {
+    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.S2#bce8b03b)
+    // @test(TUI-NAV-002.S3#91daac4e)
+    // @test(TUI-NAV-001.I1#1bb42c6a)
+    // @test(TUI-NAV-001.I2#91b9576c)
+    const allocator = std.testing.allocator;
+
+    // 1) 65535 bytes + "\x1b[200~SECRET_TOKEN\x1b[201~" in MENU (single feedHostBytes call):
+    //    ESC is at exact index max_pending_bytes - 1 (65535). Overlay must stay open, zero PTY bytes.
+    {
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        try stream.appendNTimes(allocator, 'x', max_pending_bytes - 1);
+        try stream.appendSlice(allocator, "\x1b[200~SECRET_TOKEN\x1b[201~");
+        try expectEqual(max_pending_bytes - 1 + "\x1b[200~SECRET_TOKEN\x1b[201~".len, stream.items.len);
+        try expectEqual(@as(usize, 0x1b), stream.items[max_pending_bytes - 1]);
+
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+        _ = try r.handleKey(altChar('h'));
+        try expectEqual(focus.Focus.menu, r.currentFocus());
+
+        _ = try r.feedHostBytes(stream.items);
+        try expect(r.parser.paste == null);
+        try expectEqual(focus.Focus.menu, r.currentFocus());
+        try expectEqual(@as(usize, 0), ft.agent_write_calls);
+        try expectEqual(@as(usize, 0), ft.vm_write_calls);
+        try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+        try expectEqual(@as(usize, 0), ft.paste_calls);
+        try expectEqual(@as(usize, 0), fo.paste_calls);
+        try expectEqual(@as(usize, 0), fo.key_calls);
+        try expectEqual(@as(usize, 0), r.pending.items.len);
+        try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
+
+        // Menu still dispatches normally afterwards:
+        _ = try r.feedHostBytes("s");
+        try expectEqual(focus.Focus.dialog, r.currentFocus());
+        try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
+    }
+
+    // 2) Same 65535 + paste stream in Secrets DIALOG (root and sub_form):
+    //    overlay stays open at the same layer and SECRET_TOKEN arrives cleanly as ONE dialogPaste:
+    for ([_]bool{ false, true }) |with_subform| {
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        try stream.appendNTimes(allocator, 'x', max_pending_bytes - 1);
+        try stream.appendSlice(allocator, "\x1b[200~SECRET_TOKEN\x1b[201~");
+
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(charByteKey('s'));
+        if (with_subform) try r.enterSubForm();
+        const expected_layer = r.focus.dialog.?.layer;
+
+        _ = try r.feedHostBytes(stream.items);
+        try expect(r.parser.paste == null);
+        try expectEqual(focus.Focus.dialog, r.currentFocus());
+        try expectEqual(expected_layer, r.focus.dialog.?.layer);
+        try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
+        try expectEqual(@as(usize, 1), fo.paste_calls);
+        try expectEqualStrings("SECRET_TOKEN", fo.dialogPasteSlice());
+        try expectEqual(@as(u21, 'x'), fo.last_key_code); // no framing bytes leaked as dialog keys
+        try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+        try expectEqual(@as(usize, 0), ft.paste_calls);
+        try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
+    }
+
+    // 3) 65535 bytes + "\x1bh" in AGENT: menu opens and 'h' (or split Esc) is NOT leaked to PTY:
+    {
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        try stream.appendNTimes(allocator, 'k', max_pending_bytes - 1);
+        try stream.appendSlice(allocator, "\x1bh");
+        try expectEqual(@as(usize, 0x1b), stream.items[max_pending_bytes - 1]);
+
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+
+        const s = try r.feedHostBytes(stream.items);
+        try expect(r.parser.paste == null);
+        try expectEqual(focus.Focus.menu, r.currentFocus());
+        try expectEqual(@as(usize, 65535), ft.agent_write_calls);
+        try expectEqual(@as(usize, 0), ft.vm_write_calls);
+        try expectEqual(@as(usize, 0), ft.paste_calls);
+        try expectEqual(@as(usize, 0), ft.agent_len - 16384); // buffer saturated with 'k' only
+        for (ft.agent_buf) |b| try expectEqual(@as(u8, 'k'), b);
+        try expectEqual(max_pending_bytes - 1 + 1, s.events_handled);
+        try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
+    }
+
+    // 4) 65534 bytes + "\x1b\x1b[D" (rxvt Alt+Left) in AGENT -> single Alt+Left key event,
+    //    never Alt+Esc + '[' + 'D':
+    {
+        // (a) Non-key OSC prefix of exact length 65534 -> ONLY Alt+Left event in the whole stream:
+        var osc_prefix: std.ArrayList(u8) = .empty;
+        defer osc_prefix.deinit(allocator);
+        try osc_prefix.appendSlice(allocator, "\x1b]0;");
+        try osc_prefix.appendNTimes(allocator, 'A', max_pending_bytes - 2 - "\x1b]0;".len - 1);
+        try osc_prefix.append(allocator, 0x07);
+        try expectEqual(max_pending_bytes - 2, osc_prefix.items.len);
+        try osc_prefix.appendSlice(allocator, "\x1b\x1b[D");
+        try expectEqual(@as(usize, 0x1b), osc_prefix.items[max_pending_bytes - 2]);
+        try expectEqual(@as(usize, 0x1b), osc_prefix.items[max_pending_bytes - 1]);
+
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+        const s = try r.feedHostBytes(osc_prefix.items);
+        try expect(r.parser.paste == null);
+        try expectEqual(@as(usize, 1), s.events_handled);
+        try expectEqual(@as(usize, 0), s.dropped_bytes);
+        try expectEqual(@as(usize, 1), ft.agent_write_calls);
+        try expectEqualStrings("\x1b[1;3D", ft.agent_buf[0..ft.agent_len]);
+        try expectEqual(focus.Focus.agent, r.currentFocus());
+
+        // (b) Ground 'k' prefix of exact length 65534 -> 65534 'k' events + exactly ONE Alt+Left:
+        var kstream: std.ArrayList(u8) = .empty;
+        defer kstream.deinit(allocator);
+        try kstream.appendNTimes(allocator, 'k', max_pending_bytes - 2);
+        try kstream.appendSlice(allocator, "\x1b\x1b[D");
+
+        var ft2 = FakeTerminal{};
+        var fo2 = FakeOverlay{};
+        var r2 = try makeRouter(&ft2, &fo2);
+        defer r2.deinit();
+        const s2 = try r2.feedHostBytes(kstream.items);
+        try expect(r2.parser.paste == null);
+        try expectEqual(max_pending_bytes - 2 + 1, s2.events_handled);
+        try expectEqual(@as(usize, 0), s2.dropped_bytes);
+        try expectEqual(max_pending_bytes - 2 + 1, ft2.agent_write_calls);
+        try expectEqual(focus.Focus.agent, r2.currentFocus());
+    }
+
+    // 5) Multi-byte UTF-8 grapheme straddling the 65536-byte refill edge is never split into bad bytes:
+    {
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        try stream.appendNTimes(allocator, 'k', max_pending_bytes - 1);
+        try stream.appendSlice(allocator, "é!"); // 2-byte UTF-8 at index 65535..65537
+
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+        const s = try r.feedHostBytes(stream.items);
+        try expectEqual(@as(usize, 0), s.dropped_bytes);
+        try expectEqual((max_pending_bytes - 1) + 2, s.events_handled); // 65535 'k' + 'é' + '!'
+        try expectEqual((max_pending_bytes - 1) + 2, ft.agent_write_calls);
+        try expectEqual(focus.Focus.agent, r.currentFocus());
+        try expect(r.parser.paste == null);
+    }
+}
+
+test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste or injects into overlays" {
+    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.S2#bce8b03b)
+    // @test(TUI-NAV-002.S3#91daac4e)
+    // @test(TUI-NAV-001.I3#ea024270)
+    const allocator = std.testing.allocator;
+    const payload = try makeAdversarialOversizedPayload(allocator);
+    defer allocator.free(payload);
+    try expect(payload.len > parser_paste_limit);
+
+    var framed: std.ArrayList(u8) = .empty;
+    defer framed.deinit(allocator);
+    try framed.appendSlice(allocator, "\x1b\x1b[200~");
+    try framed.appendSlice(allocator, payload);
+    try framed.appendSlice(allocator, "\x1b[201~");
+    try expect(std.mem.indexOf(u8, framed.items, "\x1b\x1b[200~") == 0);
+
+    const ModeCase = enum { menu, dialog_root, dialog_sub, agent };
+    for ([_]ModeCase{ .menu, .dialog_root, .dialog_sub, .agent }) |mc| {
+        // Run both one-shot and header-split (proper prefixes of "\x1b\x1b[200~") deliveries:
+        for ([_]bool{ false, true }) |split_header| {
+            var ft = FakeTerminal{};
+            var fo = FakeOverlay{};
+            var r = try makeRouter(&ft, &fo);
+            defer r.deinit();
+
+            switch (mc) {
+                .menu => {
+                    _ = try r.handleKey(altChar('h'));
+                    try expectEqual(focus.Focus.menu, r.currentFocus());
+                },
+                .dialog_root, .dialog_sub => {
+                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(charByteKey('s'));
+                    if (mc == .dialog_sub) try r.enterSubForm();
+                    try expectEqual(focus.Focus.dialog, r.currentFocus());
+                },
+                .agent => try expectEqual(focus.Focus.agent, r.currentFocus()),
+            }
+            const expected_layer: ?focus.DialogLayer = if (r.focus.dialog) |d| d.layer else null;
+
+            var sum_events: usize = 0;
+            if (split_header) {
+                // Feed proper prefixes "\x1b\x1b", "\x1b\x1b[", "\x1b\x1b[2", ... of double bp_start:
+                const prefixes = [_][]const u8{ "\x1b\x1b", "[", "2", "0", "0", "~" };
+                for (prefixes) |p| {
+                    const sp = try r.feedHostBytes(p);
+                    sum_events += sp.events_handled;
+                    try expect(r.parser.paste == null);
+                    switch (mc) {
+                        .menu => try expectEqual(focus.Focus.menu, r.currentFocus()),
+                        .dialog_root, .dialog_sub => try expectEqual(focus.Focus.dialog, r.currentFocus()),
+                        .agent => try expectEqual(focus.Focus.agent, r.currentFocus()),
+                    }
+                }
+                const rest = try r.feedHostBytes(framed.items[7..]);
+                sum_events += rest.events_handled;
+            } else {
+                // Also verify bare "\x1b\x1b[200~" alone never activates vaxis parser.paste:
+                var probe_ft = FakeTerminal{};
+                var probe_fo = FakeOverlay{};
+                var probe_r = try makeRouter(&probe_ft, &probe_fo);
+                defer probe_r.deinit();
+                _ = try probe_r.feedHostBytes("\x1b\x1b[200~");
+                try expect(probe_r.parser.paste == null);
+
+                const s = try r.feedHostBytes(framed.items);
+                sum_events += s.events_handled;
+            }
+
+            try expect(r.parser.paste == null);
+            try expectEqual(@as(usize, 0), sum_events);
+            try expectEqual(@as(usize, 0), fo.paste_calls);
+            try expectEqual(@as(usize, 0), fo.dialogPasteSlice().len);
+            try expectEqual(@as(usize, 0), ft.paste_calls);
+            try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+            try expectEqual(@as(usize, 0), ft.agent_write_calls);
+            try expectEqual(@as(usize, 0), ft.vm_write_calls);
+            try expect(r.pending.items.len <= max_paste_collect_bytes);
+            try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
+
+            switch (mc) {
+                .menu => {
+                    try expectEqual(focus.Focus.menu, r.currentFocus());
+                    // Subsequent Alt+H closes menu cleanly (not wedged); typing then reaches PTY:
+                    _ = try r.feedHostBytes("\x1bh");
+                    try expectEqual(focus.Focus.agent, r.currentFocus());
+                    _ = try r.feedHostBytes("a");
+                    try expectEqualStrings("a", ft.agent_buf[0..ft.agent_len]);
+                    try expectEqual(@as(usize, 0), ft.paste_calls);
+                    try expect(r.parser.paste == null);
+                },
+                .dialog_root, .dialog_sub => {
+                    try expectEqual(focus.Focus.dialog, r.currentFocus());
+                    try expectEqual(expected_layer.?, r.focus.dialog.?.layer);
+                    // 'a' goes to dialog; Alt+H is consumed/ignored and never closes dialog or hits PTY:
+                    _ = try r.feedHostBytes("a");
+                    try expectEqual(@as(usize, 1), fo.key_calls);
+                    try expectEqual(@as(u21, 'a'), fo.last_key_code);
+                    _ = try r.feedHostBytes("\x1bh");
+                    try expectEqual(@as(usize, 1), fo.key_calls);
+                    try expectEqual(focus.Focus.dialog, r.currentFocus());
+                    try expectEqual(expected_layer.?, r.focus.dialog.?.layer);
+                    // Subsequent normal small paste still delivered cleanly to dialog only:
+                    const sp = try r.feedHostBytes("\x1b[200~tok\x1b[201~");
+                    try expectEqual(@as(usize, 1), sp.events_handled);
+                    try expectEqual(@as(usize, 1), fo.paste_calls);
+                    try expectEqualStrings("tok", fo.dialogPasteSlice());
+                    try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+                    try expect(r.parser.paste == null);
+                },
+                .agent => {
+                    try expectEqual(focus.Focus.agent, r.currentFocus());
+                    // Typing works verbatim; Alt+H still opens menu:
+                    _ = try r.feedHostBytes("ok");
+                    try expectEqualStrings("ok", ft.agent_buf[0..ft.agent_len]);
+                    try expectEqual(@as(usize, 2), ft.agent_write_calls);
+                    try expectEqual(@as(usize, 0), ft.paste_calls);
+                    _ = try r.feedHostBytes("\x1bh");
+                    try expectEqual(focus.Focus.menu, r.currentFocus());
+                    try expect(r.parser.paste == null);
+                },
+            }
+        }
+    }
+}
+
+test "TUI-NAV-002 double-ESC nested paste start followed by ok parses cleanly and never wedges" {
+    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I1#1eae3fe7)
+    const adversarial = "\x1b\x1b[200~\x1b[200~nested\x1b[201~";
+    const expected_inner_payload = "\x1b[200~nested";
+
+    // 1) AGENT: inner bracketed paste framed once as a bounded paste; "ok" arrives as normal keys:
+    {
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+
+        // Split across proper prefix of "\x1b\x1b[200~" to verify incremental disambiguation:
+        const first_part = "\x1b\x1b[20";
+        std.debug.assert(std.mem.eql(u8, adversarial[0..first_part.len], first_part));
+        _ = try r.feedHostBytes(first_part);
+        try expect(r.parser.paste == null);
+        try expectEqual(focus.Focus.agent, r.currentFocus());
+
+        _ = try r.feedHostBytes(adversarial[first_part.len..]);
+        try expect(r.parser.paste == null);
+        try expectEqual(@as(usize, 1), ft.paste_calls);
+        try expectEqualStrings(expected_inner_payload, ft.last_paste[0..ft.last_paste_len]);
+        try expectEqual(@as(usize, 0), ft.agent_len); // zero raw paste-body bytes typed as keystrokes
+
+        const s_ok = try r.feedHostBytes("ok");
+        try expectEqual(@as(usize, 2), s_ok.events_handled);
+        try expectEqualStrings("ok", ft.agent_buf[0..ft.agent_len]);
+        try expectEqual(@as(usize, 2), ft.agent_write_calls);
+        try expect(r.parser.paste == null);
+
+        // Also verify exact single-call concatenation from a fresh router:
+        var ft2 = FakeTerminal{};
+        var fo2 = FakeOverlay{};
+        var r2 = try makeRouter(&ft2, &fo2);
+        defer r2.deinit();
+        const s_all = try r2.feedHostBytes(adversarial ++ "ok");
+        try expectEqual(@as(usize, 3), s_all.events_handled); // 1 paste + 'o' + 'k'
+        try expectEqual(@as(usize, 1), ft2.paste_calls);
+        try expectEqualStrings(expected_inner_payload, ft2.last_paste[0..ft2.last_paste_len]);
+        try expectEqualStrings("ok", ft2.agent_buf[0..ft2.agent_len]);
+        try expect(r2.parser.paste == null);
+    }
+
+    // 2) DIALOG (Secrets): paste goes only to dialogPaste, "ok" goes only to dialogKey, no PTY bytes:
+    {
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(charByteKey('s'));
+
+        _ = try r.feedHostBytes(adversarial ++ "ok");
+        try expect(r.parser.paste == null);
+        try expectEqual(@as(usize, 1), fo.paste_calls);
+        try expectEqualStrings(expected_inner_payload, fo.dialogPasteSlice());
+        try expectEqual(@as(usize, 2), fo.key_calls);
+        try expectEqual(@as(u21, 'k'), fo.last_key_code);
+        try expectEqual(focus.Focus.dialog, r.currentFocus());
+        try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+        try expectEqual(@as(usize, 0), ft.paste_calls);
+    }
+
+    // 3) MENU: paste discarded, "ok" ignored as unassigned menu chars, next menu key still dispatches:
+    {
+        var ft = FakeTerminal{};
+        var fo = FakeOverlay{};
+        var r = try makeRouter(&ft, &fo);
+        defer r.deinit();
+        _ = try r.handleKey(altChar('h'));
+
+        _ = try r.feedHostBytes(adversarial ++ "ok");
+        try expect(r.parser.paste == null);
+        try expectEqual(focus.Focus.menu, r.currentFocus());
+        try expectEqual(@as(usize, 0), fo.paste_calls);
+        try expectEqual(@as(usize, 0), fo.key_calls);
+        try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+        try expectEqual(@as(usize, 0), ft.paste_calls);
+
+        _ = try r.feedHostBytes("s");
+        try expectEqual(focus.Focus.dialog, r.currentFocus());
+        try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
+        try expect(r.parser.paste == null);
     }
 }
