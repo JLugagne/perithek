@@ -1,0 +1,12 @@
+const std = @import("std");
+pub const security = @import("security");
+pub const config = @import("config");
+pub const sandbox = @import("sandbox");
+
+/// Terminal domain module (TRM-PTY-001, TRM-PTY-002, TRM-RND-001, TRM-CLI-001, TRM-CLI-002).
+pub const domain_name = "terminal";
+
+test "terminal: module bootstrap smoke test" {
+    try std.testing.expectEqualStrings("terminal", domain_name);
+    try std.testing.expectEqualStrings("sandbox", sandbox.domain_name);
+}

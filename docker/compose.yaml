@@ -1,0 +1,90 @@
+# Shared-cache Docker Compose workflow for perithek (Zig 0.17.x)
+#
+# All services mount the SAME host cache directory:
+#   ${PERITHEK_CACHE_DIR:-$HOME/.cache/perithek}/zig-global -> /cache/zig-global
+#   ${PERITHEK_CACHE_DIR:-$HOME/.cache/perithek}/zig-local  -> /cache/zig-local
+#   ${PERITHEK_CACHE_DIR:-$HOME/.cache/perithek}/kcov       -> /cache/kcov
+#
+# Every worktree mounts at canonical /workspace so Zig's path-keyed cache entries
+# hit across main, all worktrees, and repeated runs.
+
+x-zig-common: &zig-common
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    target: test
+    args:
+      ZIG_VERSION: ${ZIG_VERSION:-0.17.1}
+  image: perithek-zig-test:${ZIG_VERSION:-0.17.1}
+  user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  working_dir: /workspace
+  environment:
+    ZIG_GLOBAL_CACHE_DIR: /cache/zig-global
+    ZIG_LOCAL_CACHE_DIR: /cache/zig-local
+    HOME: /tmp/perithek-home
+    XDG_CACHE_HOME: /cache
+  volumes:
+    - ..:/workspace
+    - ${PERITHEK_CACHE_DIR:-${HOME}/.cache/perithek}/zig-global:/cache/zig-global
+    - ${PERITHEK_CACHE_DIR:-${HOME}/.cache/perithek}/zig-local:/cache/zig-local
+    - ${PERITHEK_CACHE_DIR:-${HOME}/.cache/perithek}/kcov:/cache/kcov
+
+services:
+  test:
+    <<: *zig-common
+    command:
+      - build
+      - test
+      - --cache-dir
+      - /cache/zig-local
+
+  test-fresh:
+    <<: *zig-common
+    command:
+      - build
+      - test
+      - -Dforce-test=true
+      - --cache-dir
+      - /cache/zig-local
+
+  check:
+    <<: *zig-common
+    command:
+      - build
+      - check
+      - --cache-dir
+      - /cache/zig-local
+
+  fmt-check:
+    <<: *zig-common
+    command:
+      - build
+      - fmt-check
+      - --cache-dir
+      - /cache/zig-local
+
+  release:
+    <<: *zig-common
+    command:
+      - build
+      - release
+      - --cache-dir
+      - /cache/zig-local
+
+  coverage:
+    <<: *zig-common
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: coverage
+      args:
+        ZIG_VERSION: ${ZIG_VERSION:-0.17.1}
+    image: perithek-zig-coverage:${ZIG_VERSION:-0.17.1}
+    entrypoint: ["/bin/bash", "scripts/coverage.sh"]
+    command: []
+
+  shell:
+    <<: *zig-common
+    entrypoint: ["/bin/bash"]
+    stdin_open: true
+    tty: true

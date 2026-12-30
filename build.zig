@@ -1,0 +1,381 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Version option (injected by GitHub Release workflow via -Dversion=<tag>)
+    const app_version = b.option(
+        []const u8,
+        "version",
+        "Version string embedded into the perithek binary (default: 0.1.0-dev)",
+    ) orelse "0.1.0-dev";
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", app_version);
+
+    // Test execution options
+    const force_test = b.option(
+        bool,
+        "force-test",
+        "Bypass Zig test-run cache and execute all matched test modules even if unchanged",
+    ) orelse false;
+    const test_filters = b.option(
+        []const []const u8,
+        "filter",
+        "Run only tests whose name contains one of these substrings",
+    ) orelse &.{};
+    const prop_iters = b.option(
+        u32,
+        "prop-iters",
+        "Number of iterations per deterministic property test (default: 200)",
+    ) orelse 200;
+
+    const test_options = b.addOptions();
+    test_options.addOption(u32, "prop_iters", prop_iters);
+
+    // -------------------------------------------------------------------------
+    // Shared test-only utility module (NEVER imported by production executable)
+    // -------------------------------------------------------------------------
+    const testutil_mod = b.createModule(.{
+        .root_source_file = b.path("src/testutil/prop.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    testutil_mod.addOptions("test_options", test_options);
+
+    // -------------------------------------------------------------------------
+    // Domain modules (Zig enforces acyclic hexagonal boundaries at compile time)
+    // -------------------------------------------------------------------------
+    const security_mod = b.createModule(.{
+        .root_source_file = b.path("src/security/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const config_mod = b.createModule(.{
+        .root_source_file = b.path("src/config/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+        },
+    });
+
+    const sandbox_mod = b.createModule(.{
+        .root_source_file = b.path("src/sandbox/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "config", .module = config_mod },
+        },
+    });
+
+    const terminal_mod = b.createModule(.{
+        .root_source_file = b.path("src/terminal/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "config", .module = config_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
+        },
+    });
+
+    const tui_mod = b.createModule(.{
+        .root_source_file = b.path("src/tui/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "config", .module = config_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "terminal", .module = terminal_mod },
+        },
+    });
+
+    const folders_mod = b.createModule(.{
+        .root_source_file = b.path("src/folders/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "config", .module = config_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "terminal", .module = terminal_mod },
+            .{ .name = "tui", .module = tui_mod },
+        },
+    });
+
+    const network_mod = b.createModule(.{
+        .root_source_file = b.path("src/network/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "config", .module = config_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "tui", .module = tui_mod },
+        },
+    });
+
+    const secrets_mod = b.createModule(.{
+        .root_source_file = b.path("src/secrets/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "folders", .module = folders_mod },
+            .{ .name = "tui", .module = tui_mod },
+        },
+    });
+
+    // -------------------------------------------------------------------------
+    // Main executable (default optimize from -Doptimize)
+    // -------------------------------------------------------------------------
+    const app_imports = [_]std.Build.Module.Import{
+        .{ .name = "security", .module = security_mod },
+        .{ .name = "config", .module = config_mod },
+        .{ .name = "sandbox", .module = sandbox_mod },
+        .{ .name = "terminal", .module = terminal_mod },
+        .{ .name = "tui", .module = tui_mod },
+        .{ .name = "folders", .module = folders_mod },
+        .{ .name = "network", .module = network_mod },
+        .{ .name = "secrets", .module = secrets_mod },
+    };
+
+    const main_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &app_imports,
+    });
+    main_mod.addOptions("build_options", build_options);
+
+    const exe = b.addExecutable(.{
+        .name = "perithek",
+        .root_module = main_mod,
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    const run_step = b.step("run", "Run perithek");
+    run_step.dependOn(&run_cmd.step);
+
+    // -------------------------------------------------------------------------
+    // Safe Release build step (TDR-0004 & SEC-MEM-001: ReleaseSafe / .safe ONLY)
+    // -------------------------------------------------------------------------
+    const release_step = b.step("release", "Build ReleaseSafe production binary (TDR-0004)");
+    if (optimize == .fast or optimize == .small) {
+        release_step.dependOn(&b.addFail(
+            "TDR-0004 / SEC-MEM-001 forbids ReleaseFast (.fast) and ReleaseSmall (.small); use ReleaseSafe (.safe)",
+        ).step);
+    } else {
+        const rel_security = b.createModule(.{ .root_source_file = b.path("src/security/mod.zig"), .target = target, .optimize = .safe });
+        const rel_config = b.createModule(.{ .root_source_file = b.path("src/config/mod.zig"), .target = target, .optimize = .safe, .imports = &.{.{ .name = "security", .module = rel_security }} });
+        const rel_sandbox = b.createModule(.{ .root_source_file = b.path("src/sandbox/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config } } });
+        const rel_terminal = b.createModule(.{ .root_source_file = b.path("src/terminal/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox } } });
+        const rel_tui = b.createModule(.{ .root_source_file = b.path("src/tui/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal } } });
+        const rel_folders = b.createModule(.{ .root_source_file = b.path("src/folders/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "tui", .module = rel_tui } } });
+        const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui } } });
+        const rel_secrets = b.createModule(.{ .root_source_file = b.path("src/secrets/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "folders", .module = rel_folders }, .{ .name = "tui", .module = rel_tui } } });
+        const rel_main_mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = .safe,
+            .imports = &.{
+                .{ .name = "security", .module = rel_security },
+                .{ .name = "config", .module = rel_config },
+                .{ .name = "sandbox", .module = rel_sandbox },
+                .{ .name = "terminal", .module = rel_terminal },
+                .{ .name = "tui", .module = rel_tui },
+                .{ .name = "folders", .module = rel_folders },
+                .{ .name = "network", .module = rel_network },
+                .{ .name = "secrets", .module = rel_secrets },
+            },
+        });
+        rel_main_mod.addOptions("build_options", build_options);
+        const rel_exe = b.addExecutable(.{
+            .name = "perithek",
+            .root_module = rel_main_mod,
+        });
+        release_step.dependOn(&b.addInstallArtifact(rel_exe, .{}).step);
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-module cached test DAG (unchanged modules skip rebuild AND re-run!)
+    // -------------------------------------------------------------------------
+    const TestTarget = struct {
+        name: []const u8,
+        description: []const u8,
+        root_source: []const u8,
+        imports: []const std.Build.Module.Import,
+        fixture_inputs: []const []const u8 = &.{},
+    };
+
+    const test_targets = [_]TestTarget{
+        .{
+            .name = "testutil",
+            .description = "Run property/fuzz harness self-tests",
+            .root_source = "src/testutil/prop.zig",
+            .imports = &.{},
+        },
+        .{
+            .name = "security",
+            .description = "Run security domain unit & property tests",
+            .root_source = "src/security/mod.zig",
+            .imports = &.{
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "config",
+            .description = "Run config domain unit & property tests",
+            .root_source = "src/config/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "sandbox",
+            .description = "Run sandbox domain unit & fixture tests",
+            .root_source = "src/sandbox/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "config", .module = config_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "terminal",
+            .description = "Run terminal PTY & renderer unit tests",
+            .root_source = "src/terminal/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "config", .module = config_mod },
+                .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "tui",
+            .description = "Run TUI focus, status bar & OSC 2 unit tests",
+            .root_source = "src/tui/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "config", .module = config_mod },
+                .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "terminal", .module = terminal_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "folders",
+            .description = "Run folders YAML store, templates & recreation unit tests",
+            .root_source = "src/folders/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "config", .module = config_mod },
+                .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "terminal", .module = terminal_mod },
+                .{ .name = "tui", .module = tui_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "network",
+            .description = "Run network policy, approvals & notifications unit tests",
+            .root_source = "src/network/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "config", .module = config_mod },
+                .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "tui", .module = tui_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "secrets",
+            .description = "Run secrets management unit tests",
+            .root_source = "src/secrets/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "folders", .module = folders_mod },
+                .{ .name = "tui", .module = tui_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+        },
+        .{
+            .name = "integration",
+            .description = "Run cross-domain integration tests",
+            .root_source = "tests/integration.zig",
+            .imports = &(app_imports ++ [_]std.Build.Module.Import{
+                .{ .name = "testutil", .module = testutil_mod },
+            }),
+        },
+    };
+
+    const test_all_step = b.step("test", "Run all modular tests (cached per module)");
+    const install_tests_step = b.step("install-tests", "Compile & install test binaries into zig-out/tests/ for kcov");
+    const check_step = b.step("check", "Fast compile & semantic check without emitting binaries");
+
+    // Compile-check main executable without installing
+    const exe_check = b.addExecutable(.{
+        .name = "perithek-check",
+        .root_module = main_mod,
+    });
+    check_step.dependOn(&exe_check.step);
+
+    for (test_targets) |spec| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(spec.root_source),
+            .target = target,
+            .optimize = optimize,
+            .imports = spec.imports,
+        });
+        if (std.mem.eql(u8, spec.name, "testutil")) {
+            mod.addOptions("test_options", test_options);
+        }
+
+        const test_exe = b.addTest(.{
+            .name = b.fmt("test-{s}", .{spec.name}),
+            .root_module = mod,
+            .filters = test_filters,
+        });
+
+        const run_test = b.addRunArtifact(test_exe);
+        // Key caching property: pure unit tests keep has_side_effects = false by default,
+        // so Zig caches test pass results in ZIG_LOCAL_CACHE_DIR and skips unchanged modules.
+        run_test.has_side_effects = force_test;
+        for (spec.fixture_inputs) |fixture_path| {
+            run_test.addFileInput(b.path(fixture_path));
+        }
+
+        const step_name = b.fmt("test-{s}", .{spec.name});
+        const mod_step = b.step(step_name, spec.description);
+        mod_step.dependOn(&run_test.step);
+
+        test_all_step.dependOn(&run_test.step);
+        check_step.dependOn(&test_exe.step);
+
+        const install_bin = b.addInstallArtifact(test_exe, .{
+            .dest_dir = .{ .override = .{ .custom = "tests" } },
+        });
+        install_tests_step.dependOn(&install_bin.step);
+    }
+
+    // -------------------------------------------------------------------------
+    // Formatting gate (`zig build fmt-check`)
+    // -------------------------------------------------------------------------
+    const fmt_check = b.addFmt(.{
+        .paths = &.{ b.path("src"), b.path("tests"), b.path("build.zig"), b.path("build.zig.zon") },
+        .check = true,
+    });
+    const fmt_step = b.step("fmt-check", "Verify Zig source formatting");
+    fmt_step.dependOn(&fmt_check.step);
+}

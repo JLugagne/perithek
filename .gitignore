@@ -4,3 +4,7 @@ zig-pkg/
 *.o
 .agents/
 .claude/
+.worktrees/
+.cache/
+coverage/
+docs/sprints/

@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Pre-release fresh test gate
+    runs-on: ubuntu-latest
+    env:
+      PERITHEK_ZIG_MODE: local
+      PERITHEK_CACHE_DIR: ${{ github.workspace }}/.cache/perithek
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read pinned Zig version
+        id: zigver
+        run: echo "version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore shared Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.PERITHEK_CACHE_DIR }}/zig-global
+            ${{ env.PERITHEK_CACHE_DIR }}/zig-local
+          key: zig-${{ runner.os }}-${{ steps.zigver.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}-${{ hashFiles('src/**', 'tests/**') }}
+          restore-keys: |
+            zig-${{ runner.os }}-${{ steps.zigver.outputs.version }}-
+
+      - name: Install pinned Zig
+        run: |
+          VER="${{ steps.zigver.outputs.version }}"
+          TARBALL="zig-x86_64-linux-${VER}.tar.xz"
+          curl -fsSL "https://ziglang.org/download/${VER}/${TARBALL}" -o "/tmp/${TARBALL}"
+          sudo mkdir -p /opt/zig
+          sudo tar -xJf "/tmp/${TARBALL}" -C /opt/zig --strip-components=1
+          sudo ln -sf /opt/zig/zig /usr/local/bin/zig
+          rm -f "/tmp/${TARBALL}"
+
+      - name: Fresh uncached test suite
+        run: scripts/test.sh --fresh --summary all
+
+      - name: Static lint & install.sh check
+        run: |
+          sh -n install.sh
+          scripts/lint-zig.sh
+
+  build:
+    name: Build ReleaseSafe (${{ matrix.asset_arch }}-${{ matrix.asset_os }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - zig_target: x86_64-linux-musl
+            asset_arch: x86_64
+            asset_os: linux
+          - zig_target: aarch64-linux-musl
+            asset_arch: aarch64
+            asset_os: linux
+          - zig_target: x86_64-macos
+            asset_arch: x86_64
+            asset_os: macos
+          - zig_target: aarch64-macos
+            asset_arch: aarch64
+            asset_os: macos
+    env:
+      PERITHEK_ZIG_MODE: local
+      PERITHEK_CACHE_DIR: ${{ github.workspace }}/.cache/perithek
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "zig_version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore shared Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.PERITHEK_CACHE_DIR }}/zig-global
+            ${{ env.PERITHEK_CACHE_DIR }}/zig-local
+          key: zig-rel-${{ steps.meta.outputs.zig_version }}-${{ matrix.zig_target }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
+          restore-keys: |
+            zig-rel-${{ steps.meta.outputs.zig_version }}-${{ matrix.zig_target }}-
+            zig-rel-${{ steps.meta.outputs.zig_version }}-
+
+      - name: Install pinned Zig
+        run: |
+          VER="${{ steps.meta.outputs.zig_version }}"
+          TARBALL="zig-x86_64-linux-${VER}.tar.xz"
+          curl -fsSL "https://ziglang.org/download/${VER}/${TARBALL}" -o "/tmp/${TARBALL}"
+          sudo mkdir -p /opt/zig
+          sudo tar -xJf "/tmp/${TARBALL}" -C /opt/zig --strip-components=1
+          sudo ln -sf /opt/zig/zig /usr/local/bin/zig
+          rm -f "/tmp/${TARBALL}"
+
+      - name: Cross-compile ReleaseSafe binary (TDR-0004)
+        run: |
+          scripts/zig-run.sh build release \
+            -Dtarget=${{ matrix.zig_target }} \
+            -Dversion=${{ steps.meta.outputs.tag }}
+
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          ARCHIVE="perithek-${{ steps.meta.outputs.tag }}-${{ matrix.asset_arch }}-${{ matrix.asset_os }}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C zig-out/bin perithek
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: perithek-${{ matrix.asset_arch }}-${{ matrix.asset_os }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: echo "tag=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum perithek-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: perithek ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Install
+
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
+            ```
+
+            ## Upgrade an existing installation
+
+            ```sh
+            perithek upgrade
+            ```
+          files: |
+            dist/perithek-*.tar.gz
+            dist/SHA256SUMS

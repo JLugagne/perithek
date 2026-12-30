@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Zig tests, lint, tropis & bolis
+    runs-on: ubuntu-latest
+    env:
+      PERITHEK_ZIG_MODE: local
+      PERITHEK_CACHE_DIR: ${{ github.workspace }}/.cache/perithek
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read pinned Zig version
+        id: zigver
+        run: echo "version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore shared Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.PERITHEK_CACHE_DIR }}/zig-global
+            ${{ env.PERITHEK_CACHE_DIR }}/zig-local
+          key: zig-${{ runner.os }}-${{ steps.zigver.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}-${{ hashFiles('src/**', 'tests/**') }}
+          restore-keys: |
+            zig-${{ runner.os }}-${{ steps.zigver.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}-
+            zig-${{ runner.os }}-${{ steps.zigver.outputs.version }}-
+
+      - name: Install pinned Zig ${{ steps.zigver.outputs.version }}
+        run: |
+          VER="${{ steps.zigver.outputs.version }}"
+          TARBALL="zig-x86_64-linux-${VER}.tar.xz"
+          curl -fsSL "https://ziglang.org/download/${VER}/${TARBALL}" -o "/tmp/${TARBALL}"
+          sudo mkdir -p /opt/zig
+          sudo tar -xJf "/tmp/${TARBALL}" -C /opt/zig --strip-components=1
+          sudo ln -sf /opt/zig/zig /usr/local/bin/zig
+          rm -f "/tmp/${TARBALL}"
+          zig version
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Verify install.sh POSIX syntax
+        run: sh -n install.sh && shellcheck -s sh install.sh
+
+      - name: Run Zig formatting & static lint
+        run: scripts/lint-zig.sh
+
+      - name: Run modular cached Zig tests
+        run: scripts/test.sh --summary all
+
+      - name: Verify ReleaseSafe build (TDR-0004)
+        run: scripts/test.sh --release-check --summary all

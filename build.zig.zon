@@ -1,0 +1,21 @@
+.{
+    .name = .perithek,
+    .version = "0.1.0",
+    // Exact fingerprint verified on first `zig build` run (Zig 0.14+ package identity).
+    // If Zig suggests a fingerprint on first run, replace this value with the suggested hex.
+    .fingerprint = 0xa2471e2c5d3efb8d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Pinned in S-02/SL-02 via `scripts/zig-run.sh fetch --save ...` (TDR-0001):
+        //   - libghostty-vt (headless VT emulation)
+        //   - libvaxis (host TUI display & input)
+        // Pinned in S-04/SL-01 via `scripts/zig-run.sh fetch --save ...` (TDR-0003):
+        //   - YAML parser/serializer for ./sbxenv.yaml round-trips
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+    },
+}

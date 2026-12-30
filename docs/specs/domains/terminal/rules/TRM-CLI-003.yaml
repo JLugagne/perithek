@@ -1,0 +1,57 @@
+id: TRM-CLI-003
+domain: terminal
+title: Self-upgrade binary from GitHub Releases
+status: draft
+rev: 1
+statement: |
+  Perithek must provide the subcommand perithek upgrade to download and install a release binary from GitHub Releases.
+  Perithek must verify the SHA-256 checksum against SHA256SUMS before replacing the executable atomically.
+  Perithek must run this subcommand only on explicit host-user invocation without automatic background updates.
+terms: []
+invariants:
+  - id: TRM-CLI-003.I1
+    text: Perithek upgrade supports optional flags --check (report latest release without modification) and --version <tag> (select a specific release tag matching ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$).
+  - id: TRM-CLI-003.I2
+    text: When --version is omitted, perithek resolves the latest release tag from https://github.com/JLugagne/perithek/releases/latest over HTTPS only.
+  - id: TRM-CLI-003.I3
+    text: Perithek selects the release archive matching the host OS (linux or macos) and architecture (x86_64 or aarch64) as perithek-<tag>-<arch>-<os>.tar.gz.
+  - id: TRM-CLI-003.I4
+    text: Perithek downloads SHA256SUMS from the same GitHub Release and verifies the archive SHA-256 digest before extraction. Perithek aborts with zero changes to the installed binary on checksum mismatch.
+  - id: TRM-CLI-003.I5
+    text: When the current binary version equals the target release tag, perithek prints an up-to-date message and exits with code 0 without disk writes.
+  - id: TRM-CLI-003.I6
+    text: Perithek extracts the binary to a temporary file in the target executable directory, sets mode 0755, calls fsync, and replaces the current executable via atomic rename.
+  - id: TRM-CLI-003.I7
+    text: Perithek upgrade invokes zero command shells and zero sbx commands, runs without a TTY, and rejects flag-like values for --version per SEC-INP-001.
+scenarios:
+  - id: TRM-CLI-003.S1
+    given: Perithek v0.1.0 is installed at ~/.local/bin/perithek and GitHub Releases publishes v0.2.0 with valid SHA256SUMS.
+    when: The host-user runs perithek upgrade.
+    then: Perithek verifies the SHA-256 checksum, replaces ~/.local/bin/perithek atomically with v0.2.0, prints the upgraded version, and exits with code 0.
+  - id: TRM-CLI-003.S2
+    given: Perithek v0.1.0 is installed and GitHub Releases publishes v0.2.0.
+    when: The host-user runs perithek upgrade --check.
+    then: Perithek prints the current and latest versions to standard output, leaves the installed binary untouched, and exits with code 0.
+  - id: TRM-CLI-003.S3
+    given: Perithek v0.2.0 is already installed and matches the target release tag.
+    when: The host-user runs perithek upgrade.
+    then: Perithek prints that perithek is already up to date, performs zero writes, and exits with code 0.
+errors:
+  - id: TRM-CLI-003.E1
+    when: The downloaded archive checksum does not match SHA256SUMS or the archive entry is absent from SHA256SUMS.
+    response: Perithek removes temporary files, keeps the current executable untouched, prints a checksum verification error to standard error, and exits non-zero.
+  - id: TRM-CLI-003.E2
+    when: The --version value fails tag syntax validation or starts with a hyphen, or the host-user passes an unsupported flag.
+    response: Perithek prints valid usage to standard error, performs zero network requests, and exits with exit code 2.
+  - id: TRM-CLI-003.E3
+    when: The GitHub Release endpoint is unreachable, returns a non-success HTTP status, or the target executable directory is not writable.
+    response: Perithek removes temporary files, preserves the current executable, prints a sanitized error message to standard error, and exits non-zero.
+links:
+  - type: depends_on
+    target: TRM-CLI-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001

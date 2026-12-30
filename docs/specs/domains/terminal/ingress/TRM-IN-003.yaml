@@ -1,0 +1,15 @@
+id: TRM-IN-003
+kind: cli
+operation: "perithek upgrade [--check] [--version <tag>]"
+actor: host-user
+rules:
+  - TRM-CLI-003
+  - SEC-INP-001
+  - SEC-DSP-001
+  - SEC-AUT-001
+authorization:
+  - SEC-AUT-001
+errors:
+  - TRM-CLI-003.E1
+  - TRM-CLI-003.E2
+  - TRM-CLI-003.E3

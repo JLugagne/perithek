@@ -1,0 +1,7 @@
+version: 1
+docs_dir: docs/project
+default_hash_mode: surface
+max_file_bytes: 1048576
+max_depth: 64
+max_watched_files: 50000
+check_references: true

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Pre-push hook for perithek: keeps bolis topology docs (docs/project/)
+# and tropis specification hygiene synchronized across every sprint.
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+BOLIS_BIN="$(command -v bolis || true)"
+if [[ -z "${BOLIS_BIN}" && -x "${HOME}/.local/bin/bolis" ]]; then
+  BOLIS_BIN="${HOME}/.local/bin/bolis"
+fi
+
+if [[ -z "${BOLIS_BIN}" ]]; then
+  echo "pre-push: ERROR — 'bolis' not found in PATH or \$HOME/.local/bin/bolis." >&2
+  echo "Install bolis or ensure it is in PATH so docs/project/ freshness is verified before push." >&2
+  exit 1
+fi
+
+echo "[pre-push] Running bolis check..."
+if ! "${BOLIS_BIN}" check --format md; then
+  echo "" >&2
+  echo "[pre-push] BLOCKED: docs/project/ is out of sync with code." >&2
+  echo "  Inspect drift: bolis diff <doc> --format md" >&2
+  echo "  Update & stamp: bolis stamp docs/project/*.md" >&2
+  exit 1
+fi
+
+if command -v tropis >/dev/null 2>&1; then
+  echo "[pre-push] Running tropis check && tropis sync --check..."
+  tropis check >/dev/null
+  tropis sync --check >/dev/null
+fi
+
+echo "[pre-push] OK"
