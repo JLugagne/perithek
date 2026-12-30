@@ -1,7 +1,16 @@
 const std = @import("std");
 
 /// @implements(SEC-MEM-001.I3#1e8ef29b)
-pub const build_profile = "ReleaseSafe";
+pub fn isSafeOptimizeMode(mode: std.builtin.OptimizeMode) bool {
+    return mode == .debug or mode == .safe;
+}
+
+comptime {
+    if (!isSafeOptimizeMode(@import("builtin").mode)) {
+        @compileError("SEC-MEM-001.I3 requires a safe build profile (Debug or ReleaseSafe)");
+    }
+}
+
 pub const submission_failed_message = "secret submission failed";
 const redacted_marker = "[REDACTED]";
 
@@ -123,6 +132,9 @@ test "SEC-MEM-001.I1 fixed-capacity buffer zeroes on wipe, reuse and deinit" {
     try std.testing.expectEqualStrings("first-secret", buf.slice());
     try buf.set("second");
     try std.testing.expectEqualStrings("second", buf.slice());
+    for (buf.bytes[6..]) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
+    }
     try std.testing.expect(buf.isWiped() == false);
     buf.wipe();
     try std.testing.expect(buf.isWiped());
@@ -130,7 +142,10 @@ test "SEC-MEM-001.I1 fixed-capacity buffer zeroes on wipe, reuse and deinit" {
     try buf.set("abc");
     buf.deinit();
     try std.testing.expect(buf.isWiped());
+    try buf.set("populated-secret");
+    try std.testing.expect(!buf.isWiped());
     try std.testing.expectError(error.SecretTooLong, buf.set("012345678901234567890123456789012"));
+    try std.testing.expect(buf.isWiped());
 
     const testutil = @import("testutil");
     const Runner = struct {
@@ -180,9 +195,13 @@ test "SEC-MEM-001.I2 secrets are absent from argv, logs and redacted diagnostics
     try testutil.forAll(testutil.default_seed, Runner.check);
 }
 
-test "SEC-MEM-001.I3 production build profile is ReleaseSafe" {
+test "SEC-MEM-001.I3 only Debug and ReleaseSafe optimize modes are allowed" {
     // @test(SEC-MEM-001.I3#1e8ef29b)
-    try std.testing.expectEqualStrings("ReleaseSafe", build_profile);
+    try std.testing.expect(isSafeOptimizeMode(.debug));
+    try std.testing.expect(isSafeOptimizeMode(.safe));
+    try std.testing.expect(!isSafeOptimizeMode(.fast));
+    try std.testing.expect(!isSafeOptimizeMode(.small));
+    try std.testing.expect(isSafeOptimizeMode(@import("builtin").mode));
 }
 
 test "SEC-MEM-001.I4 unit tests use leak-checking testing allocator" {

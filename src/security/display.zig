@@ -36,21 +36,24 @@ fn skipStringBytes(input: []const u8, start: usize) usize {
 fn skipEscape(input: []const u8, start: usize) usize {
     if (start + 1 >= input.len) return input.len;
     const next = input[start + 1];
-    return switch (next) {
-        '[' => skipCsiBytes(input, start + 2),
-        ']' => skipOscBytes(input, start + 2),
-        'P', '_', '^', 'X' => skipStringBytes(input, start + 2),
-        '(', ')', '*', '+', '#', '%' => if (start + 2 < input.len) start + 3 else input.len,
-        else => blk: {
-            if (next >= 0x20 and next <= 0x2F) {
-                var j = start + 1;
-                while (j < input.len and input[j] >= 0x20 and input[j] <= 0x2F) : (j += 1) {}
-                if (j < input.len) j += 1;
-                break :blk j;
-            }
-            break :blk start + 2;
-        },
-    };
+    switch (next) {
+        '[' => return skipCsiBytes(input, start + 2),
+        ']' => return skipOscBytes(input, start + 2),
+        'P', '_', '^', 'X' => return skipStringBytes(input, start + 2),
+        else => {},
+    }
+    // Only consume a final byte in 0x30..0x7E, either directly after ESC or
+    // after zero or more intermediate bytes in 0x20..0x2F. Other bytes (ESC,
+    // C0 controls, DEL, UTF-8 leads) belong to the next token and stay
+    // available for subsequent processing.
+    if (next >= 0x30 and next <= 0x7E) return start + 2;
+    if (next >= 0x20 and next <= 0x2F) {
+        var j = start + 1;
+        while (j < input.len and input[j] >= 0x20 and input[j] <= 0x2F) : (j += 1) {}
+        if (j < input.len and input[j] >= 0x30 and input[j] <= 0x7E) return j + 1;
+        return j;
+    }
+    return start + 1;
 }
 
 fn sanitizeCore(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -82,10 +85,11 @@ fn sanitizeCore(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 const seq_start = i;
                 i += seq_len;
                 if (cp >= 0x80 and cp <= 0x9F) {
-                    if (cp == 0x9B) {
-                        i = skipCsiBytes(input, i);
-                    } else if (cp == 0x9D) {
-                        i = skipOscBytes(input, i);
+                    switch (cp) {
+                        0x90, 0x98, 0x9E, 0x9F => i = skipStringBytes(input, i),
+                        0x9B => i = skipCsiBytes(input, i),
+                        0x9D => i = skipOscBytes(input, i),
+                        else => {},
                     }
                     continue;
                 }
@@ -264,4 +268,137 @@ test "SEC-DSP-001.E1 replaces invalid UTF-8 with U+FFFD after control removal" {
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("ok\u{FFFD}\u{FFFD}(\u{FFFD}\u{FFFD}", out);
     try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+}
+
+test "SEC-DSP-001.I1 strips all 7-bit and 8-bit ANSI sequence families and prefixed ESC bytes" {
+    // @test(SEC-DSP-001.I1#537d2660)
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\x1b\x1b[31mhello", .expected = "hello" },
+        .{ .input = "\x1b\x1b]2;spoof\x07ok", .expected = "ok" },
+        .{ .input = "\x1b\xC2\x9B31mhello", .expected = "hello" },
+        // 7-bit families
+        .{ .input = "a\x1b[31mb", .expected = "ab" },
+        .{ .input = "a\x1b]2;payload\x07b", .expected = "ab" },
+        .{ .input = "a\x1b]2;payload\x1b\\b", .expected = "ab" },
+        .{ .input = "a\x1bPpayload\x1b\\b", .expected = "ab" },
+        .{ .input = "a\x1bXpayload\x1b\\b", .expected = "ab" },
+        .{ .input = "a\x1b^payload\x1b\\b", .expected = "ab" },
+        .{ .input = "a\x1b_payload\x1b\\b", .expected = "ab" },
+        // 8-bit C1 introducers with 7-bit or 8-bit ST
+        .{ .input = "a\xC2\x9B31mb", .expected = "ab" },
+        .{ .input = "a\xC2\x9D2;payload\x07b", .expected = "ab" },
+        .{ .input = "a\xC2\x9D2;payload\xC2\x9Cb", .expected = "ab" },
+        .{ .input = "a\xC2\x90payload\xC2\x9Cb", .expected = "ab" },
+        .{ .input = "a\xC2\x98payload\x1b\\b", .expected = "ab" },
+        .{ .input = "a\xC2\x9Epayload\x1b\\b", .expected = "ab" },
+        .{ .input = "a\xC2\x9Fpayload\xC2\x9Cb", .expected = "ab" },
+        // Double-ESC prefixed variants for each family
+        .{ .input = "\x1b\x1bPpayload\x1b\\ok", .expected = "ok" },
+        .{ .input = "\x1b\x1bXpayload\x1b\\ok", .expected = "ok" },
+        .{ .input = "\x1b\x1b^payload\x1b\\ok", .expected = "ok" },
+        .{ .input = "\x1b\x1b_payload\x1b\\ok", .expected = "ok" },
+        .{ .input = "\x1b\xC2\x902;payload\xC2\x9Cok", .expected = "ok" },
+        // Intermediates followed by a final byte
+        .{ .input = "\x1b(Bok", .expected = "ok" },
+        .{ .input = "\x1b#8ok", .expected = "ok" },
+        .{ .input = "\x1b%Gok", .expected = "ok" },
+    };
+    for (cases) |case| {
+        const ui = try sanitizeUiText(std.testing.allocator, case.input);
+        defer std.testing.allocator.free(ui);
+        try std.testing.expectEqualStrings(case.expected, ui);
+        const title = try sanitizeWindowTitle(std.testing.allocator, case.input);
+        defer std.testing.allocator.free(title);
+        try std.testing.expectEqualStrings(case.expected, title);
+    }
+}
+
+test "SEC-DSP-001.I1 property: ANSI-embedded sentinel payloads are completely stripped" {
+    // @test(SEC-DSP-001.I1#537d2660)
+    const testutil = @import("testutil");
+    const Runner = struct {
+        const Kind = enum { csi, osc, dcs, sos, pm, apc };
+        const prefix = "SAFE-PREFIX:";
+        const suffix = ":SAFE-SUFFIX";
+
+        fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
+            const kinds = [_]Kind{ .csi, .osc, .dcs, .sos, .pm, .apc };
+            const kind = kinds[rng.uintLessThan(usize, kinds.len)];
+            const eight_bit = rng.boolean();
+            const extra_esc = rng.boolean();
+
+            var seq: std.ArrayList(u8) = .empty;
+            defer seq.deinit(allocator);
+            if (extra_esc) try seq.append(allocator, 0x1B);
+            if (eight_bit) {
+                const c1: u8 = switch (kind) {
+                    .csi => 0x9B,
+                    .osc => 0x9D,
+                    .dcs => 0x90,
+                    .sos => 0x98,
+                    .pm => 0x9E,
+                    .apc => 0x9F,
+                };
+                try seq.appendSlice(allocator, &.{ 0xC2, c1 });
+            } else {
+                try seq.append(allocator, 0x1B);
+                try seq.append(allocator, switch (kind) {
+                    .csi => '[',
+                    .osc => ']',
+                    .dcs => 'P',
+                    .sos => 'X',
+                    .pm => '^',
+                    .apc => '_',
+                });
+            }
+
+            const sentinel_len = rng.intRangeAtMost(usize, 8, 16);
+            const sentinel_start = seq.items.len;
+            if (kind == .csi) {
+                // CSI parameter bytes 0x30..0x3F keep the sentinel inside the sequence.
+                for (0..sentinel_len) |_| {
+                    const params = "0123456789;";
+                    try seq.append(allocator, params[rng.uintLessThan(usize, params.len)]);
+                }
+            } else {
+                for (0..sentinel_len) |_| {
+                    try seq.append(allocator, rng.intRangeAtMost(u8, 'a', 'z'));
+                }
+            }
+            const sentinel_end = seq.items.len;
+
+            if (kind == .csi) {
+                const finals = "mHJK";
+                try seq.append(allocator, finals[rng.uintLessThan(usize, finals.len)]);
+            } else if (kind == .osc) {
+                switch (rng.uintLessThan(u8, 3)) {
+                    0 => try seq.append(allocator, 0x07),
+                    1 => try seq.appendSlice(allocator, "\x1b\\"),
+                    else => try seq.appendSlice(allocator, "\xC2\x9C"),
+                }
+            } else {
+                if (rng.boolean()) {
+                    try seq.appendSlice(allocator, "\x1b\\");
+                } else {
+                    try seq.appendSlice(allocator, "\xC2\x9C");
+                }
+            }
+
+            const sentinel = seq.items[sentinel_start..sentinel_end];
+            const input = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, seq.items, suffix });
+            defer allocator.free(input);
+
+            const expected = prefix ++ suffix;
+            const ui = try sanitizeUiText(allocator, input);
+            defer allocator.free(ui);
+            try std.testing.expectEqualStrings(expected, ui);
+            try std.testing.expect(std.mem.indexOf(u8, ui, sentinel) == null);
+
+            const title = try sanitizeWindowTitle(allocator, input);
+            defer allocator.free(title);
+            try std.testing.expectEqualStrings(expected, title);
+            try std.testing.expect(std.mem.indexOf(u8, title, sentinel) == null);
+        }
+    };
+    try testutil.forAll(testutil.default_seed, Runner.check);
 }
