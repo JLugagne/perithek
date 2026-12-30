@@ -1,59 +1,37 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const focus = @import("focus.zig");
+const tokens = @import("tokens.zig");
 
 /// Minimum host terminal columns before size guard pauses PTY draws (`TRM-RND-001.E1`).
 pub const min_cols: u16 = 10;
 /// Minimum host terminal rows before size guard pauses PTY draws (`TRM-RND-001.E1`).
 pub const min_rows: u16 = 2;
 
-/// 24-bit truecolor RGB token.
-pub const Rgb = struct {
-    r: u8,
-    g: u8,
-    b: u8,
-
-    pub fn fromHex(hex: u24) Rgb {
-        return .{
-            .r = @intCast((hex >> 16) & 0xff),
-            .g = @intCast((hex >> 8) & 0xff),
-            .b = @intCast(hex & 0xff),
-        };
-    }
-
-    pub fn toVaxis(self: Rgb) vaxis.Color {
-        return .{ .rgb = .{ self.r, self.g, self.b } };
-    }
-
-    /// Exact channel equality.
-    pub fn eql(self: Rgb, other: Rgb) bool {
-        return self.r == other.r and self.g == other.g and self.b == other.b;
-    }
-};
-
-// Palette tokens from layout-and-tokens.md §4:
+/// 24-bit truecolor RGB token (shared palette from tokens.zig).
+pub const Rgb = tokens.Rgb;
 /// MENU accent / top border (`#facc15`).
-pub const menu_border_color = Rgb.fromHex(0xfacc15);
+pub const menu_border_color = tokens.menu_border_color;
 /// MENU dock background (`#191d2b`).
-pub const menu_bg_color = Rgb.fromHex(0x191d2b);
+pub const menu_bg_color = tokens.menu_bg_color;
 /// MENU badge chip background (`#facc15`).
-pub const menu_badge_bg = Rgb.fromHex(0xfacc15);
+pub const menu_badge_bg = tokens.menu_badge_bg;
 /// MENU badge chip foreground (`#1f1603`).
-pub const menu_badge_fg = Rgb.fromHex(0x1f1603);
+pub const menu_badge_fg = tokens.menu_badge_fg;
 /// Primary text (`#e4e8f5`).
-pub const text_primary = Rgb.fromHex(0xe4e8f5);
+pub const text_primary = tokens.text_primary;
 /// Secondary text (`#8892b0`).
-pub const text_secondary = Rgb.fromHex(0x8892b0);
+pub const text_secondary = tokens.text_secondary;
 /// Approvals / warning accent (`#fbbf24`).
-pub const warning_color = Rgb.fromHex(0xfbbf24);
+pub const warning_color = tokens.warning_color;
 /// Blocked / destructive / offline accent (`#f87171`).
-pub const danger_color = Rgb.fromHex(0xf87171);
+pub const danger_color = tokens.danger_color;
 /// Success / RW accent (`#4ade80`).
-pub const success_color = Rgb.fromHex(0x4ade80);
+pub const success_color = tokens.success_color;
 /// Standard modal dialog border (`#22d3ee`).
-pub const dialog_border_color = Rgb.fromHex(0x22d3ee);
+pub const dialog_border_color = tokens.dialog_border_color;
 /// Standard modal dialog background (`#151925`).
-pub const dialog_bg_color = Rgb.fromHex(0x151925);
+pub const dialog_bg_color = tokens.dialog_bg_color;
 
 /// Single ASCII cell with truecolor foreground, background and bold attribute.
 pub const Cell = struct {

@@ -1073,6 +1073,32 @@ pub const ConfigLoader = *const fn (
     env: config.config.Env,
 ) config.config.Error!config.HostConfig;
 
+/// Request passed to an interactive session runner implementation (`tui.session`).
+pub const SessionRequest = struct {
+    io: std.Io,
+    streams: Streams,
+    command: RunCommand,
+    plan: *const LaunchPlan,
+    host_config: *const config.HostConfig,
+    workdir_basename: []const u8,
+    vm_shell: []const u8,
+    backend: sandbox.backend.SbxBackend,
+    spawner: manager.Spawner,
+    env_map: ?*std.process.Environ.Map = null,
+    loop_budget: ?usize = null,
+    poll_timeout_ms: i32 = 20,
+};
+
+/// Runtime vtable hook allowing the composition root to inject the full TUI session.
+pub const SessionRunner = struct {
+    ctx: ?*anyopaque = null,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        run: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request: SessionRequest) u8,
+    };
+};
+
 /// Runtime dependencies and I/O configuration for `runCli`.
 pub const RunContext = struct {
     io: std.Io,
@@ -1089,6 +1115,7 @@ pub const RunContext = struct {
     workdir_basename_override: ?[]const u8 = null,
     loop_budget: ?usize = null,
     poll_timeout_ms: i32 = 20,
+    session_runner: ?SessionRunner = null,
 };
 
 const TermDims = struct { rows: u16, cols: u16 };
@@ -1343,15 +1370,31 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
             };
             defer plan.deinit(allocator);
 
+            if (ctx.session_runner) |runner| {
+                return runner.vtable.run(runner.ctx, allocator, .{
+                    .io = ctx.io,
+                    .streams = ctx.streams,
+                    .command = command,
+                    .plan = &plan,
+                    .host_config = &cfg,
+                    .workdir_basename = workdir_basename,
+                    .vm_shell = cfg.vm_shell,
+                    .backend = backend,
+                    .spawner = ctx.spawner,
+                    .env_map = ctx.env_map,
+                    .loop_budget = ctx.loop_budget,
+                    .poll_timeout_ms = ctx.poll_timeout_ms,
+                });
+            }
             return runAgentSession(allocator, ctx, command, &plan, workdir_basename, cfg.vm_shell);
         },
     }
 }
 
-/// Process entry adapter used by `src/main.zig`.
+/// Process entry adapter used by `src/main.zig` with an optional TUI session runner hook.
 /// @implements(TRM-IN-001#f0625cb9)
 /// @implements(TRM-IN-002#9157cd1b)
-pub fn runFromInit(init: std.process.Init, version: []const u8) u8 {
+pub fn runFromInitWithRunner(init: std.process.Init, version: []const u8, session_runner: ?SessionRunner) u8 {
     const arena = init.arena.allocator();
     const raw_args = std.process.Args.toSlice(init.minimal.args, arena) catch return 1;
     const args = arena.alloc([]const u8, raw_args.len) catch return 1;
@@ -1364,7 +1407,15 @@ pub fn runFromInit(init: std.process.Init, version: []const u8) u8 {
         },
         .version = version,
         .env_map = init.environ_map,
+        .session_runner = session_runner,
     }, args);
+}
+
+/// Process entry adapter used by `src/main.zig`.
+/// @implements(TRM-IN-001#f0625cb9)
+/// @implements(TRM-IN-002#9157cd1b)
+pub fn runFromInit(init: std.process.Init, version: []const u8) u8 {
+    return runFromInitWithRunner(init, version, null);
 }
 
 // ---------------------------------------------------------------------------

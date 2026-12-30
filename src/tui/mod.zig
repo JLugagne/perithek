@@ -7,14 +7,29 @@ pub const terminal = @import("terminal");
 /// TUI domain module (TUI-NAV-001, TUI-NAV-002, TUI-BAR-001, TUI-OSC-001).
 pub const domain_name = "tui";
 
+/// Unified truecolor palette tokens (layout-and-tokens.md §4).
+pub const tokens = @import("tokens.zig");
+/// Focus state machine, menu dock, and input router.
 pub const focus = @import("focus.zig");
+/// Host action menu dock and chrome layout.
 pub const menu = @import("menu.zig");
+/// Host-terminal input ingress router.
 pub const router = @import("router.zig");
+/// Bottom status bar renderer.
+pub const status_bar = @import("status_bar.zig");
+/// OSC 2 window title and optional BEL controller.
+pub const osc2 = @import("osc2.zig");
+/// Live interactive TUI session loop.
+pub const session = @import("session.zig");
 
 test {
+    _ = tokens;
     _ = focus;
     _ = menu;
     _ = router;
+    _ = status_bar;
+    _ = osc2;
+    _ = session;
 }
 
 test "tui: module bootstrap smoke test" {
