@@ -45,6 +45,21 @@ pub fn build(b: *std.Build) void {
     testutil_mod.addOptions("test_options", test_options);
 
     // -------------------------------------------------------------------------
+    // External pinned Zig dependencies (TDR-0001: libghostty-vt & libvaxis)
+    // -------------------------------------------------------------------------
+    const ghostty_dep = b.dependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const ghostty_vt_mod = ghostty_dep.module("ghostty-vt");
+
+    const vaxis_dep = b.dependency("vaxis", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const vaxis_mod = vaxis_dep.module("vaxis");
+
+    // -------------------------------------------------------------------------
     // Domain modules (Zig enforces acyclic hexagonal boundaries at compile time)
     // -------------------------------------------------------------------------
     const security_mod = b.createModule(.{
@@ -81,6 +96,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "security", .module = security_mod },
             .{ .name = "config", .module = config_mod },
             .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "ghostty-vt", .module = ghostty_vt_mod },
+            .{ .name = "vaxis", .module = vaxis_mod },
         },
     });
 
@@ -93,6 +110,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "config", .module = config_mod },
             .{ .name = "sandbox", .module = sandbox_mod },
             .{ .name = "terminal", .module = terminal_mod },
+            .{ .name = "vaxis", .module = vaxis_mod },
         },
     });
 
@@ -175,11 +193,22 @@ pub fn build(b: *std.Build) void {
             "TDR-0004 / SEC-MEM-001 forbids ReleaseFast (.fast) and ReleaseSmall (.small); use ReleaseSafe (.safe)",
         ).step);
     } else {
+        const rel_ghostty_dep = b.dependency("ghostty", .{
+            .target = target,
+            .optimize = .safe,
+        });
+        const rel_ghostty_vt = rel_ghostty_dep.module("ghostty-vt");
+        const rel_vaxis_dep = b.dependency("vaxis", .{
+            .target = target,
+            .optimize = .safe,
+        });
+        const rel_vaxis = rel_vaxis_dep.module("vaxis");
+
         const rel_security = b.createModule(.{ .root_source_file = b.path("src/security/mod.zig"), .target = target, .optimize = .safe });
         const rel_config = b.createModule(.{ .root_source_file = b.path("src/config/mod.zig"), .target = target, .optimize = .safe, .imports = &.{.{ .name = "security", .module = rel_security }} });
         const rel_sandbox = b.createModule(.{ .root_source_file = b.path("src/sandbox/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config } } });
-        const rel_terminal = b.createModule(.{ .root_source_file = b.path("src/terminal/mod.zig"), .target = target, .optimize = .safe, .link_libc = true, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox } } });
-        const rel_tui = b.createModule(.{ .root_source_file = b.path("src/tui/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal } } });
+        const rel_terminal = b.createModule(.{ .root_source_file = b.path("src/terminal/mod.zig"), .target = target, .optimize = .safe, .link_libc = true, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "ghostty-vt", .module = rel_ghostty_vt }, .{ .name = "vaxis", .module = rel_vaxis } } });
+        const rel_tui = b.createModule(.{ .root_source_file = b.path("src/tui/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_folders = b.createModule(.{ .root_source_file = b.path("src/folders/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "terminal", .module = rel_terminal }, .{ .name = "tui", .module = rel_tui } } });
         const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui } } });
         const rel_secrets = b.createModule(.{ .root_source_file = b.path("src/secrets/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "folders", .module = rel_folders }, .{ .name = "tui", .module = rel_tui } } });
@@ -287,6 +316,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "security", .module = security_mod },
                 .{ .name = "config", .module = config_mod },
                 .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "ghostty-vt", .module = ghostty_vt_mod },
+                .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
             },
         },
@@ -299,6 +330,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "config", .module = config_mod },
                 .{ .name = "sandbox", .module = sandbox_mod },
                 .{ .name = "terminal", .module = terminal_mod },
+                .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
             },
         },

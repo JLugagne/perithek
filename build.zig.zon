@@ -6,9 +6,14 @@
     .fingerprint = 0xa2471e2c5d3efb8d,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // Pinned in S-02/SL-02 via `scripts/zig-run.sh fetch --save ...` (TDR-0001):
-        //   - libghostty-vt (headless VT emulation)
-        //   - libvaxis (host TUI display & input)
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/refs/tags/vt-1.1.0.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC9VIsAXr_WTePhvqdPvkznxtDut6pE0flQdofJ-u",
+        },
+        .vaxis = .{
+            .url = "https://github.com/rockorager/libvaxis/archive/refs/tags/v0.6.0.tar.gz",
+            .hash = "vaxis-0.6.0-BWNV_HeFFwB50aGtOrfZCbolmzma5iEFHNtPMm7DGxi5",
+        },
         // Pinned in S-04/SL-01 via `scripts/zig-run.sh fetch --save ...` (TDR-0003):
         //   - YAML parser/serializer for ./sbxenv.yaml round-trips
     },
