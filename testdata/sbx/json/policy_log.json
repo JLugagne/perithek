@@ -1,0 +1,34 @@
+{
+  "sandbox": "claude-demo",
+  "allowed": [
+    {
+      "host": "api.example.com",
+      "protocol": "tcp",
+      "port": 443,
+      "rule": "allow api.example.com",
+      "proxy": "mitm",
+      "count": 12,
+      "timestamp": "2026-12-29T10:00:00Z"
+    }
+  ],
+  "blocked": [
+    {
+      "host": "registry.npmjs.org",
+      "protocol": "tcp",
+      "port": 443,
+      "rule": "default deny",
+      "proxy": "connect",
+      "count": 3,
+      "timestamp": "2026-12-29T10:00:05Z"
+    },
+    {
+      "host": "ads.example.com",
+      "protocol": "udp",
+      "port": 53,
+      "rule": "deny ads.example.com",
+      "proxy": "dns",
+      "count": 1,
+      "timestamp": "2026-12-29T10:00:09Z"
+    }
+  ]
+}

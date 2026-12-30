@@ -1,0 +1,26 @@
+{
+  "sandbox": "claude-demo",
+  "policies": [
+    {
+      "policy": "local",
+      "policyId": "local",
+      "ruleId": "rule-42",
+      "type": "network",
+      "decision": "deny",
+      "resource": "api.example.com",
+      "source": "local",
+      "scope": "sandbox",
+      "sandbox": "claude-demo",
+      "protocol": "tcp"
+    },
+    {
+      "policy": "default",
+      "policyId": "default",
+      "type": "network",
+      "decision": "allow",
+      "resource": "**.example.com",
+      "source": "default",
+      "scope": "global"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+[
+  {
+    "name": "claude-demo",
+    "agent": "claude",
+    "status": "running",
+    "workspace": "/work/demo",
+    "ports": ["8080:80"]
+  },
+  {
+    "name": "opencode-api-dev",
+    "agent": "opencode",
+    "status": "stopped",
+    "workspace": "/work/api",
+    "ports": []
+  }
+]

@@ -1,0 +1,8 @@
+name: claude-demo
+agent: claude
+secrets:
+  anthropic:
+    command: /usr/bin/op read op://Private/Anthropic/api-key
+    refresh: 30m
+  github:
+    command: /usr/bin/gh auth token
