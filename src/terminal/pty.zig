@@ -230,6 +230,7 @@ pub const PtyHandle = struct {
     vt_state: *vt.VtState,
     output: OutputQueue = .{},
     closed: bool = false,
+    reply_lock: SpinLock = .{},
     reply_buf: [1024]u8 = undefined,
     reply_len: usize = 0,
     vt_error: ?vt.Error = null,
@@ -606,6 +607,8 @@ pub const PtyHandle = struct {
     pub fn resetVt(self: *PtyHandle) void {
         self.legacy_vt.reset();
         self.vt_state.reset();
+        self.reply_lock.acquire();
+        defer self.reply_lock.release();
         self.reply_len = 0;
         self.vt_error = null;
     }
@@ -613,6 +616,8 @@ pub const PtyHandle = struct {
     pub fn pushOutput(self: *PtyHandle, bytes: []const u8) void {
         self.legacy_vt.feed(bytes);
         self.vt_state.feed(bytes) catch |err| {
+            self.reply_lock.acquire();
+            defer self.reply_lock.release();
             self.vt_error = err;
         };
         self.output.pushSlice(bytes);
@@ -622,15 +627,26 @@ pub const PtyHandle = struct {
         return self.vt_state;
     }
 
-    pub fn replyBytes(self: *const PtyHandle) []const u8 {
-        return self.reply_buf[0..self.reply_len];
+    /// Copy buffered VT replies into `dest` under the reply lock.
+    pub fn copyReplies(self: *const PtyHandle, dest: []u8) []const u8 {
+        const lock = @constCast(&self.reply_lock);
+        lock.acquire();
+        defer lock.release();
+        const n = @min(dest.len, self.reply_len);
+        @memcpy(dest[0..n], self.reply_buf[0..n]);
+        return dest[0..n];
     }
 
     pub fn clearReplies(self: *PtyHandle) void {
+        self.reply_lock.acquire();
+        defer self.reply_lock.release();
         self.reply_len = 0;
     }
 
     pub fn lastVtError(self: *const PtyHandle) ?vt.Error {
+        const lock = @constCast(&self.reply_lock);
+        lock.acquire();
+        defer lock.release();
         return self.vt_error;
     }
 
@@ -648,7 +664,7 @@ pub const PtyHandle = struct {
     /// Snap the local scrollback viewport back to the active area on input.
     /// @implements(TRM-RND-001.I4#e092c347)
     pub fn snapScrollOnInput(self: *PtyHandle) void {
-        if (self.vt_state.isScrolledBack()) self.vt_state.scrollToBottom();
+        self.vt_state.snapScrollOnInput();
     }
 
     pub fn screen(self: *PtyHandle, dest: []u8) []const u8 {
@@ -715,10 +731,12 @@ pub const PtyHandle = struct {
 /// @implements(TRM-RND-001.I6#04709488)
 fn replySink(ctx: ?*anyopaque, bytes: []const u8) void {
     const handle: *PtyHandle = @ptrCast(@alignCast(ctx.?));
+    handle.reply_lock.acquire();
     const remaining = handle.reply_buf.len - handle.reply_len;
     const n = @min(remaining, bytes.len);
     @memcpy(handle.reply_buf[handle.reply_len..][0..n], bytes[0..n]);
     handle.reply_len += n;
+    handle.reply_lock.release();
     switch (handle.impl) {
         .posix => |*real| {
             if (handle.closed or real.master_fd < 0) return;
@@ -1228,29 +1246,159 @@ fn expectFdCloexec(fd: c_int) !void {
     try std.testing.expect((flags & std.c.FD_CLOEXEC) != 0);
 }
 
-test "TRM-RND-001.I6 VT replies are written back to the source PTY master fd" {
+test "TRM-RND-001.I6 VT replies round-trip to a real child DSR query over PTY" {
     // @test(TRM-RND-001.I6#04709488)
     const allocator = std.testing.allocator;
-    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{"/bin/cat"} });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/usr/bin/perl
+        \\use strict;
+        \\use warnings;
+        \\use POSIX ();
+        \\$| = 1;
+        \\my $t = POSIX::Termios->new();
+        \\$t->getattr(0);
+        \\$t->setlflag($t->getlflag() & ~(POSIX::ICANON() | POSIX::ECHO() | POSIX::ISIG() | POSIX::IEXTEN()));
+        \\$t->setiflag($t->getiflag() & ~(POSIX::ICRNL() | POSIX::IXON()));
+        \\$t->setoflag($t->getoflag() & ~POSIX::OPOST());
+        \\$t->setcc(POSIX::VMIN(), 1);
+        \\$t->setcc(POSIX::VTIME(), 0);
+        \\$t->setattr(0, POSIX::TCSANOW());
+        \\print "\x1b[6n";
+        \\my $buf = "";
+        \\while (length($buf) < 6) {
+        \\    my $c = "";
+        \\    my $n = sysread(STDIN, $c, 1);
+        \\    exit 2 if !defined($n) || $n == 0;
+        \\    $buf .= $c;
+        \\}
+        \\if ($buf eq "\x1b[1;1R") {
+        \\    print "DSR-CONFIRMED";
+        \\} else {
+        \\    print "DSR-BAD:";
+        \\    for my $b (split //, $buf) { printf "%02x", ord($b); }
+        \\}
+        \\exit 0;
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dsr_child.pl", .data = script });
+    try tmp.dir.setFilePermissions(
+        std.testing.io,
+        "dsr_child.pl",
+        std.Io.File.Permissions.fromMode(0o755),
+        .{ .follow_symlinks = true },
+    );
+    const script_path = try std.fmt.allocPrint(allocator, "{s}/{s}/dsr_child.pl", .{
+        std.testing.TmpDir.parent_dir_path,
+        tmp.sub_path[0..],
+    });
+    defer allocator.free(script_path);
+
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{script_path} });
     defer handle.deinit();
 
-    handle.pushOutput("\x1b[6n");
-    try std.testing.expect(std.mem.indexOf(u8, handle.replyBytes(), "\x1b[1;1R") != null);
-    // Complete the canonical-mode line so /bin/cat reads and echoes the reply.
-    try handle.write("\n");
+    try waitForScreen(handle, "DSR-CONFIRMED", 3000);
+    var reply_buf: [128]u8 = undefined;
+    const replies = handle.copyReplies(&reply_buf);
+    try std.testing.expect(std.mem.indexOf(u8, replies, "\x1b[1;1R") != null);
+    const info = try waitForExit(handle, 3000);
+    try std.testing.expectEqual(@as(u8, 0), info.code);
+}
+
+test "TRM-RND-001.I6 concurrent reader and UI render query resize stress" {
+    // @test(TRM-RND-001.I6#04709488)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/usr/bin/perl
+        \\use strict;
+        \\use warnings;
+        \\use POSIX ();
+        \\$| = 1;
+        \\my $t = POSIX::Termios->new();
+        \\$t->getattr(0);
+        \\$t->setlflag($t->getlflag() & ~(POSIX::ICANON() | POSIX::ECHO() | POSIX::ISIG() | POSIX::IEXTEN()));
+        \\$t->setiflag($t->getiflag() & ~(POSIX::ICRNL() | POSIX::IXON()));
+        \\$t->setoflag($t->getoflag() & ~POSIX::OPOST());
+        \\$t->setattr(0, POSIX::TCSANOW());
+        \\for my $i (1..200) {
+        \\    print "\x1b[38;2;1;2;3mS$i \x1b[6nX\r\n";
+        \\    select(undef, undef, undef, 0.002);
+        \\}
+        \\exit 0;
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "stress_child.pl", .data = script });
+    try tmp.dir.setFilePermissions(
+        std.testing.io,
+        "stress_child.pl",
+        std.Io.File.Permissions.fromMode(0o755),
+        .{ .follow_symlinks = true },
+    );
+    const script_path = try std.fmt.allocPrint(allocator, "{s}/{s}/stress_child.pl", .{
+        std.testing.TmpDir.parent_dir_path,
+        tmp.sub_path[0..],
+    });
+    defer allocator.free(script_path);
+
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{script_path} });
+    defer handle.deinit();
+    const state = handle.pointer();
+
+    var index: usize = 0;
+    while (index < 120) : (index += 1) {
+        state.lock();
+        _ = state.synchronizedOutputHeldLocked();
+        try state.updateRenderLocked();
+        _ = state.renderStateLocked().cols;
+        state.unlock();
+
+        _ = state.cols();
+        _ = state.rows();
+        _ = state.bracketedPasteEnabled();
+        _ = state.mouseReportingEnabled();
+        _ = state.synchronizedOutputHeld();
+        _ = state.isScrolledBack();
+
+        var reply_buf: [256]u8 = undefined;
+        const replies = handle.copyReplies(&reply_buf);
+        if (replies.len > 0) handle.clearReplies();
+
+        if (index % 3 == 0) {
+            const text = try state.rowText(allocator, 0);
+            allocator.free(text);
+            const paste = try state.encodePaste(allocator, "abc\ndef");
+            allocator.free(paste);
+            const mouse = try state.encodeMouse(allocator, .{
+                .col = 1,
+                .row = 1,
+                .button = .left,
+                .action = .press,
+            });
+            allocator.free(mouse);
+        }
+        if (index % 5 == 0) {
+            const wide = (index / 5) % 2 == 0;
+            try handle.resize(if (wide) 30 else 24, if (wide) 100 else 80);
+        }
+        sleepMs(1);
+    }
 
     var screen_buf: [2048]u8 = undefined;
     var elapsed: u64 = 0;
-    var echoed = false;
-    while (elapsed < 3000) : (elapsed += 10) {
-        const snap = handle.screen(&screen_buf);
-        if (std.mem.indexOf(u8, snap, "\x1b[1;1R") != null) {
-            echoed = true;
+    var saw_output = false;
+    while (elapsed < 2000) : (elapsed += 10) {
+        if (std.mem.indexOf(u8, handle.screenTail(&screen_buf), "X") != null) {
+            saw_output = true;
             break;
         }
         sleepMs(10);
     }
-    try std.testing.expect(echoed);
+    try std.testing.expect(saw_output);
+    const info = try waitForExit(handle, 3000);
+    try std.testing.expectEqual(@as(u8, 0), info.code);
 }
 
 test "TRM-PTY-001.I4 resetVt clears ghostty state cleanly without leaks" {

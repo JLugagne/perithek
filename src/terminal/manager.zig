@@ -231,7 +231,9 @@ pub const Manager = struct {
     /// @implements(TRM-RND-001.I4#e092c347)
     pub fn sendPaste(self: *Manager, bytes: []const u8) Error!void {
         const handle = self.activeHandle() orelse return error.NoActivePty;
+        handle.snapScrollOnInput();
         try handle.writePaste(bytes);
+        if (self.focus == .vm) self.vm_input_received = true;
     }
 
     /// Route a viewport mouse event: VT mouse mode forwards to the active
@@ -1596,6 +1598,11 @@ test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isola
             "\x1b[200~paste-me\nline2\x1b[201~",
             handle.lastWritten(&buf),
         );
+        if (focus_index == 1) {
+            try std.testing.expect(manager.vm_input_received);
+        } else {
+            try std.testing.expect(!manager.vm_input_received);
+        }
 
         handle.pushOutput("\x1b[?1000h\x1b[?1006h");
         const before_mouse = handle.writeCount();
@@ -1640,11 +1647,15 @@ test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isola
         try std.testing.expect(!manager.handleScrollShortcut(.page_up, true));
         handle.pushOutput("\x1b[?1000l");
 
-        handle.pointer().scrollPage(true);
+        try std.testing.expect(manager.handleScrollShortcut(.page_up, true));
         try std.testing.expect(handle.pointer().isScrolledBack());
         const before_key = handle.writeCount();
         try manager.sendInput("k");
         try std.testing.expectEqual(before_key + 1, handle.writeCount());
+        try std.testing.expect(!handle.pointer().isScrolledBack());
+        try std.testing.expect(manager.handleScrollShortcut(.page_up, true));
+        try std.testing.expect(handle.pointer().isScrolledBack());
+        try manager.sendPaste("p");
         try std.testing.expect(!handle.pointer().isScrolledBack());
         handle.pushOutput("\x1b[?2004l");
     }

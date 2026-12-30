@@ -117,12 +117,14 @@ pub const Viewport = struct {
             self.paused_draws += 1;
             return;
         }
-        if (state.synchronizedOutputHeld()) {
+        state.lock();
+        defer state.unlock();
+        if (state.synchronizedOutputHeldLocked()) {
             self.frames_deferred += 1;
             return;
         }
-        try state.updateRender();
-        try self.drawRenderState(win, state);
+        try state.updateRenderLocked();
+        try self.drawRenderState(win, state.renderStateLocked());
         self.frames_drawn += 1;
     }
 
@@ -133,12 +135,15 @@ pub const Viewport = struct {
             self.drawNotice(win);
             return;
         }
-        if (state.synchronizedOutputHeld()) {
+        state.lock();
+        defer state.unlock();
+        if (state.synchronizedOutputHeldLocked()) {
             self.frames_deferred += 1;
+            try self.drawRenderState(win, state.renderStateLocked());
             return;
         }
-        try state.updateRender();
-        try self.drawRenderState(win, state);
+        try state.updateRenderLocked();
+        try self.drawRenderState(win, state.renderStateLocked());
     }
 
     fn rebuildScreen(self: *Viewport) Error!void {
@@ -171,11 +176,10 @@ pub const Viewport = struct {
         }
     }
 
-    fn drawRenderState(self: *Viewport, win: vaxis.Window, state: *vt.VtState) Error!void {
+    fn drawRenderState(self: *Viewport, win: vaxis.Window, rs: *const ghostty.RenderState) Error!void {
         _ = self.arena.reset(.retain_capacity);
         win.clear();
 
-        const rs = state.renderState();
         const rows_slice = rs.row_data.slice();
         const cells_lists = rows_slice.items(.cells);
         const range = rs.rowDataRange();
@@ -193,7 +197,7 @@ pub const Viewport = struct {
 
             for (raws, styles, graphemes, 0..) |raw, style, grapheme, x| {
                 if (x >= win.width) break;
-                if (raw.wide == .spacer_tail or raw.wide == .spacer_head) continue;
+                if (raw.wide == .spacer_tail) continue;
 
                 const text = try self.cellText(raw, grapheme);
                 const vx_style = try self.convertStyle(raw, style, rs);
@@ -207,14 +211,13 @@ pub const Viewport = struct {
 
         const cursor = rs.cursor;
         win.setCursorShape(cursorShape(cursor.visual_style, cursor.blinking));
+        win.hideCursor();
         if (cursor.visible) {
             if (cursor.viewport) |vp| {
-                win.showCursor(@intCast(vp.x), @intCast(vp.y));
-            } else {
-                win.hideCursor();
+                if (vp.x < win.width and vp.y < win.height) {
+                    win.showCursor(@intCast(vp.x), @intCast(vp.y));
+                }
             }
-        } else {
-            win.hideCursor();
         }
 
         const fg = rs.colors.foreground;
@@ -227,8 +230,11 @@ pub const Viewport = struct {
 
     fn cellText(self: *Viewport, raw: ghostty.Cell, grapheme: []const u21) Error![]const u8 {
         if (raw.hasGrapheme() and grapheme.len > 0) {
-            const buf = try self.arena.allocator().alloc(u8, grapheme.len * 4);
+            const buf = try self.arena.allocator().alloc(u8, (grapheme.len + 1) * 4);
             var len: usize = 0;
+            if (std.unicode.utf8Encode(raw.codepoint(), buf)) |base_len| {
+                len = base_len;
+            } else |_| {}
             for (grapheme) |cp| {
                 var encoded: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(cp, &encoded) catch continue;
@@ -449,9 +455,8 @@ test "TRM-RND-001.S2 truecolor frame renders coherently through libvaxis" {
     defer state.deinit();
     try state.feed(
         "\x1b[?2026h\x1b[2J\x1b[H\x1b[38;2;12;34;56;48;2;200;100;50mRGB" ++
-            "\x1b[?2026h",
+            "\x1b[?2026l",
     );
-    try state.feed("\x1b[?2026l");
 
     var vp = try Viewport.init(allocator, 80, 25);
     defer vp.deinit();
@@ -492,6 +497,112 @@ test "TRM-RND-001.S2 truecolor frame renders coherently through libvaxis" {
     try std.testing.expect(sync_start < rgb_fg);
     try std.testing.expect(rgb_fg < rgb_bg);
     try std.testing.expect(rgb_bg < sync_end);
+}
+
+test "TRM-RND-001.I3 multi-codepoint graphemes preserve base codepoint in order" {
+    // @test(TRM-RND-001.I3#f7d7f045)
+    const allocator = std.testing.allocator;
+    var state = try vt.VtState.init(allocator, 20, 4);
+    defer state.deinit();
+    try state.feed("e\u{0301}X\r\n\u{26A0}\u{FE0F}Y");
+
+    var vp = try Viewport.init(allocator, 20, 5);
+    defer vp.deinit();
+    try vp.draw(state);
+
+    const e_acute = vp.screen.?.readCell(0, 0).?;
+    try std.testing.expectEqualStrings("e\u{0301}", e_acute.char.grapheme);
+    const x_cell = vp.screen.?.readCell(1, 0).?;
+    try std.testing.expectEqualStrings("X", x_cell.char.grapheme);
+
+    const warn = vp.screen.?.readCell(0, 1).?;
+    try std.testing.expectEqualStrings("\u{26A0}\u{FE0F}", warn.char.grapheme);
+    var found_y = false;
+    for (1..4) |col| {
+        if (vp.screen.?.readCell(@intCast(col), 1)) |cell| {
+            if (std.mem.eql(u8, cell.char.grapheme, "Y")) found_y = true;
+        }
+    }
+    try std.testing.expect(found_y);
+
+    const row0 = try state.rowText(allocator, 0);
+    defer allocator.free(row0);
+    try std.testing.expectEqualStrings("e\u{0301}X", row0);
+    const row1 = try state.rowText(allocator, 1);
+    defer allocator.free(row1);
+    try std.testing.expectEqualStrings("\u{26A0}\u{FE0F}Y", row1);
+}
+
+test "TRM-RND-001.I3 dim, strikethrough and background-only cells transfer to vaxis" {
+    // @test(TRM-RND-001.I3#f7d7f045)
+    const allocator = std.testing.allocator;
+    var state = try vt.VtState.init(allocator, 20, 4);
+    defer state.deinit();
+    try state.feed("\x1b[2mD\x1b[0;9mS\x1b[0;48;2;10;20;30m \x1b[0m");
+
+    var vp = try Viewport.init(allocator, 20, 5);
+    defer vp.deinit();
+    try vp.draw(state);
+
+    const dim_cell = vp.screen.?.readCell(0, 0).?;
+    try std.testing.expectEqualStrings("D", dim_cell.char.grapheme);
+    try std.testing.expect(dim_cell.style.dim);
+
+    const strike_cell = vp.screen.?.readCell(1, 0).?;
+    try std.testing.expectEqualStrings("S", strike_cell.char.grapheme);
+    try std.testing.expect(strike_cell.style.strikethrough);
+
+    const bg_cell = vp.screen.?.readCell(2, 0).?;
+    try std.testing.expectEqualStrings(" ", bg_cell.char.grapheme);
+    try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 10, 20, 30 } }, bg_cell.style.bg);
+}
+
+test "TRM-RND-001.I5 drawIntoWindow redraws cached pre-hold frame while held" {
+    // @test(TRM-RND-001.I5#14897ac3)
+    const allocator = std.testing.allocator;
+    var state = try vt.VtState.init(allocator, 20, 4);
+    defer state.deinit();
+    try state.feed("PRE");
+
+    var vp = try Viewport.init(allocator, 20, 5);
+    defer vp.deinit();
+
+    var screen = try vaxis.Screen.init(allocator, .{
+        .rows = 4,
+        .cols = 20,
+        .x_pixel = 0,
+        .y_pixel = 0,
+    });
+    defer screen.deinit(allocator);
+    const win = screenWindow(&screen);
+
+    try vp.drawIntoWindow(win, state);
+    try std.testing.expectEqualStrings("P", screen.readCell(0, 0).?.char.grapheme);
+
+    win.clear();
+    try state.feed("\x1b[?2026h\x1b[HNEW");
+    try std.testing.expect(state.synchronizedOutputHeld());
+    try vp.drawIntoWindow(win, state);
+    try std.testing.expectEqual(@as(usize, 1), vp.frames_deferred);
+    try std.testing.expectEqualStrings("P", screen.readCell(0, 0).?.char.grapheme);
+
+    try state.feed("\x1b[?2026l");
+    win.clear();
+    try vp.drawIntoWindow(win, state);
+    try std.testing.expectEqualStrings("N", screen.readCell(0, 0).?.char.grapheme);
+}
+
+test "TRM-RND-001.I3 out-of-bounds cursor hides cleanly" {
+    // @test(TRM-RND-001.I3#f7d7f045)
+    const allocator = std.testing.allocator;
+    var state = try vt.VtState.init(allocator, 20, 10);
+    defer state.deinit();
+    try state.feed("x\x1b[10;1H");
+
+    var vp = try Viewport.init(allocator, 20, 6);
+    defer vp.deinit();
+    try vp.draw(state);
+    try std.testing.expect(!vp.screen.?.cursor_vis);
 }
 
 test "TRM-RND-001 OOM paths in viewport init free memory" {

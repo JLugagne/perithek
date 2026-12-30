@@ -31,6 +31,8 @@ pub const ReplySink = struct {
     writeFn: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
 };
 
+const pending_reply_capacity = 1024;
+
 pub const MouseButton = enum {
     left,
     middle,
@@ -75,6 +77,8 @@ pub const VtState = struct {
     render_state: ghostty.RenderState = .empty,
     render_held: bool = false,
     reply_sink: ReplySink = .{},
+    pending_reply: [pending_reply_capacity]u8 = undefined,
+    pending_reply_len: usize = 0,
     lock_state: SpinLock = .{},
 
     pub fn init(allocator: std.mem.Allocator, cols_in: u16, rows_in: u16) Error!*VtState {
@@ -124,19 +128,45 @@ pub const VtState = struct {
     }
 
     pub fn setReplySink(self: *VtState, ctx: ?*anyopaque, writeFn: *const fn (ctx: ?*anyopaque, bytes: []const u8) void) void {
+        self.lock_state.acquire();
+        defer self.lock_state.release();
         self.reply_sink = .{ .ctx = ctx, .writeFn = writeFn };
+    }
+
+    /// Acquire exclusive access to the VT emulator state for a render pass.
+    pub fn lock(self: *VtState) void {
+        self.lock_state.acquire();
+    }
+
+    /// Release the lock acquired with `lock`.
+    pub fn unlock(self: *VtState) void {
+        self.lock_state.release();
     }
 
     /// Feed a PTY output chunk into the persistent VT stream parser.
     /// @implements(TRM-RND-001#75a59858)
     pub fn feed(self: *VtState, bytes: []const u8) Error!void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
-        self.stream.nextSlice(bytes);
-        if (self.stream.handler.semantic_failure) {
-            self.stream.handler.semantic_failure = false;
-            return error.TerminalFailure;
+        var reply_buf: [pending_reply_capacity]u8 = undefined;
+        var reply_len: usize = 0;
+        var sink: ReplySink = .{};
+        var failed = false;
+        {
+            self.lock_state.acquire();
+            defer self.lock_state.release();
+            self.stream.nextSlice(bytes);
+            if (self.stream.handler.semantic_failure) {
+                self.stream.handler.semantic_failure = false;
+                failed = true;
+            }
+            reply_len = self.pending_reply_len;
+            @memcpy(reply_buf[0..reply_len], self.pending_reply[0..reply_len]);
+            self.pending_reply_len = 0;
+            sink = self.reply_sink;
         }
+        if (reply_len > 0) {
+            if (sink.writeFn) |writeFn| writeFn(sink.ctx, reply_buf[0..reply_len]);
+        }
+        if (failed) return error.TerminalFailure;
     }
 
     /// Reset the emulator to a pristine state for PTY replacement.
@@ -148,41 +178,83 @@ pub const VtState = struct {
         self.render_state.deinit(self.allocator);
         self.render_state = .empty;
         self.render_held = false;
+        self.pending_reply_len = 0;
         self.terminal.fullReset();
         self.stream = self.makeStream();
     }
 
     pub fn resize(self: *VtState, cols_in: u16, rows_in: u16) Error!void {
         if (cols_in == 0 or rows_in == 0) return error.InvalidDimensions;
-        self.lock_state.acquire();
-        defer self.lock_state.release();
-        self.stream.handler.resize(.{ .cols = cols_in, .rows = rows_in }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidValue => return error.InvalidDimensions,
-        };
+        var reply_buf: [pending_reply_capacity]u8 = undefined;
+        var reply_len: usize = 0;
+        var sink: ReplySink = .{};
+        var resize_error: ?Error = null;
+        {
+            self.lock_state.acquire();
+            defer self.lock_state.release();
+            self.stream.handler.resize(.{ .cols = cols_in, .rows = rows_in }) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    resize_error = error.OutOfMemory;
+                },
+                error.InvalidValue => {
+                    resize_error = error.InvalidDimensions;
+                },
+            };
+            reply_len = self.pending_reply_len;
+            @memcpy(reply_buf[0..reply_len], self.pending_reply[0..reply_len]);
+            self.pending_reply_len = 0;
+            sink = self.reply_sink;
+        }
+        if (reply_len > 0) {
+            if (sink.writeFn) |writeFn| writeFn(sink.ctx, reply_buf[0..reply_len]);
+        }
+        if (resize_error) |err| return err;
     }
 
     pub fn cols(self: *const VtState) u16 {
+        const lock_guard = @constCast(&self.lock_state);
+        lock_guard.acquire();
+        defer lock_guard.release();
         return self.terminal.cols;
     }
 
     pub fn rows(self: *const VtState) u16 {
+        const lock_guard = @constCast(&self.lock_state);
+        lock_guard.acquire();
+        defer lock_guard.release();
         return self.terminal.rows;
     }
 
     pub fn bracketedPasteEnabled(self: *const VtState) bool {
+        const lock_guard = @constCast(&self.lock_state);
+        lock_guard.acquire();
+        defer lock_guard.release();
         return self.terminal.modes.get(.bracketed_paste);
     }
 
     pub fn mouseReportingEnabled(self: *const VtState) bool {
+        const lock_guard = @constCast(&self.lock_state);
+        lock_guard.acquire();
+        defer lock_guard.release();
         return self.terminal.flags.mouse_event != @as(@TypeOf(self.terminal.flags.mouse_event), .none);
     }
 
     pub fn synchronizedOutputHeld(self: *const VtState) bool {
+        const lock_guard = @constCast(&self.lock_state);
+        lock_guard.acquire();
+        defer lock_guard.release();
+        return self.render_held;
+    }
+
+    /// Read `render_held` while the caller already holds `lock`.
+    pub fn synchronizedOutputHeldLocked(self: *const VtState) bool {
         return self.render_held;
     }
 
     pub fn isScrolledBack(self: *const VtState) bool {
+        const lock_guard = @constCast(&self.lock_state);
+        lock_guard.acquire();
+        defer lock_guard.release();
         return !self.terminal.screens.active.viewportIsBottom();
     }
 
@@ -213,8 +285,18 @@ pub const VtState = struct {
         try self.updateRenderLocked();
     }
 
-    pub fn renderState(self: *const VtState) *const ghostty.RenderState {
+    /// Borrow the render snapshot while the caller already holds `lock`.
+    pub fn renderStateLocked(self: *const VtState) *const ghostty.RenderState {
         return &self.render_state;
+    }
+
+    /// Snap scrolled-back scrollback to the active bottom on user input.
+    pub fn snapScrollOnInput(self: *VtState) void {
+        self.lock_state.acquire();
+        defer self.lock_state.release();
+        if (!self.terminal.screens.active.viewportIsBottom()) {
+            self.terminal.scrollViewport(.bottom);
+        }
     }
 
     /// Encode clipboard/selection text for the PTY, honoring DEC 2004.
@@ -222,8 +304,13 @@ pub const VtState = struct {
     pub fn encodePaste(self: *VtState, allocator: std.mem.Allocator, text: []const u8) Error![]u8 {
         const work = try allocator.dupe(u8, text);
         defer allocator.free(work);
+        const bracketed = blk: {
+            self.lock_state.acquire();
+            defer self.lock_state.release();
+            break :blk self.terminal.modes.get(.bracketed_paste);
+        };
         const pieces = ghostty.input.encodePaste(work, .{
-            .bracketed = self.bracketedPasteEnabled(),
+            .bracketed = bracketed,
         });
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -262,6 +349,8 @@ pub const VtState = struct {
                 .y = @floatFromInt(event.row),
             },
         };
+        self.lock_state.acquire();
+        defer self.lock_state.release();
         const opts = ghostty.input.MouseEncodeOptions.fromTerminal(
             self.terminal,
             .{
@@ -304,6 +393,9 @@ pub const VtState = struct {
             }
             if (raw.hasGrapheme() and grapheme.len > 0) {
                 var buf: [4]u8 = undefined;
+                if (std.unicode.utf8Encode(raw.codepoint(), &buf)) |base_len| {
+                    try out.appendSlice(allocator, buf[0..base_len]);
+                } else |_| {}
                 for (grapheme) |cp| {
                     const len = std.unicode.utf8Encode(cp, &buf) catch continue;
                     try out.appendSlice(allocator, buf[0..len]);
@@ -320,7 +412,8 @@ pub const VtState = struct {
         return try out.toOwnedSlice(allocator);
     }
 
-    fn updateRenderLocked(self: *VtState) Error!void {
+    /// Refresh the render snapshot while the caller already holds `lock`.
+    pub fn updateRenderLocked(self: *VtState) Error!void {
         self.render_state.update(self.allocator, self.terminal) catch return error.OutOfMemory;
     }
 
@@ -344,7 +437,10 @@ fn stateFromHandler(handler: *ghostty.TerminalStream.Handler) *VtState {
 
 fn onWritePty(handler: *ghostty.TerminalStream.Handler, bytes: []const u8) void {
     const self = stateFromHandler(handler);
-    if (self.reply_sink.writeFn) |writeFn| writeFn(self.reply_sink.ctx, bytes);
+    const remaining = self.pending_reply.len - self.pending_reply_len;
+    const n = @min(remaining, bytes.len);
+    @memcpy(self.pending_reply[self.pending_reply_len..][0..n], bytes[0..n]);
+    self.pending_reply_len += n;
 }
 
 fn onDeviceAttributes(_: *ghostty.TerminalStream.Handler) ghostty.device_attributes.Attributes {
@@ -353,7 +449,14 @@ fn onDeviceAttributes(_: *ghostty.TerminalStream.Handler) ghostty.device_attribu
 
 fn onRenderHold(handler: *ghostty.TerminalStream.Handler, held: bool) void {
     const self = stateFromHandler(handler);
-    self.render_held = held;
+    if (held) {
+        if (!self.render_held) {
+            self.updateRenderLocked() catch {};
+        }
+        self.render_held = true;
+    } else {
+        self.render_held = false;
+    }
 }
 
 fn onSize(handler: *ghostty.TerminalStream.Handler) ?ghostty.size_report.Size {
@@ -506,7 +609,9 @@ test "TRM-RND-001.I3 ghostty render state carries truecolor, palette and attribu
 
     try vt_state.feed("\x1b[1;3;4;7;38;2;10;20;30;48;2;40;50;60mA\x1b[0m\x1b[38;5;200mB");
     try vt_state.updateRender();
-    const rs = vt_state.renderState();
+    vt_state.lock();
+    defer vt_state.unlock();
+    const rs = vt_state.renderStateLocked();
     try std.testing.expectEqual(@as(u16, 20), rs.cols);
     try std.testing.expectEqual(@as(u16, 4), rs.rows);
 
