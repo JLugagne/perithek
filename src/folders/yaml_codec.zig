@@ -104,6 +104,7 @@ const default_sequence_tag = "tag:yaml.org,2002:seq";
 const default_mapping_tag = "tag:yaml.org,2002:map";
 const template_header_prefix = "# perithek-template:";
 const max_ast_depth: usize = 128;
+const max_ast_nodes: usize = 65536;
 const yaml_memory_error: c.yaml_error_type_t = @intCast(c.YAML_MEMORY_ERROR);
 const yaml_scalar_node: c.yaml_node_type_t = @intCast(c.YAML_SCALAR_NODE);
 const yaml_sequence_node: c.yaml_node_type_t = @intCast(c.YAML_SEQUENCE_NODE);
@@ -144,11 +145,21 @@ pub const Document = struct {
         }
         defer c.yaml_document_delete(&yaml_doc);
 
+        var extra_doc: c.yaml_document_t = undefined;
+        if (c.yaml_parser_load(&parser, &extra_doc) == 0) {
+            if (parser.@"error" == yaml_memory_error) return error.OutOfMemory;
+            return error.MalformedYaml;
+        }
+        defer c.yaml_document_delete(&extra_doc);
+        if (c.yaml_document_get_root_node(&extra_doc) != null) return error.MalformedYaml;
+
         const root_node = c.yaml_document_get_root_node(&yaml_doc);
         var root: Value = if (root_node == null)
             try newMapping(allocator)
-        else
-            try convertNode(allocator, &yaml_doc, 1, 0);
+        else blk: {
+            var node_count: usize = 0;
+            break :blk try convertNode(allocator, &yaml_doc, 1, 0, &node_count);
+        };
         errdefer root.deinit(allocator);
 
         switch (root) {
@@ -178,6 +189,7 @@ pub const Document = struct {
         defer root_copy.deinit(allocator);
         try scrubValueSecrets(allocator, &root_copy);
         try normalizeWorkspacesInRoot(allocator, &root_copy);
+        try enforceWritableEnvFilesFalse(allocator, &root_copy);
 
         var emitter: c.yaml_emitter_t = undefined;
         if (c.yaml_emitter_initialize(&emitter) == 0) return error.OutOfMemory;
@@ -342,7 +354,10 @@ pub const Document = struct {
         refresh: ?[]const u8,
     ) Error!void {
         security.input.validateServiceName(service) catch return error.InvalidSecret;
-        if (command.len == 0) return error.InvalidSecret;
+        if (command.len == 0 or containsControlChars(command)) return error.InvalidSecret;
+        if (refresh) |r| {
+            if (containsControlChars(r)) return error.InvalidSecret;
+        }
         const root_map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         const secrets_map = try ensureMappingKey(allocator, root_map, "secrets");
         const service_map = try ensureMappingKey(allocator, secrets_map, service);
@@ -380,7 +395,24 @@ pub const Document = struct {
     pub fn mergeOverlay(self: *Document, allocator: std.mem.Allocator, overlay: *const Document) Error!void {
         const base_map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         const overlay_map = asMappingConst(&overlay.root) orelse return error.MalformedYaml;
-        try mergeMapping(allocator, base_map, overlay_map);
+        const base_ws_idx = mappingIndexConst(base_map, "additionalWorkspaces");
+        const overlay_ws = mappingGetConst(overlay_map, "additionalWorkspaces");
+        if (base_ws_idx != null and overlay_ws != null and
+            base_map.pairs.items[base_ws_idx.?].value == .sequence and
+            overlay_ws.?.* == .sequence)
+        {
+            var merged = try mergeWorkspaceSequences(
+                allocator,
+                &base_map.pairs.items[base_ws_idx.?].value,
+                overlay_ws.?,
+            );
+            errdefer merged.deinit(allocator);
+            try mergeMappingImpl(allocator, base_map, overlay_map, "additionalWorkspaces");
+            base_map.pairs.items[base_ws_idx.?].value.deinit(allocator);
+            base_map.pairs.items[base_ws_idx.?].value = merged;
+        } else {
+            try mergeMapping(allocator, base_map, overlay_map);
+        }
         if (self.template == null and overlay.template != null) {
             const copy = allocator.dupe(u8, overlay.template.?) catch return error.OutOfMemory;
             self.template = copy;
@@ -418,19 +450,25 @@ pub const Document = struct {
 /// @implements(FLD-STR-001.I5#c8c4fdbc)
 pub fn validateTemplateFilename(name: []const u8) Error!void {
     if (name.len == 0) return error.InvalidTemplateHeader;
+    if (std.mem.eql(u8, name, ".")) return error.InvalidTemplateHeader;
     if (name[0] == '-') return error.InvalidTemplateHeader;
     if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidTemplateHeader;
     if (std.mem.indexOfScalar(u8, name, '\\') != null) return error.InvalidTemplateHeader;
     if (std.mem.indexOf(u8, name, "..") != null) return error.InvalidTemplateHeader;
+    if (containsControlChars(name)) return error.InvalidTemplateHeader;
+}
+
+fn containsControlChars(text: []const u8) bool {
     var i: usize = 0;
-    while (i < name.len) : (i += 1) {
-        const b = name[i];
-        if (b < 0x20 or b == 0x7F) return error.InvalidTemplateHeader;
-        if (b == 0xC2 and i + 1 < name.len) {
-            const next = name[i + 1];
-            if (next >= 0x80 and next <= 0x9F) return error.InvalidTemplateHeader;
+    while (i < text.len) : (i += 1) {
+        const b = text[i];
+        if (b < 0x20 or b == 0x7F) return true;
+        if (b == 0xC2 and i + 1 < text.len) {
+            const next = text[i + 1];
+            if (next >= 0x80 and next <= 0x9F) return true;
         }
     }
+    return false;
 }
 
 const EmitBuffer = struct {
@@ -451,16 +489,20 @@ fn emitWriteHandler(data: ?*anyopaque, buffer: [*c]c.yaml_char_t, size: usize) c
 }
 
 fn extractTemplateHeader(allocator: std.mem.Allocator, text: []const u8) Error!?[]u8 {
+    const body = if (std.mem.startsWith(u8, text, "\xEF\xBB\xBF")) text[3..] else text;
     var found: ?[]u8 = null;
     errdefer if (found) |f| allocator.free(f);
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| {
         const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
             raw_line[0 .. raw_line.len - 1]
         else
             raw_line;
-        if (std.mem.startsWith(u8, line, template_header_prefix)) {
-            const rest = std.mem.trim(u8, line[template_header_prefix.len..], " \t");
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) continue;
+        if (trimmed[0] != '#') break;
+        if (std.mem.startsWith(u8, trimmed, template_header_prefix)) {
+            const rest = std.mem.trim(u8, trimmed[template_header_prefix.len..], " \t");
             try validateTemplateFilename(rest);
             if (found != null) return error.InvalidTemplateHeader;
             found = allocator.dupe(u8, rest) catch return error.OutOfMemory;
@@ -475,8 +517,16 @@ fn cTag(allocator: std.mem.Allocator, ptr: [*c]c.yaml_char_t, default_tag: []con
     return allocator.dupeSentinel(u8, slice, 0) catch return error.OutOfMemory;
 }
 
-fn convertNode(allocator: std.mem.Allocator, doc: *c.yaml_document_t, id: c_int, depth: usize) Error!Value {
+fn convertNode(
+    allocator: std.mem.Allocator,
+    doc: *c.yaml_document_t,
+    id: c_int,
+    depth: usize,
+    node_count: *usize,
+) Error!Value {
     if (depth > max_ast_depth) return error.MalformedYaml;
+    if (node_count.* >= max_ast_nodes) return error.MalformedYaml;
+    node_count.* += 1;
     const node = c.yaml_document_get_node(doc, id) orelse return error.MalformedYaml;
     switch (node.*.type) {
         yaml_scalar_node => {
@@ -505,7 +555,7 @@ fn convertNode(allocator: std.mem.Allocator, doc: *c.yaml_document_t, id: c_int,
             }
             var ptr = node.*.data.sequence.items.start;
             while (ptr != node.*.data.sequence.items.top) : (ptr += 1) {
-                var item = try convertNode(allocator, doc, ptr[0], depth + 1);
+                var item = try convertNode(allocator, doc, ptr[0], depth + 1, node_count);
                 seq.items.append(allocator, item) catch |err| {
                     item.deinit(allocator);
                     return err;
@@ -529,7 +579,22 @@ fn convertNode(allocator: std.mem.Allocator, doc: *c.yaml_document_t, id: c_int,
             }
             var ptr = node.*.data.mapping.pairs.start;
             while (ptr != node.*.data.mapping.pairs.top) : (ptr += 1) {
-                var pair = try convertPair(allocator, doc, ptr[0], depth + 1);
+                var pair = try convertPair(allocator, doc, ptr[0], depth + 1, node_count);
+                switch (pair.key) {
+                    .scalar => |new_key| {
+                        for (map.pairs.items) |existing| {
+                            switch (existing.key) {
+                                .scalar => |existing_key| if (std.mem.eql(u8, existing_key.text, new_key.text)) {
+                                    pair.key.deinit(allocator);
+                                    pair.value.deinit(allocator);
+                                    return error.MalformedYaml;
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    else => {},
+                }
                 map.pairs.append(allocator, pair) catch |err| {
                     pair.key.deinit(allocator);
                     pair.value.deinit(allocator);
@@ -542,10 +607,16 @@ fn convertNode(allocator: std.mem.Allocator, doc: *c.yaml_document_t, id: c_int,
     }
 }
 
-fn convertPair(allocator: std.mem.Allocator, doc: *c.yaml_document_t, raw: c.yaml_node_pair_t, depth: usize) Error!Pair {
-    var key = try convertNode(allocator, doc, raw.key, depth);
+fn convertPair(
+    allocator: std.mem.Allocator,
+    doc: *c.yaml_document_t,
+    raw: c.yaml_node_pair_t,
+    depth: usize,
+    node_count: *usize,
+) Error!Pair {
+    var key = try convertNode(allocator, doc, raw.key, depth, node_count);
     errdefer key.deinit(allocator);
-    var value = try convertNode(allocator, doc, raw.value, depth);
+    var value = try convertNode(allocator, doc, raw.value, depth, node_count);
     errdefer value.deinit(allocator);
     return .{ .key = key, .value = value };
 }
@@ -728,11 +799,14 @@ fn mappingSetOwned(allocator: std.mem.Allocator, map: *Mapping, key: []const u8,
 }
 
 fn mappingRemove(allocator: std.mem.Allocator, map: *Mapping, key: []const u8) bool {
-    const idx = mappingIndexConst(map, key) orelse return false;
-    var removed = map.pairs.orderedRemove(idx);
-    removed.key.deinit(allocator);
-    removed.value.deinit(allocator);
-    return true;
+    var removed_any = false;
+    while (mappingIndexConst(map, key)) |idx| {
+        var removed = map.pairs.orderedRemove(idx);
+        removed.key.deinit(allocator);
+        removed.value.deinit(allocator);
+        removed_any = true;
+    }
+    return removed_any;
 }
 
 fn ensureMappingKey(allocator: std.mem.Allocator, map: *Mapping, key: []const u8) Error!*Mapping {
@@ -909,6 +983,12 @@ fn normalizeWorkspacesInRoot(allocator: std.mem.Allocator, root: *Value) Error!v
     try mappingSetOwned(allocator, map, "additionalWorkspaces", seq_value);
 }
 
+fn enforceWritableEnvFilesFalse(allocator: std.mem.Allocator, value: *Value) Error!void {
+    const map = asMappingMut(value) orelse return error.MalformedYaml;
+    const sandbox_options = try ensureMappingKey(allocator, map, "sandboxOptions");
+    try mappingSetOwned(allocator, sandbox_options, "writableEnvFiles", try newPlainScalar(allocator, "false"));
+}
+
 fn scrubValueSecrets(allocator: std.mem.Allocator, value: *Value) Error!void {
     const map = asMappingMut(value) orelse return;
     const secrets_value = mappingGetMut(map, "secrets") orelse return;
@@ -920,11 +1000,19 @@ fn scrubValueSecrets(allocator: std.mem.Allocator, value: *Value) Error!void {
 }
 
 fn cloneValue(allocator: std.mem.Allocator, src: *const Value) Error!Value {
-    return cloneValueDepth(allocator, src, 0);
+    var node_count: usize = 0;
+    return cloneValueDepth(allocator, src, 0, &node_count);
 }
 
-fn cloneValueDepth(allocator: std.mem.Allocator, src: *const Value, depth: usize) Error!Value {
+fn cloneValueDepth(
+    allocator: std.mem.Allocator,
+    src: *const Value,
+    depth: usize,
+    node_count: *usize,
+) Error!Value {
     if (depth > max_ast_depth) return error.MalformedYaml;
+    if (node_count.* >= max_ast_nodes) return error.MalformedYaml;
+    node_count.* += 1;
     switch (src.*) {
         .scalar => |s| {
             const text = allocator.dupe(u8, s.text) catch return error.OutOfMemory;
@@ -941,7 +1029,7 @@ fn cloneValueDepth(allocator: std.mem.Allocator, src: *const Value, depth: usize
                 out.items.deinit(allocator);
             }
             for (seq.items.items) |*item| {
-                var copy = try cloneValueDepth(allocator, item, depth + 1);
+                var copy = try cloneValueDepth(allocator, item, depth + 1, node_count);
                 out.items.append(allocator, copy) catch |err| {
                     copy.deinit(allocator);
                     return err;
@@ -961,8 +1049,8 @@ fn cloneValueDepth(allocator: std.mem.Allocator, src: *const Value, depth: usize
                 out.pairs.deinit(allocator);
             }
             for (map.pairs.items) |*pair| {
-                var key_copy = try cloneValueDepth(allocator, &pair.key, depth + 1);
-                const value_copy = cloneValueDepth(allocator, &pair.value, depth + 1) catch |err| {
+                var key_copy = try cloneValueDepth(allocator, &pair.key, depth + 1, node_count);
+                const value_copy = cloneValueDepth(allocator, &pair.value, depth + 1, node_count) catch |err| {
                     key_copy.deinit(allocator);
                     return err;
                 };
@@ -979,12 +1067,24 @@ fn cloneValueDepth(allocator: std.mem.Allocator, src: *const Value, depth: usize
 }
 
 fn mergeMapping(allocator: std.mem.Allocator, base: *Mapping, overlay: *const Mapping) Error!void {
+    return mergeMappingImpl(allocator, base, overlay, null);
+}
+
+fn mergeMappingImpl(
+    allocator: std.mem.Allocator,
+    base: *Mapping,
+    overlay: *const Mapping,
+    skip_key: ?[]const u8,
+) Error!void {
     for (overlay.pairs.items) |*overlay_pair| {
         const key = switch (overlay_pair.key) {
             .scalar => |s| s.text,
             else => null,
         };
         if (key) |key_text| {
+            if (skip_key) |sk| {
+                if (std.mem.eql(u8, key_text, sk)) continue;
+            }
             if (mappingIndexConst(base, key_text)) |idx| {
                 const base_value = &base.pairs.items[idx].value;
                 const overlay_is_map = overlay_pair.value == .mapping;
@@ -1011,6 +1111,50 @@ fn mergeMapping(allocator: std.mem.Allocator, base: *Mapping, overlay: *const Ma
             return err;
         };
     }
+}
+
+fn effectiveMountTarget(mount: Mount) ?[]const u8 {
+    if (mount.target) |target| {
+        if (target.len > 0) return target;
+    }
+    return null;
+}
+
+fn mountsConflict(a: Mount, b: Mount) bool {
+    const ta = effectiveMountTarget(a);
+    const tb = effectiveMountTarget(b);
+    if (ta != null and tb != null and std.mem.eql(u8, ta.?, tb.?)) return true;
+    if (!std.mem.eql(u8, a.path, b.path)) return false;
+    return ta == null and tb == null;
+}
+
+fn mergeWorkspaceSequences(
+    allocator: std.mem.Allocator,
+    base_value: *const Value,
+    overlay_value: *const Value,
+) Error!Value {
+    var mounts: std.ArrayList(Mount) = .empty;
+    defer {
+        for (mounts.items) |*m| m.deinit(allocator);
+        mounts.deinit(allocator);
+    }
+    try parseMountsInto(allocator, base_value, &mounts);
+    try parseMountsInto(allocator, overlay_value, &mounts);
+    var i: usize = 0;
+    while (i < mounts.items.len) {
+        var j: usize = 0;
+        while (j < i) {
+            if (mountsConflict(mounts.items[j], mounts.items[i])) {
+                var removed = mounts.orderedRemove(j);
+                removed.deinit(allocator);
+                i -= 1;
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    return buildWorkspacesSequence(allocator, mounts.items);
 }
 
 test "FLD-STR-001.I2 parses shorthand and mapping additionalWorkspaces and serializes mappings" {
@@ -1354,4 +1498,185 @@ test "FLD-STR-001 OOM: codec parse, serialize, secret update and merge clean up 
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "FLD-STR-001.I3 I6 E2 rejects duplicate scalar keys in any YAML mapping" {
+    // @test(FLD-STR-001.I3#4a010857)
+    // @test(FLD-STR-001.I6#64748f7d)
+    // @test(FLD-STR-001.E2#a60cce5d)
+    const allocator = std.testing.allocator;
+    const duplicates = [_][]const u8{
+        "sandboxOptions:\n  writableEnvFiles: false\n  writableEnvFiles: true\n",
+        "sandboxOptions:\n  writableEnvFiles: false\nsandboxOptions:\n  writableEnvFiles: false\n",
+        "secrets:\n  api:\n    value: one\n    value: two\n",
+        "secrets:\n  api:\n    ref: vault://a\n    ref: vault://b\n",
+        "outer:\n  inner:\n    key: a\n    other: b\n    key: b\n",
+    };
+    for (duplicates) |text| {
+        try std.testing.expectError(error.MalformedYaml, Document.parse(allocator, text));
+    }
+    // Identical keys in distinct mappings are valid.
+    var ok = try Document.parse(allocator, "first:\n  key: a\nsecond:\n  key: b\n");
+    defer ok.deinit(allocator);
+}
+
+test "FLD-STR-001.E2 rejects multi-document streams, trailing errors, and non-mapping roots" {
+    // @test(FLD-STR-001.E2#a60cce5d)
+    const allocator = std.testing.allocator;
+    const invalid = [_][]const u8{
+        "a: 1\n---\nb: 2\n",
+        "a: 1\n---\n[unclosed\n",
+        "- a\n- b\n",
+        "hello\n",
+        "42\n",
+    };
+    for (invalid) |text| {
+        try std.testing.expectError(error.MalformedYaml, Document.parse(allocator, text));
+    }
+    var single = try Document.parse(allocator, "a: 1\n");
+    defer single.deinit(allocator);
+}
+
+test "FLD-STR-001.E2 rejects YAML alias bombs with MalformedYaml without OOM or leak" {
+    // @test(FLD-STR-001.E2#a60cce5d)
+    const allocator = std.testing.allocator;
+    const bomb =
+        \\a: &a ["lol","lol","lol","lol","lol","lol","lol","lol","lol"]
+        \\b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]
+        \\c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]
+        \\d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]
+        \\e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]
+        \\f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]
+        \\g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]
+        \\h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]
+        \\
+    ;
+    try std.testing.expectError(error.MalformedYaml, Document.parse(allocator, bomb));
+}
+
+test "FLD-STR-001.I6 Document.serialize always enforces writableEnvFiles false directly" {
+    // @test(FLD-STR-001.I6#64748f7d)
+    const allocator = std.testing.allocator;
+
+    var with_true = try Document.parse(allocator, "name: x\nsandboxOptions:\n  writableEnvFiles: true\n  network: strict\n");
+    defer with_true.deinit(allocator);
+    const out_true = try with_true.serialize(allocator);
+    defer allocator.free(out_true);
+    try std.testing.expect(std.mem.indexOf(u8, out_true, "writableEnvFiles: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_true, "writableEnvFiles: true") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out_true, "network: strict") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_true, "name: x") != null);
+
+    var missing = try Document.parse(allocator, "name: x\nkits:\n  - go\n");
+    defer missing.deinit(allocator);
+    const out_missing = try missing.serialize(allocator);
+    defer allocator.free(out_missing);
+    try std.testing.expect(std.mem.indexOf(u8, out_missing, "writableEnvFiles: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_missing, "kits:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_missing, "name: x") != null);
+
+    var bad_mapping = try Document.parse(allocator, "name: x\nsandboxOptions: \"bad\"\n");
+    defer bad_mapping.deinit(allocator);
+    const out_bad = try bad_mapping.serialize(allocator);
+    defer allocator.free(out_bad);
+    try std.testing.expect(std.mem.indexOf(u8, out_bad, "writableEnvFiles: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_bad, "sandboxOptions:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_bad, "\"bad\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out_bad, "name: x") != null);
+}
+
+test "FLD-STR-001.I5 template header is top-level only, BOM-safe, and rejects dot filename" {
+    // @test(FLD-STR-001.I5#c8c4fdbc)
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidTemplateHeader, validateTemplateFilename("."));
+
+    var bom = try Document.parse(allocator, "\xEF\xBB\xBF# perithek-template: team.yaml\nname: x\n");
+    defer bom.deinit(allocator);
+    try std.testing.expectEqualStrings("team.yaml", bom.template.?);
+
+    var leading = try Document.parse(allocator, "\n# ordinary comment\n# perithek-template: team.yaml\nname: x\n");
+    defer leading.deinit(allocator);
+    try std.testing.expectEqualStrings("team.yaml", leading.template.?);
+
+    var trailing = try Document.parse(allocator, "name: x\n# perithek-template: evil.yaml\n");
+    defer trailing.deinit(allocator);
+    try std.testing.expect(trailing.template == null);
+
+    var block = try Document.parse(allocator, "name: x\ndescription: |\n  # perithek-template: evil.yaml\n  body\n");
+    defer block.deinit(allocator);
+    try std.testing.expect(block.template == null);
+}
+
+test "FLD-STR-001.I3 rejects control characters in command secrets" {
+    // @test(FLD-STR-001.I3#4a010857)
+    const allocator = std.testing.allocator;
+    var doc = try Document.parse(allocator, "name: x\n");
+    defer doc.deinit(allocator);
+    const bad_commands = [_][]const u8{
+        "op read\x00",
+        "op read\nop://api",
+        "op read\top://api",
+        "op read\x1b[31m",
+        "op read\x7f",
+        "op read\xC2\x80",
+        "op read\xC2\x9F",
+    };
+    for (bad_commands) |cmd| {
+        try std.testing.expectError(error.InvalidSecret, doc.upsertCommandSecret(allocator, "api", cmd, null));
+    }
+    const bad_refresh = [_][]const u8{
+        "1h\n",
+        "1h\x00",
+        "1h\x7f",
+        "1h\xC2\x85",
+    };
+    for (bad_refresh) |refresh| {
+        try std.testing.expectError(error.InvalidSecret, doc.upsertCommandSecret(allocator, "api", "op read op://api", refresh));
+    }
+    try doc.upsertCommandSecret(allocator, "api", "op read op://api", "1h");
+    const out = try doc.serialize(allocator);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "command: op read op://api") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "refresh: 1h") != null);
+}
+
+test "FLD-STR-001.I2 I5 mergeOverlay combines and deduplicates additionalWorkspaces later-wins" {
+    // @test(FLD-STR-001.I2#f68e7901)
+    // @test(FLD-STR-001.I5#c8c4fdbc)
+    const allocator = std.testing.allocator;
+    const base_text =
+        \\additionalWorkspaces:
+        \\  - path: /host/template
+        \\  - path: /host/shared
+        \\    target: /shared
+        \\  - "/host/keep:ro"
+        \\
+    ;
+    const overlay_text =
+        \\additionalWorkspaces:
+        \\  - path: /host/local
+        \\  - path: /host/override
+        \\    target: /shared
+        \\  - path: /host/template
+        \\    readOnly: false
+        \\
+    ;
+    var base = try Document.parse(allocator, base_text);
+    defer base.deinit(allocator);
+    var overlay = try Document.parse(allocator, overlay_text);
+    defer overlay.deinit(allocator);
+    try base.mergeOverlay(allocator, &overlay);
+    const mounts = try base.additionalWorkspaces(allocator);
+    defer {
+        for (mounts) |*m| m.deinit(allocator);
+        allocator.free(mounts);
+    }
+    try std.testing.expectEqual(@as(usize, 4), mounts.len);
+    try std.testing.expectEqualStrings("/host/keep", mounts[0].path);
+    try std.testing.expect(mounts[0].read_only);
+    try std.testing.expectEqualStrings("/host/local", mounts[1].path);
+    try std.testing.expectEqualStrings("/host/override", mounts[2].path);
+    try std.testing.expectEqualStrings("/shared", mounts[2].target.?);
+    try std.testing.expectEqualStrings("/host/template", mounts[3].path);
+    try std.testing.expect(!mounts[3].read_only);
 }

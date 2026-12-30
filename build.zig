@@ -528,7 +528,6 @@ fn buildYamlC(
         .target = target,
         .optimize = optimize,
     });
-    translate_c.addIncludePath(b.path("src/folders/c_stubs"));
     translate_c.addIncludePath(dep.path("include"));
     translate_c.defineCMacro("YAML_DECLARE_STATIC", "1");
     return translate_c.createModule();

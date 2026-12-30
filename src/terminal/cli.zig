@@ -105,7 +105,7 @@ pub const usage_text =
 ;
 
 /// Parses CLI arguments excluding `argv[0]`.
-/// @implements(TRM-CLI-001#e37983f6)
+/// @implements(TRM-CLI-001#e98c9f22)
 /// @implements(TRM-CLI-001.I1#ea63940d)
 /// @implements(TRM-CLI-001.I5#83ec6157)
 /// @implements(TRM-CLI-001.I6#da9e4326)
@@ -610,12 +610,12 @@ fn readMergedOrDiag(
 
 /// Validates CLI folders, resolves local sbxenv via `EnvStore`, checks sandbox
 /// absence via `SbxBackend` before atomic writes, and resolves `--name` policy.
-/// @implements(TRM-CLI-001#e37983f6)
+/// @implements(TRM-CLI-001#e98c9f22)
 /// @implements(TRM-CLI-001.I4#aead4a1d)
 /// @implements(TRM-CLI-001.I5#83ec6157)
 /// @implements(TRM-CLI-001.I6#da9e4326)
 /// @implements(TRM-CLI-001.S2#2495fc8a)
-/// @implements(TRM-CLI-001.E3#2cef1a2c)
+/// @implements(TRM-CLI-001.E3#d6f3af60)
 /// @implements(TRM-CLI-001.E4#0cd5fed0)
 pub fn prepareEnvironment(
     allocator: std.mem.Allocator,
@@ -1286,11 +1286,11 @@ fn runAgentSession(
 /// Runs perithek CLI for full `argv` (including `argv[0]`) and returns the exit
 /// code. Non-interactive subcommands dispatch before host config or local
 /// sbxenv load. Never terminates the process directly.
-/// @implements(TRM-CLI-001#e37983f6)
+/// @implements(TRM-CLI-001#e98c9f22)
 /// @implements(TRM-CLI-001.I1#ea63940d)
 /// @implements(TRM-CLI-001.E1#ec1c2f04)
 /// @implements(TRM-CLI-001.E2#7c8c3592)
-/// @implements(TRM-CLI-001.E3#2cef1a2c)
+/// @implements(TRM-CLI-001.E3#d6f3af60)
 /// @implements(TRM-CLI-001.E4#0cd5fed0)
 /// @implements(TRM-IN-001#f0625cb9)
 /// @implements(TRM-IN-002#9157cd1b)
@@ -2727,7 +2727,7 @@ test "TRM-CLI-001.I4 already-declared folders skip sbx ls and writes; shorthand-
 
 test "TRM-CLI-001.I4 present sandbox with differing folders refuses and writes nothing" {
     // @test(TRM-CLI-001.I4#aead4a1d)
-    // @test(TRM-CLI-001.E3#2cef1a2c)
+    // @test(TRM-CLI-001.E3#d6f3af60)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2835,7 +2835,7 @@ test "TRM-CLI-001.I4 sandboxd unreachable via sbx ls aborts without writes" {
 }
 
 test "TRM-CLI-001.E3 agent mismatch refuses with diagnostic and zero writes" {
-    // @test(TRM-CLI-001.E3#2cef1a2c)
+    // @test(TRM-CLI-001.E3#d6f3af60)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3638,7 +3638,7 @@ test "TRM-CLI-001.E1 interactive launch with non-TTY stdin or stdout exits non-z
 }
 
 test "TRM-CLI-001.E3 runCli agent mismatch exits non-zero without alternate screen bytes" {
-    // @test(TRM-CLI-001.E3#2cef1a2c)
+    // @test(TRM-CLI-001.E3#d6f3af60)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4229,7 +4229,7 @@ test "TRM-CLI-001.I2 full runCli propagates non-zero normal agent exit code and 
 }
 
 test "TRM-IN-001 TRM-CLI-001.E3 full runCli present-sandbox folder mismatch prints Folders dialog hint" {
-    // @test(TRM-CLI-001.E3#2cef1a2c)
+    // @test(TRM-CLI-001.E3#d6f3af60)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -882,3 +882,80 @@ test "FLD-STR-001.I1 envStore seam writes fresh local file with defaults and rea
     try std.testing.expectEqual(@as(usize, 1), snap.env_paths.len);
     try std.testing.expectEqualStrings(local_path, snap.env_paths[0]);
 }
+
+test "FLD-STR-001.I2 readMerged merges template and local additionalWorkspaces with later-wins dedup" {
+    // @test(FLD-STR-001.I2#f68e7901)
+    // @test(FLD-STR-001.I5#c8c4fdbc)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: from-template
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: /host/template-only
+        \\  - path: /host/template-shared
+        \\    target: /shared
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\# perithek-template: team.yaml
+        \\schemaVersion: 1
+        \\additionalWorkspaces:
+        \\  - path: /host/local-only
+        \\  - path: /host/local-override
+        \\    target: /shared
+        \\  - path: /host/template-only
+        \\
+        ,
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+
+    const store = Store{};
+    var snap = try store.readMerged(std.testing.io, allocator, local_path, templates_dir);
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), snap.additional_workspaces.len);
+    try std.testing.expectEqualStrings("/host/local-only", snap.additional_workspaces[0].path);
+    try std.testing.expectEqualStrings("/host/local-override", snap.additional_workspaces[1].path);
+    try std.testing.expectEqualStrings("/shared", snap.additional_workspaces[1].target.?);
+    try std.testing.expectEqualStrings("/host/template-only", snap.additional_workspaces[2].path);
+}
+
+test "FLD-TPL-001.E1 readMerged returns typed errors for absent/malformed templates and null templates_dir" {
+    // @test(FLD-TPL-001.E1#29556af3)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "# perithek-template: team.yaml\nschemaVersion: 1\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+
+    const store = Store{};
+    try std.testing.expectError(error.ReadFailed, store.readMerged(std.testing.io, allocator, local_path, null));
+    try std.testing.expectError(error.ReadFailed, store.readMerged(std.testing.io, allocator, local_path, templates_dir));
+
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try std.testing.expectError(error.ReadFailed, store.readMerged(std.testing.io, allocator, local_path, templates_dir));
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: [unclosed\na: 1\n",
+    });
+    try std.testing.expectError(error.MalformedEnvironment, store.readMerged(std.testing.io, allocator, local_path, templates_dir));
+}
