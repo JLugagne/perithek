@@ -336,8 +336,8 @@ pub const Manager = struct {
         return true;
     }
 
-    /// Resize host terminal dimensions, propagating W x (H - 1) to both PTYs
-    /// and their dedicated VT emulators.
+    /// Resize host terminal dimensions, propagating W x (H - 1) to the agent
+    /// PTY and floating VM window inner dimensions to any open VM PTY.
     /// @implements(TRM-RND-001.I1#80ac2530)
     /// @implements(TRM-RND-001.I2#8271e72e)
     pub fn resize(self: *Manager, rows: u16, cols: u16) Error!void {

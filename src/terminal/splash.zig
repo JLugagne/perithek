@@ -209,6 +209,7 @@ pub const SplashRenderer = struct {
         _ = self.arena.reset(.retain_capacity);
         if (win.width == 0 or win.height == 0) return;
         win.clear();
+        win.hideCursor();
         win.fill(.{
             .char = .{ .grapheme = " ", .width = 1 },
             .style = .{ .bg = base_bg },
@@ -302,6 +303,7 @@ test "TRM-RND-001.I7 splash rasterizes logo.svg colors into half-blocks with cen
         .y_pixel = 0,
     });
     defer screen.deinit(allocator);
+    screen.cursor_vis = true;
     try renderer.draw(testWindow(&screen), "claude", "claude-demo");
 
     const coral = vaxis.Color{ .rgb = .{ 0xFA, 0x5D, 0x34 } };
@@ -330,13 +332,18 @@ test "TRM-RND-001.I7 splash rasterizes logo.svg colors into half-blocks with cen
     try std.testing.expect(found_white >= 3);
     try std.testing.expect(screenTextContains(&screen, "Starting claude in claude-demo..."));
 
-    // Logo is centered inside the viewport; no block glyph touches the outer edge.
-    const top_row_max = screen.height - 1;
-    for (0..screen.width) |col| {
-        const cell = screen.readCell(@intCast(col), 0).?;
-        try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2588}"));
+    // Logo is centered inside the viewport; no block glyph touches top/bottom edges
+    // and the cursor is hidden on the splash screen.
+    try std.testing.expect(!screen.cursor_vis);
+    const bottom_row = screen.height - 1;
+    for ([_]u16{ 0, bottom_row }) |edge_row| {
+        for (0..screen.width) |col| {
+            const cell = screen.readCell(@intCast(col), edge_row).?;
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2580}"));
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2584}"));
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2588}"));
+        }
     }
-    _ = top_row_max;
 }
 
 test "TRM-RND-001.I7 compact splash fallback renders text only on small viewports" {
@@ -383,7 +390,7 @@ test "TRM-RND-001.I7 SEC-DSP-001.I1 SEC-DSP-001.E1 splash sanitizes fields indep
         .y_pixel = 0,
     });
     defer screen.deinit(allocator);
-    const agent = "claude\x1b]0;HIDDEN_AGENT\x07\n\r\x7f";
+    const agent = "claude\x1b]0;HIDDEN_AGENT\n\r\x7f";
     const sandbox = "demo\xff\x1b]0;HIDDEN_SBX\x07\u{202E}\xC2\x9B31m";
     try renderer.draw(testWindow(&screen), agent, sandbox);
 

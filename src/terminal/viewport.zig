@@ -295,7 +295,7 @@ pub const Viewport = struct {
         }
 
         if (rect.bordered) {
-            try self.drawFloatingBorder(win, rect, sandbox_name, guest_shortcut_label);
+            try self.drawFloatingBorder(viewport_win, rect, sandbox_name, guest_shortcut_label);
             const inner_win = win.child(.{
                 .x_off = @intCast(rect.inner_x),
                 .y_off = @intCast(rect.inner_y),
@@ -977,22 +977,25 @@ test "TRM-RND-001.S3 floating VM renders agent background, border, sanitized hea
 
     var agent = try vt.VtState.init(allocator, 120, 39);
     defer agent.deinit();
-    try agent.feed("\x1b[2J\x1b[HAGENT-BG-LINE");
+    try agent.feed("\x1b[2J\x1b[HAGENT-BG-e\u{0301}");
 
     var vm = try vt.VtState.init(allocator, 98, 31);
     defer vm.deinit();
-    try vm.feed("\x1b[2J\x1b[HVM-READY\x1b[3;5H");
+    try vm.feed("\x1b[2J\x1b[HVM-e\u{0301}\x1b[3;5H");
 
     try vp.drawFloatingVmFrame(
         win,
         agent,
         vm,
-        "sandbox\x1b]0;HIDDEN\x07\u{202E}x",
+        "sandbox\u{202E}\x1b]0;HIDDEN",
         "Alt+G\x1b[31m\x07",
     );
 
     const bg = vp.screen.?.readCell(5, 0).?;
     try std.testing.expectEqualStrings("-", bg.char.grapheme);
+    // Both agent background and VM interior non-ASCII graphemes remain valid in the shared frame arena.
+    const bg_grapheme = vp.screen.?.readCell(9, 0).?;
+    try std.testing.expectEqualStrings("e\u{0301}", bg_grapheme.char.grapheme);
 
     const corner = vp.screen.?.readCell(10, 3).?;
     try std.testing.expectEqualStrings("\u{256D}", corner.char.grapheme);
@@ -1005,12 +1008,12 @@ test "TRM-RND-001.S3 floating VM renders agent background, border, sanitized hea
 
     const vm_cell = vp.screen.?.readCell(11, 4).?;
     try std.testing.expectEqualStrings("V", vm_cell.char.grapheme);
+    const vm_grapheme = vp.screen.?.readCell(14, 4).?;
+    try std.testing.expectEqualStrings("e\u{0301}", vm_grapheme.char.grapheme);
     try std.testing.expect(vp.screen.?.cursor_vis);
     try std.testing.expectEqual(@as(u16, 6), vp.screen.?.cursor.row);
     try std.testing.expectEqual(@as(u16, 15), vp.screen.?.cursor.col);
 
-    const header_row = vp.screen.?.readCell(0, 3).?;
-    _ = header_row;
     var header_chars: [512]u8 = undefined;
     var header_len: usize = 0;
     var col: u16 = 0;
@@ -1022,7 +1025,7 @@ test "TRM-RND-001.S3 floating VM renders agent background, border, sanitized hea
         header_len += cell.char.grapheme.len;
     }
     const header_text = header_chars[0..header_len];
-    try std.testing.expect(std.mem.indexOf(u8, header_text, "[ VM \u{00B7} sandboxx ]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header_text, "[ VM \u{00B7} sandbox ]") != null);
     try std.testing.expect(std.mem.indexOf(u8, header_text, "Alt+G agent") != null);
     try std.testing.expect(std.mem.indexOf(u8, header_text, "HIDDEN") == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, header_text, 0x1b) == null);
