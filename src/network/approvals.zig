@@ -19,6 +19,13 @@ pub const ActionOutcome = enum {
     backend_error,
 };
 
+/// Aggregate outcome of a batched approve/dismiss action.
+pub const BatchOutcome = struct {
+    attempted: usize = 0,
+    succeeded: usize = 0,
+    failed: usize = 0,
+};
+
 /// One open approval with its currently selected grant option index.
 pub const ApprovalItem = struct {
     request: sandbox.backend.ApprovalRequest,
@@ -39,6 +46,8 @@ pub const ApprovalItem = struct {
         return self.request.sandbox_name;
     }
 };
+
+const ResponseMode = enum { grant, dismiss };
 
 const OptionTokenClass = struct {
     has_dismiss: bool = false,
@@ -126,10 +135,10 @@ pub fn dismissOption(request: *const sandbox.backend.ApprovalRequest) ?*const sa
 /// Approval inspection and explicit host-user response state (`NET-APR-001`).
 /// Owns filtered approvals for one active sandbox and never invokes mutating
 /// backend calls without explicit `.host_user_key` authorization and validation.
-/// @implements(NET-APR-001#26366fe1)
+/// @implements(NET-APR-001#68209b08)
 /// @implements(NET-APR-001.I1#e781e5c2)
 /// @implements(NET-APR-001.I2#0a683dc0)
-/// @implements(NET-APR-001.I3#15dcfa15)
+/// @implements(NET-APR-001.I3#c1d58a35)
 /// @implements(NET-APR-001.I4#ff40903b)
 /// @implements(NET-APR-001.I5#48c99ef5)
 /// @implements(NET-APR-001.I6#76784fe6)
@@ -139,8 +148,10 @@ pub const ApprovalStore = struct {
     sandbox_name: []u8,
     items: std.ArrayListUnmanaged(ApprovalItem) = .empty,
     selected: usize = 0,
+    checked_ids: std.ArrayListUnmanaged([]u8) = .empty,
     notice_text: ?[]u8 = null,
     error_text: ?[]u8 = null,
+    success_text: ?[]u8 = null,
     responses: u64 = 0,
     counter_updates: u64 = 0,
     consumed_counter_updates: u64 = 0,
@@ -154,14 +165,12 @@ pub const ApprovalStore = struct {
         };
     }
 
-    /// Free approvals, feedback strings and the sandbox name.
+    /// Free approvals, checklist marks, feedback strings and the sandbox name.
     pub fn deinit(self: *ApprovalStore) void {
         self.freeItems();
-        if (self.notice_text) |text| self.allocator.free(text);
-        if (self.error_text) |text| self.allocator.free(text);
+        self.freeChecked();
+        self.clearFeedback();
         self.allocator.free(self.sandbox_name);
-        self.notice_text = null;
-        self.error_text = null;
         self.* = undefined;
     }
 
@@ -171,31 +180,64 @@ pub const ApprovalStore = struct {
         self.items = .empty;
     }
 
+    fn freeChecked(self: *ApprovalStore) void {
+        for (self.checked_ids.items) |id| self.allocator.free(id);
+        self.checked_ids.deinit(self.allocator);
+        self.checked_ids = .empty;
+    }
+
     fn clearFeedback(self: *ApprovalStore) void {
-        if (self.notice_text) |text| self.allocator.free(text);
-        if (self.error_text) |text| self.allocator.free(text);
-        self.notice_text = null;
-        self.error_text = null;
+        if (self.notice_text) |text| {
+            self.allocator.free(text);
+            self.notice_text = null;
+        }
+        if (self.error_text) |text| {
+            self.allocator.free(text);
+            self.error_text = null;
+        }
+        if (self.success_text) |text| {
+            self.allocator.free(text);
+            self.success_text = null;
+        }
+    }
+
+    fn replaceFeedback(
+        self: *ApprovalStore,
+        success_raw: ?[]const u8,
+        error_raw: ?[]const u8,
+        notice_raw: ?[]const u8,
+    ) Error!void {
+        var clean_success: ?[]u8 = null;
+        errdefer if (clean_success) |text| self.allocator.free(text);
+        if (success_raw) |text| {
+            clean_success = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        }
+        var clean_error: ?[]u8 = null;
+        errdefer if (clean_error) |text| self.allocator.free(text);
+        if (error_raw) |text| {
+            clean_error = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        }
+        var clean_notice: ?[]u8 = null;
+        errdefer if (clean_notice) |text| self.allocator.free(text);
+        if (notice_raw) |text| {
+            clean_notice = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        }
+        self.clearFeedback();
+        self.success_text = clean_success;
+        self.error_text = clean_error;
+        self.notice_text = clean_notice;
     }
 
     fn setInlineNotice(self: *ApprovalStore, text: []const u8) Error!void {
-        const clean = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
-        if (self.notice_text) |old| self.allocator.free(old);
-        if (self.error_text) |old| {
-            self.allocator.free(old);
-            self.error_text = null;
-        }
-        self.notice_text = clean;
+        try self.replaceFeedback(null, null, text);
     }
 
     fn setInlineError(self: *ApprovalStore, text: []const u8) Error!void {
-        const clean = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
-        if (self.error_text) |old| self.allocator.free(old);
-        if (self.notice_text) |old| {
-            self.allocator.free(old);
-            self.notice_text = null;
-        }
-        self.error_text = clean;
+        try self.replaceFeedback(null, text, null);
+    }
+
+    fn setSuccess(self: *ApprovalStore, text: []const u8) Error!void {
+        try self.replaceFeedback(text, null, null);
     }
 
     fn setBackendError(self: *ApprovalStore, prefix: []const u8, be: *const sandbox.backend.BackendError) Error!void {
@@ -224,6 +266,127 @@ pub const ApprovalStore = struct {
             self.selected = 0;
         } else if (self.selected >= self.items.items.len) {
             self.selected = self.items.items.len - 1;
+        }
+        self.pruneChecked();
+    }
+
+    fn pruneChecked(self: *ApprovalStore) void {
+        var write: usize = 0;
+        for (self.checked_ids.items) |id| {
+            var keep = false;
+            for (self.items.items) |*item| {
+                if (std.mem.eql(u8, item.id(), id)) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (keep) {
+                self.checked_ids.items[write] = id;
+                write += 1;
+            } else {
+                self.allocator.free(id);
+            }
+        }
+        self.checked_ids.items.len = write;
+    }
+
+    fn findItemIndex(self: *const ApprovalStore, id: []const u8) ?usize {
+        for (self.items.items, 0..) |*item, index| {
+            if (std.mem.eql(u8, item.id(), id)) return index;
+        }
+        return null;
+    }
+
+    fn removeCheckedId(self: *ApprovalStore, id: []const u8) bool {
+        for (self.checked_ids.items, 0..) |checked, index| {
+            if (std.mem.eql(u8, checked, id)) {
+                _ = self.checked_ids.orderedRemove(index);
+                self.allocator.free(checked);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn removeItemById(self: *ApprovalStore, id: []const u8) bool {
+        const index = self.findItemIndex(id) orelse return false;
+        var removed = self.items.orderedRemove(index);
+        removed.request.deinit(self.allocator);
+        if (self.items.items.len == 0) {
+            self.selected = 0;
+        } else if (self.selected >= self.items.items.len) {
+            self.selected = self.items.items.len - 1;
+        }
+        return true;
+    }
+
+    /// True when the approval with `id` has a multi-select checklist mark.
+    pub fn isChecked(self: *const ApprovalStore, id: []const u8) bool {
+        for (self.checked_ids.items) |checked| {
+            if (std.mem.eql(u8, checked, id)) return true;
+        }
+        return false;
+    }
+
+    /// True when the approval at `index` is marked in the checklist.
+    pub fn isCheckedAt(self: *const ApprovalStore, index: usize) bool {
+        const item = self.itemAt(index) orelse return false;
+        return self.isChecked(item.id());
+    }
+
+    /// Number of approval IDs currently marked.
+    pub fn checkedCount(self: *const ApprovalStore) usize {
+        return self.checked_ids.items.len;
+    }
+
+    /// Clear every checklist mark.
+    pub fn clearChecked(self: *ApprovalStore) void {
+        for (self.checked_ids.items) |id| self.allocator.free(id);
+        self.checked_ids.items.len = 0;
+    }
+
+    /// Space: toggle the checklist mark on the currently focused approval.
+    pub fn toggleCheckedSelected(self: *ApprovalStore) Error!void {
+        const item = self.selectedItem() orelse return;
+        if (self.removeCheckedId(item.id())) return;
+        const copy = self.allocator.dupe(u8, item.id()) catch return error.OutOfMemory;
+        errdefer self.allocator.free(copy);
+        self.checked_ids.append(self.allocator, copy) catch return error.OutOfMemory;
+    }
+
+    /// Shift+A: mark all pending approvals, or clear all when every row is marked.
+    pub fn toggleCheckAll(self: *ApprovalStore) Error!void {
+        if (self.items.items.len == 0) {
+            self.clearChecked();
+            return;
+        }
+        var all_checked = true;
+        for (self.items.items) |*item| {
+            if (!self.isChecked(item.id())) {
+                all_checked = false;
+                break;
+            }
+        }
+        if (all_checked) {
+            self.clearChecked();
+            return;
+        }
+        const start_len = self.checked_ids.items.len;
+        var missing: usize = 0;
+        for (self.items.items) |*item| {
+            if (!self.isChecked(item.id())) missing += 1;
+        }
+        self.checked_ids.ensureUnusedCapacity(self.allocator, missing) catch return error.OutOfMemory;
+        for (self.items.items) |*item| {
+            if (self.isChecked(item.id())) continue;
+            const copy = self.allocator.dupe(u8, item.id()) catch {
+                while (self.checked_ids.items.len > start_len) {
+                    const popped = self.checked_ids.pop().?;
+                    self.allocator.free(popped);
+                }
+                return error.OutOfMemory;
+            };
+            self.checked_ids.appendAssumeCapacity(copy);
         }
     }
 
@@ -261,6 +424,11 @@ pub const ApprovalStore = struct {
     /// Sanitized inline error shown in the dialog, if any.
     pub fn inlineError(self: *const ApprovalStore) ?[]const u8 {
         return self.error_text;
+    }
+
+    /// Sanitized green confirmation banner shown in the dialog, if any.
+    pub fn success(self: *const ApprovalStore) ?[]const u8 {
+        return self.success_text;
     }
 
     /// Number of successful approval responses.
@@ -378,7 +546,7 @@ pub const ApprovalStore = struct {
         self: *ApprovalStore,
         backend: sandbox.backend.SbxBackend,
         origin: security.authz.Origin,
-        mode: enum { grant, dismiss },
+        mode: ResponseMode,
     ) Error!ActionOutcome {
         _ = security.authz.authorize(origin, .approval_response) catch return error.ExplicitHostUserActionRequired;
         if (self.selected >= self.items.items.len) {
@@ -404,10 +572,13 @@ pub const ApprovalStore = struct {
             try self.setInlineError("invalid option identifier");
             return error.InvalidOptionId;
         };
+        const id_copy = self.allocator.dupe(u8, item.request.id) catch return error.OutOfMemory;
+        defer self.allocator.free(id_copy);
         self.clearFeedback();
 
         switch (backend.respondApproval(self.allocator, item.request.id, option.id)) {
             .ok => {
+                _ = self.removeCheckedId(id_copy);
                 var removed = self.items.orderedRemove(self.selected);
                 removed.request.deinit(self.allocator);
                 if (self.items.items.len == 0) {
@@ -417,6 +588,13 @@ pub const ApprovalStore = struct {
                 }
                 self.responses +|= 1;
                 self.counter_updates +|= 1;
+                const summary = std.fmt.allocPrint(
+                    self.allocator,
+                    "\u{2713} {s} {s}",
+                    .{ if (mode == .grant) "Approved" else "Dismissed", id_copy },
+                ) catch return error.OutOfMemory;
+                defer self.allocator.free(summary);
+                try self.setSuccess(summary);
                 return .responded;
             },
             .err => |be_val| {
@@ -443,7 +621,7 @@ pub const ApprovalStore = struct {
     }
 
     /// Approve the selected approval with its selected grant option (y).
-    /// @implements(NET-APR-001.I3#15dcfa15)
+    /// @implements(NET-APR-001.I3#c1d58a35)
     /// @implements(NET-APR-001.I4#ff40903b)
     /// @implements(NET-APR-001.I5#48c99ef5)
     /// @implements(NET-APR-001.I6#76784fe6)
@@ -453,13 +631,191 @@ pub const ApprovalStore = struct {
     }
 
     /// Dismiss the selected approval with its dismiss option (x).
-    /// @implements(NET-APR-001.I3#15dcfa15)
+    /// @implements(NET-APR-001.I3#c1d58a35)
     /// @implements(NET-APR-001.I4#ff40903b)
     /// @implements(NET-APR-001.I5#48c99ef5)
     /// @implements(NET-APR-001.I6#76784fe6)
     /// @implements(NET-APR-001.E1#de6b5000)
     pub fn dismissSelected(self: *ApprovalStore, backend: sandbox.backend.SbxBackend, origin: security.authz.Origin) Error!ActionOutcome {
         return self.respondSelected(backend, origin, .dismiss);
+    }
+
+    /// Approve every checked approval (or the focused approval when none are
+    /// checked), invoking `respondApproval` individually for each in list order.
+    /// @implements(NET-APR-001.I3#c1d58a35)
+    /// @implements(NET-APR-001.I4#ff40903b)
+    /// @implements(NET-APR-001.S3#9520b95c)
+    pub fn approveBatch(self: *ApprovalStore, backend: sandbox.backend.SbxBackend, origin: security.authz.Origin) Error!BatchOutcome {
+        return self.respondBatch(backend, origin, .grant);
+    }
+
+    /// Dismiss every checked approval (or the focused approval when none are
+    /// checked), invoking `respondApproval` individually for each in list order.
+    /// @implements(NET-APR-001.I3#c1d58a35)
+    /// @implements(NET-APR-001.I4#ff40903b)
+    pub fn dismissBatch(self: *ApprovalStore, backend: sandbox.backend.SbxBackend, origin: security.authz.Origin) Error!BatchOutcome {
+        return self.respondBatch(backend, origin, .dismiss);
+    }
+
+    fn respondBatch(
+        self: *ApprovalStore,
+        backend: sandbox.backend.SbxBackend,
+        origin: security.authz.Origin,
+        mode: ResponseMode,
+    ) Error!BatchOutcome {
+        _ = security.authz.authorize(origin, .approval_response) catch return error.ExplicitHostUserActionRequired;
+        self.pruneChecked();
+        if (self.checked_ids.items.len == 0) {
+            const outcome = try self.respondSelected(backend, origin, mode);
+            return switch (outcome) {
+                .responded => .{ .attempted = 1, .succeeded = 1, .failed = 0 },
+                .inline_notice, .backend_error => .{ .attempted = 1, .succeeded = 0, .failed = 1 },
+            };
+        }
+
+        var target_ids: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (target_ids.items) |id| self.allocator.free(id);
+            target_ids.deinit(self.allocator);
+        }
+        for (self.items.items) |*item| {
+            if (!self.isChecked(item.id())) continue;
+            const copy = self.allocator.dupe(u8, item.id()) catch return error.OutOfMemory;
+            target_ids.append(self.allocator, copy) catch {
+                self.allocator.free(copy);
+                return error.OutOfMemory;
+            };
+        }
+        if (target_ids.items.len == 0) {
+            const outcome = try self.respondSelected(backend, origin, mode);
+            return switch (outcome) {
+                .responded => .{ .attempted = 1, .succeeded = 1, .failed = 0 },
+                .inline_notice, .backend_error => .{ .attempted = 1, .succeeded = 0, .failed = 1 },
+            };
+        }
+
+        const succeeded_flags = self.allocator.alloc(bool, target_ids.items.len) catch return error.OutOfMemory;
+        defer self.allocator.free(succeeded_flags);
+        @memset(succeeded_flags, false);
+
+        var succeeded: usize = 0;
+        var failed: usize = 0;
+        var had_error = false;
+        var first_detail: ?[]u8 = null;
+        defer if (first_detail) |detail| self.allocator.free(detail);
+
+        for (target_ids.items, 0..) |target_id, target_index| {
+            const index = self.findItemIndex(target_id) orelse {
+                failed += 1;
+                continue;
+            };
+            const item = &self.items.items[index];
+            var option: ?*const sandbox.backend.ApprovalOption = null;
+            switch (mode) {
+                .grant => {
+                    const grant_count = grantOptionCount(&item.request);
+                    if (grant_count == 0) {
+                        failed += 1;
+                        if (first_detail == null) first_detail = self.allocator.dupe(u8, "no grant option offered") catch null;
+                        continue;
+                    }
+                    option = nthGrantOption(&item.request, item.selected_grant % grant_count);
+                },
+                .dismiss => {
+                    option = dismissOption(&item.request);
+                    if (option == null) {
+                        failed += 1;
+                        if (first_detail == null) first_detail = self.allocator.dupe(u8, "no dismiss option offered") catch null;
+                        continue;
+                    }
+                },
+            }
+            const selected_option = option.?;
+            security.input.validateApprovalId(item.request.id) catch {
+                failed += 1;
+                had_error = true;
+                if (first_detail == null) first_detail = self.allocator.dupe(u8, "invalid approval identifier") catch null;
+                continue;
+            };
+            security.input.validateOptionId(selected_option.id) catch {
+                failed += 1;
+                had_error = true;
+                if (first_detail == null) first_detail = self.allocator.dupe(u8, "invalid option identifier") catch null;
+                continue;
+            };
+
+            switch (backend.respondApproval(self.allocator, item.request.id, selected_option.id)) {
+                .ok => {
+                    _ = self.removeCheckedId(target_id);
+                    _ = self.removeItemById(target_id);
+                    self.responses +|= 1;
+                    self.counter_updates +|= 1;
+                    succeeded += 1;
+                    succeeded_flags[target_index] = true;
+                },
+                .err => |be_val| {
+                    var be = be_val;
+                    defer be.deinit(self.allocator);
+                    failed += 1;
+                    had_error = true;
+                    if (first_detail == null) {
+                        const stderr = be.sanitizedStderr();
+                        first_detail = if (stderr.len > 0)
+                            std.fmt.allocPrint(self.allocator, "approval response failed: {s}: {s}", .{ be.summary(), stderr }) catch null
+                        else
+                            std.fmt.allocPrint(self.allocator, "approval response failed: {s}", .{be.summary()}) catch null;
+                    }
+                },
+            }
+        }
+
+        if (had_error) {
+            self.refreshAfterFailure(backend);
+            for (target_ids.items, 0..) |id, index| {
+                if (succeeded_flags[index]) _ = self.removeItemById(id);
+            }
+            self.pruneChecked();
+        }
+
+        const action: []const u8 = if (mode == .grant) "Approved" else "Dismissed";
+        const summary = std.fmt.allocPrint(
+            self.allocator,
+            "{s} {d}/{d}",
+            .{ action, succeeded, target_ids.items.len },
+        ) catch return error.OutOfMemory;
+        defer self.allocator.free(summary);
+
+        var success_buf: [160]u8 = undefined;
+        const success_raw: ?[]const u8 = if (succeeded > 0)
+            std.fmt.bufPrint(&success_buf, "\u{2713} {s}", .{summary}) catch null
+        else
+            null;
+        var error_raw: ?[]u8 = null;
+        defer if (error_raw) |text| self.allocator.free(text);
+        var notice_raw: ?[]u8 = null;
+        defer if (notice_raw) |text| self.allocator.free(text);
+        if (failed > 0) {
+            const detail = first_detail orelse "failed";
+            if (had_error) {
+                error_raw = std.fmt.allocPrint(
+                    self.allocator,
+                    "{s} ({d} failed): {s}",
+                    .{ summary, failed, detail },
+                ) catch return error.OutOfMemory;
+            } else {
+                notice_raw = std.fmt.allocPrint(
+                    self.allocator,
+                    "{s} ({d} skipped): {s}",
+                    .{ summary, failed, detail },
+                ) catch return error.OutOfMemory;
+            }
+        }
+        try self.replaceFeedback(success_raw, error_raw, notice_raw);
+        return .{
+            .attempted = target_ids.items.len,
+            .succeeded = succeeded,
+            .failed = failed,
+        };
     }
 
     /// Update a status bar state's open-approval counter from this store.
@@ -604,7 +960,7 @@ test "NET-APR-001.I2 token classifier prevents grant/dismiss substring inversion
 
 test "NET-APR-001.I2 grant-like non-dismiss options refuse x without backend call" {
     // @test(NET-APR-001.I2#0a683dc0)
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const json =
         "[{\"id\":\"apr-non\",\"title\":\"Non dismiss\",\"sandbox_name\":\"s\",\"options\":[" ++
@@ -628,7 +984,7 @@ test "NET-APR-001.I2 grant-like non-dismiss options refuse x without backend cal
 
 test "NET-APR-001.I2 dismiss-only cancel/decline/reject/deny options refuse y without backend call" {
     // @test(NET-APR-001.I2#0a683dc0)
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const json =
         "[{\"id\":\"apr-dismiss-only\",\"title\":\"Dismiss only\",\"sandbox_name\":\"s\",\"options\":[" ++
@@ -704,7 +1060,7 @@ test "NET-APR-001.I2 reads option ids and labels exclusively from JSON fixtures"
 }
 
 test "NET-APR-001.I3 cycles grant options and shows sanitized inline notices without backend calls" {
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const multi_json = try readFixture(allocator, "testdata/sbx/json/approval_ls.json");
     defer allocator.free(multi_json);
@@ -933,6 +1289,7 @@ const FlakyRespondBackend = struct {
     respond_calls: usize = 0,
     next_approvals_json: ?[]const u8 = null,
     fail_list_call: ?usize = null,
+    only_fail_id: ?[]const u8 = null,
 
     fn asBackend(self: *FlakyRespondBackend) sandbox.backend.SbxBackend {
         return .{ .ctx = self, .vtable = &vtable };
@@ -955,10 +1312,15 @@ const FlakyRespondBackend = struct {
         }
         return self.fake.asBackend().listApprovals(allocator);
     }
-    fn respondApproval(ctx: *anyopaque, allocator: std.mem.Allocator, _: []const u8, _: []const u8) sandbox.backend.Outcome(void) {
+    fn respondApproval(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, option_id: []const u8) sandbox.backend.Outcome(void) {
         const self: *FlakyRespondBackend = @ptrCast(@alignCast(ctx));
         self.respond_calls += 1;
         if (self.next_approvals_json) |json| self.fake.fixtures.approvals_json = json;
+        if (self.only_fail_id) |fail_id| {
+            if (!std.mem.eql(u8, id, fail_id)) {
+                return self.fake.asBackend().respondApproval(allocator, id, option_id);
+            }
+        }
         const stderr = allocator.dupe(u8, "\x1b[31mexpired\x1b[0m\r\n") catch return .{ .err = .{ .kind = .io_failed } };
         return .{ .err = .{ .kind = .non_zero_exit, .stderr = stderr } };
     }
@@ -1099,4 +1461,165 @@ test "NET-APR-001.E1 backend failure refresh paths pass checkAllAllocationFailur
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.runRefreshSuccess, .{});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.runRefreshFailure, .{});
+}
+
+const three_approvals_json =
+    "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+    "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}," ++
+    "{\"id\":\"apr-3\",\"title\":\"Third\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a3-allow-1\",\"label\":\"Allow once\"},{\"id\":\"a3-allow-2\",\"label\":\"Allow persist\"},{\"id\":\"a3-dismiss\",\"label\":\"Dismiss\"}]}]";
+
+test "NET-APR-001.I3 I4 checklist toggle, select-all and prune on refresh" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(NET-APR-001.I4#ff40903b)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = three_approvals_json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+    try std.testing.expectEqual(@as(usize, 3), store.count());
+    try std.testing.expectEqual(@as(usize, 0), store.checkedCount());
+
+    try store.toggleCheckedSelected();
+    try std.testing.expect(store.isChecked("apr-1"));
+    try std.testing.expectEqual(@as(usize, 1), store.checkedCount());
+    try store.toggleCheckedSelected();
+    try std.testing.expect(!store.isChecked("apr-1"));
+    try std.testing.expectEqual(@as(usize, 0), store.checkedCount());
+
+    try store.toggleCheckAll();
+    try std.testing.expectEqual(@as(usize, 3), store.checkedCount());
+    try std.testing.expect(store.isChecked("apr-1"));
+    try std.testing.expect(store.isChecked("apr-2"));
+    try std.testing.expect(store.isChecked("apr-3"));
+    try store.toggleCheckAll();
+    try std.testing.expectEqual(@as(usize, 0), store.checkedCount());
+
+    store.moveDown();
+    try store.toggleCheckedSelected();
+    try std.testing.expect(store.isChecked("apr-2"));
+    try store.toggleCheckAll();
+    try std.testing.expectEqual(@as(usize, 3), store.checkedCount());
+
+    // Refresh/resync pruning drops marks for approvals that vanished.
+    const shrunk = "[{\"id\":\"apr-3\",\"title\":\"Third\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a3-allow-1\",\"label\":\"Allow once\"},{\"id\":\"a3-dismiss\",\"label\":\"Dismiss\"}]}]";
+    fake.fixtures.approvals_json = shrunk;
+    try store.loadFromBackend(fake.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expectEqual(@as(usize, 1), store.checkedCount());
+    try std.testing.expect(store.isChecked("apr-3"));
+    try std.testing.expect(!store.isChecked("apr-1"));
+    try std.testing.expect(!store.isChecked("apr-2"));
+
+    const only_first_json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}]";
+    const parsed = try sandbox.json_parsers.parseApprovalLs(allocator, only_first_json);
+    try store.replaceFromOwnedApprovals(parsed);
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expectEqual(@as(usize, 0), store.checkedCount());
+}
+
+test "NET-APR-001.S3 batch approves checked approvals individually and leaves unchecked open" {
+    // @test(NET-APR-001.S3#9520b95c)
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(NET-APR-001.I4#ff40903b)
+    // @test(NET-APR-001.I5#48c99ef5)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = three_approvals_json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+
+    try store.toggleCheckedSelected(); // apr-1
+    store.moveDown();
+    store.moveDown();
+    try std.testing.expectEqualStrings("apr-3", store.selectedItem().?.id());
+    store.cycleGrantNext();
+    try store.toggleCheckedSelected(); // apr-3 with grant index 1
+    try std.testing.expectEqual(@as(usize, 2), store.checkedCount());
+
+    const outcome = try store.approveBatch(fake.asBackend(), .host_user_key);
+    try std.testing.expectEqual(@as(usize, 2), outcome.attempted);
+    try std.testing.expectEqual(@as(usize, 2), outcome.succeeded);
+    try std.testing.expectEqual(@as(usize, 0), outcome.failed);
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_responses);
+    try std.testing.expectEqualStrings("apr-3", fake.lastApprovalId());
+    try std.testing.expectEqualStrings("a3-allow-2", fake.lastOptionId());
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expectEqualStrings("apr-2", store.selectedItem().?.id());
+    try std.testing.expectEqual(@as(usize, 0), store.checkedCount());
+    try std.testing.expectEqualStrings("\u{2713} Approved 2/2", store.success().?);
+    try std.testing.expectEqual(@as(u64, 2), store.responseCount());
+    try std.testing.expectEqual(@as(u64, 2), store.counterUpdates());
+}
+
+test "NET-APR-001.I3 batch dismiss preserves failed checked item and reports partial counts" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(NET-APR-001.E1#de6b5000)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = three_approvals_json });
+    var flaky = FlakyRespondBackend{ .fake = &fake, .only_fail_id = "apr-2" };
+    const sx = flaky.asBackend();
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(sx);
+    try store.toggleCheckAll();
+
+    const outcome = try store.dismissBatch(sx, .host_user_key);
+    try std.testing.expectEqual(@as(usize, 3), outcome.attempted);
+    try std.testing.expectEqual(@as(usize, 2), outcome.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), outcome.failed);
+    try std.testing.expectEqual(@as(usize, 3), flaky.respond_calls);
+    try std.testing.expectEqual(@as(usize, 2), flaky.list_calls); // initial load + failure refresh
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expectEqualStrings("apr-2", store.itemAt(0).?.id());
+    try std.testing.expectEqual(@as(usize, 1), store.checkedCount());
+    try std.testing.expect(store.isChecked("apr-2"));
+    try std.testing.expectEqualStrings("\u{2713} Dismissed 2/3", store.success().?);
+    const err_text = store.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "Dismissed 2/3 (1 failed)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "expired") != null);
+    try expectSafe(err_text);
+}
+
+test "NET-APR-001.I3 batch skips checked approval with no offered option without backend call" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-no-dismiss\",\"title\":\"Grant only\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"}]}," ++
+        "{\"id\":\"apr-dismissable\",\"title\":\"Dismissable\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+    try store.toggleCheckAll();
+
+    const outcome = try store.dismissBatch(fake.asBackend(), .host_user_key);
+    try std.testing.expectEqual(@as(usize, 2), outcome.attempted);
+    try std.testing.expectEqual(@as(usize, 1), outcome.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), outcome.failed);
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_responses);
+    try std.testing.expectEqualStrings("apr-dismissable", fake.lastApprovalId());
+    try std.testing.expectEqualStrings("opt-dismiss", fake.lastOptionId());
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+    try std.testing.expectEqualStrings("apr-no-dismiss", store.itemAt(0).?.id());
+    try std.testing.expect(store.isChecked("apr-no-dismiss"));
+    try std.testing.expectEqualStrings("\u{2713} Dismissed 1/2", store.success().?);
+    try std.testing.expect(store.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, store.notice().?, "no dismiss option offered") != null);
+}
+
+test "NET-APR-001.I3 checklist and batch operations pass checkAllAllocationFailures" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    const Impl = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = three_approvals_json });
+            var store = try ApprovalStore.init(allocator, "s");
+            defer store.deinit();
+            try store.loadFromBackend(fake.asBackend());
+            try store.toggleCheckedSelected();
+            try store.toggleCheckAll();
+            _ = try store.approveBatch(fake.asBackend(), .host_user_key);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }

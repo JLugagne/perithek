@@ -19,6 +19,7 @@ pub const Key = union(enum) {
     escape,
     enter,
     backspace,
+    space,
     char: u8,
 };
 
@@ -38,8 +39,8 @@ pub const AllowHostCallback = struct {
 
 /// Notifications and Approvals modal state machine combining pinned approvals
 /// and the bounded notification feed (`NET-APR-001`, `NET-NTF-001`).
-/// @implements(NET-APR-001#26366fe1)
-/// @implements(NET-APR-001.I3#15dcfa15)
+/// @implements(NET-APR-001#68209b08)
+/// @implements(NET-APR-001.I3#c1d58a35)
 /// @implements(NET-APR-001.I5#48c99ef5)
 /// @implements(NET-NTF-001#1d8f1e2f)
 /// @implements(NET-NTF-001.I4#0856a3be)
@@ -63,7 +64,7 @@ pub const NotifsDialog = struct {
         };
     }
 
-    /// Free approvals and internal state.
+    /// Free approvals, checklist marks and internal state.
     pub fn deinit(self: *NotifsDialog) void {
         self.approvals.deinit();
         self.* = undefined;
@@ -122,7 +123,7 @@ pub const NotifsDialog = struct {
 
     /// Handle one normalized key event. `Tab` switches sections; navigation and
     /// action keys apply to the focused section.
-    /// @implements(NET-APR-001.I3#15dcfa15)
+    /// @implements(NET-APR-001.I3#c1d58a35)
     /// @implements(NET-APR-001.I5#48c99ef5)
     /// @implements(NET-NTF-001.I5#fb24092c)
     pub fn handleKey(
@@ -142,21 +143,31 @@ pub const NotifsDialog = struct {
                 .char => |ch| switch (ch) {
                     'j' => self.approvals.moveDown(),
                     'k' => self.approvals.moveUp(),
+                    ' ' => try self.approvals.toggleCheckedSelected(),
+                    'A' => try self.approvals.toggleCheckAll(),
                     'y' => {
-                        const outcome = try self.approvals.approveSelected(backend, origin);
-                        if (outcome == .responded) {
+                        const outcome = try self.approvals.approveBatch(backend, origin);
+                        if (outcome.succeeded > 0) {
                             _ = self.approvals.consumeCounterUpdate();
                             self.syncTuiCounters();
                         }
                     },
                     'x' => {
-                        const outcome = try self.approvals.dismissSelected(backend, origin);
-                        if (outcome == .responded) {
+                        const outcome = try self.approvals.dismissBatch(backend, origin);
+                        if (outcome.succeeded > 0) {
                             _ = self.approvals.consumeCounterUpdate();
                             self.syncTuiCounters();
                         }
                     },
                     else => {},
+                },
+                .space => try self.approvals.toggleCheckedSelected(),
+                .enter => {
+                    const outcome = try self.approvals.approveBatch(backend, origin);
+                    if (outcome.succeeded > 0) {
+                        _ = self.approvals.consumeCounterUpdate();
+                        self.syncTuiCounters();
+                    }
                 },
                 .down => self.approvals.moveDown(),
                 .up => self.approvals.moveUp(),
@@ -241,7 +252,7 @@ fn drawSanitizedText(
 /// Uses a per-frame arena for sanitized grapheme slices and computes display
 /// column widths strictly via `vaxis.unicode.graphemeIterator` + `vaxis.gwidth`.
 /// @implements(NET-NTF-001.I4#0856a3be)
-/// @implements(NET-APR-001.I3#15dcfa15)
+/// @implements(NET-APR-001.I3#c1d58a35)
 pub const NotifsDialogRenderer = struct {
     arena: std.heap.ArenaAllocator,
 
@@ -346,7 +357,7 @@ pub const NotifsDialogRenderer = struct {
                         const item = dialog.approvals.itemAt(index).?;
                         const row: u16 = content_top + 1 + @as(u16, @intCast(offset));
                         const selected = index == dialog.approvals.selectedIndex();
-                        const marker = if (selected) "> [!] " else "  [!] ";
+                        const marker = if (selected) "> " else "  ";
                         const marker_cols = try drawSanitizedText(
                             win,
                             arena,
@@ -354,10 +365,27 @@ pub const NotifsDialogRenderer = struct {
                             row,
                             marker,
                             inner_w,
-                            tui.tokens.warning_color,
+                            if (selected) tui.tokens.warning_color else tui.tokens.text_secondary,
                             bg,
-                            true,
+                            selected,
                         );
+                        var detail_col: u16 = inner_x + @as(u16, @intCast(marker_cols));
+                        var remaining_w: u16 = inner_w -| @as(u16, @intCast(marker_cols));
+                        const checked = dialog.approvals.isChecked(item.id());
+                        const checkbox = if (checked) "[x] " else "[ ] ";
+                        const checkbox_cols = try drawSanitizedText(
+                            win,
+                            arena,
+                            detail_col,
+                            row,
+                            checkbox,
+                            remaining_w,
+                            if (checked) tui.tokens.success_color else tui.tokens.text_secondary,
+                            bg,
+                            checked,
+                        );
+                        detail_col += @as(u16, @intCast(checkbox_cols));
+                        remaining_w -|= @as(u16, @intCast(checkbox_cols));
                         const grant_count = approvals.grantOptionCount(&item.request);
                         const clean_title = security.display.sanitizeUiText(arena, item.title()) catch return error.OutOfMemory;
                         const detail = if (grant_count > 0) blk: {
@@ -379,14 +407,14 @@ pub const NotifsDialogRenderer = struct {
                                 },
                             ) catch return error.OutOfMemory;
                         } else std.fmt.allocPrint(arena, "{s} [no grant option]", .{clean_title}) catch return error.OutOfMemory;
-                        if (marker_cols < inner_w) {
+                        if (remaining_w > 0) {
                             _ = try drawSanitizedText(
                                 win,
                                 arena,
-                                inner_x + @as(u16, @intCast(marker_cols)),
+                                detail_col,
                                 row,
                                 detail,
-                                inner_w - @as(u16, @intCast(marker_cols)),
+                                remaining_w,
                                 if (selected) fg else tui.tokens.text_secondary,
                                 bg,
                                 selected,
@@ -445,6 +473,8 @@ pub const NotifsDialogRenderer = struct {
             const status_row: u16 = win.height - 3;
             if (dialog.approvals.inlineError()) |text| {
                 _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.danger_color, bg, true);
+            } else if (dialog.approvals.success()) |text| {
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.success_color, bg, true);
             } else if (dialog.approvals.notice()) |text| {
                 _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.warning_color, bg, false);
             }
@@ -456,7 +486,7 @@ pub const NotifsDialogRenderer = struct {
                 arena,
                 inner_x,
                 footer_row,
-                "Tab section  j/k move  y approve  x dismiss  d ack  D clear  a allow",
+                "Tab section  j/k move  Space check  Shift+A all  y/Enter approve  x dismiss  d ack  D clear  a allow",
                 inner_w,
                 tui.tokens.text_secondary,
                 bg,
@@ -532,7 +562,7 @@ const CallbackCapture = struct {
 };
 
 test "NET-APR-001.I3 dialog tab switches sections and navigation/cycling/send keys work" {
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const json =
         "[{\"id\":\"a1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow-1\",\"label\":\"Allow once\"},{\"id\":\"opt-allow-2\",\"label\":\"Allow persist\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}," ++
@@ -582,7 +612,7 @@ test "NET-APR-001.I3 dialog tab switches sections and navigation/cycling/send ke
 }
 
 test "NET-APR-001.I3 dialog missing grant/dismiss option shows sanitized notice with zero backend calls" {
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const grant_only =
         "[{\"id\":\"g1\",\"title\":\"Grant only\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"}]}]";
@@ -744,7 +774,7 @@ test "NET-NTF-001.S2 pinned approval stays on top while 300 hosts arrive" {
 
 test "NET-NTF-001.I4 modal renderer sanitizes every string, uses tokens, and never overflows" {
     // @test(NET-NTF-001.I4#0856a3be)
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const json =
         "[{\"id\":\"apr-ui\",\"title\":\"wide 日本語 🚀 \\u001b]2;hijack\\u0007\u{202E} ok\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
@@ -848,7 +878,7 @@ test "NET-NTF-001.I4 renderer stays within bounds across narrow and wide viewpor
 }
 
 test "NET-APR-001.I3 NET-NTF-001.I5 non-host origins rejected at handleKey top with zero mutation" {
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     // @test(NET-NTF-001.I5#fb24092c)
     const allocator = std.testing.allocator;
     const json =
@@ -931,7 +961,7 @@ test "NET-APR-001.I3 NET-NTF-001.I5 non-host origins rejected at handleKey top w
 
 test "NET-APR-001.I2 dialog token classification refuses mismatched y/x with zero backend calls" {
     // @test(NET-APR-001.I2#0a683dc0)
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const non_dismiss_json =
         "[{\"id\":\"apr-non\",\"title\":\"Non dismiss\",\"sandbox_name\":\"s\",\"options\":[" ++
@@ -966,7 +996,7 @@ test "NET-APR-001.I2 dialog token classification refuses mismatched y/x with zer
 
 test "NET-NTF-001.I4 renderer sanitizes title and label independently preserving grant indicator" {
     // @test(NET-NTF-001.I4#0856a3be)
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
     const json =
         "[{\"id\":\"apr-spoof\",\"title\":\"api.example.com [Allow once]\\u001b]2;\",\"sandbox_name\":\"s\",\"options\":[" ++
@@ -1064,8 +1094,154 @@ test "NET-NTF-001.E1 dialog refuses <unknown> and malformed allow hosts while va
     try std.testing.expectEqualStrings("api.github.com:443", capture.capturedHost());
 }
 
+test "NET-APR-001.S3 dialog batch checklist approves checked approvals with Space and y" {
+    // @test(NET-APR-001.S3#9520b95c)
+    // @test(NET-APR-001.I3#c1d58a35)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-3\",\"title\":\"Third\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a3-allow\",\"label\":\"Allow\"},{\"id\":\"a3-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+
+    try dialog.handleKey(.space, .host_user_key, sx, .{});
+    try std.testing.expect(dialog.approvals.isChecked("apr-1"));
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx, .{});
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx, .{});
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, sx, .{});
+    try std.testing.expect(dialog.approvals.isChecked("apr-3"));
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.checkedCount());
+
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_responses);
+    try std.testing.expectEqualStrings("apr-3", fake.lastApprovalId());
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.count());
+    try std.testing.expectEqualStrings("apr-2", dialog.approvals.itemAt(0).?.id());
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.checkedCount());
+    try std.testing.expectEqualStrings("\u{2713} Approved 2/2", dialog.approvals.success().?);
+}
+
+test "NET-APR-001.I3 dialog Shift+A toggles all, Enter approves, x dismisses and refresh prunes marks" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(NET-APR-001.I5#48c99ef5)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.checkedCount());
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.checkedCount());
+
+    try dialog.handleKey(.space, .host_user_key, sx, .{});
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.checkedCount());
+    try dialog.handleKey(.enter, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.count());
+    try std.testing.expectEqualStrings("\u{2713} Approved 2/2", dialog.approvals.success().?);
+
+    // Reload a two-item list, mark both, then refresh to a shrunk list: marks pruned.
+    fake.fixtures.approvals_json = json;
+    try dialog.loadFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.checkedCount());
+    const shrunk = "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}]";
+    fake.fixtures.approvals_json = shrunk;
+    try dialog.loadFromBackend(sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.checkedCount());
+    try std.testing.expect(dialog.approvals.isChecked("apr-1"));
+    try std.testing.expect(!dialog.approvals.isChecked("apr-2"));
+
+    try dialog.handleKey(.{ .char = 'x' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.count());
+    try std.testing.expectEqualStrings("\u{2713} Dismissed 1/1", dialog.approvals.success().?);
+}
+
+test "NET-APR-001.I3 renderer shows checklist boxes, colors, footer hints and clips on narrow widths" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(NET-NTF-001.I4#0856a3be)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    try dialog.handleKey(.space, .host_user_key, sx, .{});
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NotifsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+
+    var found_checked = false;
+    var found_unchecked = false;
+    var found_footer = false;
+    var checked_green = false;
+    var row_buf: [2048]u8 = undefined;
+    for (0..screen.height) |row_usize| {
+        const row: u16 = @intCast(row_usize);
+        var used: usize = 0;
+        for (0..screen.width) |col| {
+            const cell = screen.readCell(@intCast(col), row).?;
+            const g = cell.char.grapheme;
+            if (used + g.len <= row_buf.len) {
+                @memcpy(row_buf[used .. used + g.len], g);
+                used += g.len;
+            }
+            if (cell.style.fg.eql(tui.tokens.success_color.toVaxis())) checked_green = true;
+        }
+        const line = row_buf[0..used];
+        if (std.mem.indexOf(u8, line, "[x] First") != null) found_checked = true;
+        if (std.mem.indexOf(u8, line, "[ ] Second") != null) found_unchecked = true;
+        if (std.mem.indexOf(u8, line, "Space check") != null and
+            std.mem.indexOf(u8, line, "Shift+A all") != null and
+            std.mem.indexOf(u8, line, "y/Enter approve") != null and
+            std.mem.indexOf(u8, line, "x dismiss") != null) found_footer = true;
+    }
+    try std.testing.expect(found_checked);
+    try std.testing.expect(found_unchecked);
+    try std.testing.expect(found_footer);
+    try std.testing.expect(checked_green);
+
+    const widths = [_]u16{ 1, 2, 3, 4, 5, 6, 8, 10, 16, 24, 40, 80 };
+    const heights = [_]u16{ 1, 2, 3, 4, 5, 6, 8, 12, 24 };
+    for (widths) |width| {
+        for (heights) |height| {
+            var small = try vaxis.Screen.init(allocator, .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
+            defer small.deinit(allocator);
+            try renderer.drawIntoWindow(rootWindow(&small), &dialog);
+            for (0..small.height) |row_usize| {
+                const row: u16 = @intCast(row_usize);
+                for (0..small.width) |col_usize| {
+                    const col: u16 = @intCast(col_usize);
+                    const cell = small.readCell(col, row).?;
+                    try expectCellSafe(cell.char.grapheme);
+                }
+                if (width >= 6 and height >= 6 and row > 0 and row + 1 < height) {
+                    try std.testing.expectEqualStrings("\u{2502}", small.readCell(width - 1, row).?.char.grapheme);
+                }
+            }
+        }
+    }
+}
+
 test "NET-NTF-001.I4 renderer draw passes checkAllAllocationFailures without leaks" {
     // @test(NET-NTF-001.I4#0856a3be)
+    // @test(NET-APR-001.I3#c1d58a35)
     const Impl = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
@@ -1074,6 +1250,31 @@ test "NET-NTF-001.I4 renderer draw passes checkAllAllocationFailures without lea
             defer dialog.deinit();
             try dialog.pushBlocked("blocked.example.com", 1, "reason");
             try dialog.pushDiagnostic("\x1b[31mdiag\x07\nline", 2);
+            var renderer = NotifsDialogRenderer.init(allocator);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "NET-APR-001.I3 dialog checklist flow passes checkAllAllocationFailures" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    const Impl = struct {
+        const json =
+            "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+            "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+        fn run(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+            const sx = fake.asBackend();
+            var dialog = try NotifsDialog.init(allocator, "s");
+            defer dialog.deinit();
+            try dialog.loadFromBackend(sx);
+            try dialog.handleKey(.space, .host_user_key, sx, .{});
+            try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx, .{});
+            try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx, .{});
+            var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+            defer screen.deinit(allocator);
             var renderer = NotifsDialogRenderer.init(allocator);
             defer renderer.deinit();
             try renderer.drawIntoWindow(rootWindow(&screen), &dialog);

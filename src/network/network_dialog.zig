@@ -30,6 +30,7 @@ pub const Key = union(enum) {
     escape,
     enter,
     backspace,
+    space,
     char: u8,
 };
 
@@ -81,12 +82,12 @@ fn validationMessage(err: anyerror) []const u8 {
 }
 
 /// Network policy management modal dialog state machine (`NET-POL-001`).
-/// @implements(NET-POL-001#dec96cb1)
+/// @implements(NET-POL-001#31a2c0a4)
 /// @implements(NET-POL-001.I4#a3e5e0fb)
 /// @implements(NET-POL-001.I5#5f8c6eb9)
 /// @implements(NET-POL-001.I6#0650faca)
 /// @implements(NET-POL-001.I7#f2e474de)
-/// @implements(NET-POL-001.I8#b340ad02)
+/// @implements(NET-POL-001.I8#dd84c5e2)
 /// @implements(NET-POL-001.E1#49fd0345)
 /// @implements(NET-POL-001.E2#7acc63a5)
 pub const NetworkDialog = struct {
@@ -94,6 +95,7 @@ pub const NetworkDialog = struct {
     sandbox_name: []u8,
     connections: []sandbox.backend.NetworkLogEntry = &.{},
     rules: []sandbox.backend.PolicyRule = &.{},
+    checked_hosts: std.ArrayListUnmanaged([]u8) = .empty,
     approvals: approvals.ApprovalStore,
     section: Section = .connections,
     filter: ConnectionFilter = .all,
@@ -132,6 +134,7 @@ pub const NetworkDialog = struct {
     /// Release all owned connection, rule, approval and feedback memory.
     pub fn deinit(self: *NetworkDialog) void {
         self.freeConnections();
+        self.freeCheckedHosts();
         self.freeRules();
         self.clearPending();
         self.clearFeedback();
@@ -144,6 +147,12 @@ pub const NetworkDialog = struct {
         const old = self.connections;
         self.connections = &.{};
         sandbox.backend.freeItems(sandbox.backend.NetworkLogEntry, self.allocator, old);
+    }
+
+    fn freeCheckedHosts(self: *NetworkDialog) void {
+        for (self.checked_hosts.items) |host| self.allocator.free(host);
+        self.checked_hosts.deinit(self.allocator);
+        self.checked_hosts = .empty;
     }
 
     fn freeRules(self: *NetworkDialog) void {
@@ -226,6 +235,33 @@ pub const NetworkDialog = struct {
         try self.setSuccess(raw);
     }
 
+    fn setBatchFeedback(
+        self: *NetworkDialog,
+        success_raw: ?[]const u8,
+        error_raw: ?[]const u8,
+        notice_raw: ?[]const u8,
+    ) Error!void {
+        var clean_success: ?[]u8 = null;
+        errdefer if (clean_success) |text| self.allocator.free(text);
+        if (success_raw) |text| {
+            clean_success = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        }
+        var clean_error: ?[]u8 = null;
+        errdefer if (clean_error) |text| self.allocator.free(text);
+        if (error_raw) |text| {
+            clean_error = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        }
+        var clean_notice: ?[]u8 = null;
+        errdefer if (clean_notice) |text| self.allocator.free(text);
+        if (notice_raw) |text| {
+            clean_notice = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        }
+        self.clearFeedback();
+        self.success_text = clean_success;
+        self.error_text = clean_error;
+        self.notice_text = clean_notice;
+    }
+
     fn setBackendError(self: *NetworkDialog, prefix: []const u8, be: *const sandbox.backend.BackendError) Error!void {
         const stderr = be.sanitizedStderr();
         const raw = if (stderr.len > 0)
@@ -257,7 +293,7 @@ pub const NetworkDialog = struct {
     /// Sanitized green success/status feedback currently displayed, if any.
     pub fn success(self: *const NetworkDialog) ?[]const u8 {
         if (self.success_text) |text| return text;
-        return null;
+        return self.approvals.success();
     }
 
     /// Attach optional TUI counter holders.
@@ -294,6 +330,143 @@ pub const NetworkDialog = struct {
         }
     }
 
+    /// True when `host` has a checklist mark in the Connections tab.
+    pub fn isHostChecked(self: *const NetworkDialog, host: []const u8) bool {
+        for (self.checked_hosts.items) |checked| {
+            if (std.mem.eql(u8, checked, host)) return true;
+        }
+        return false;
+    }
+
+    /// Number of connection hosts currently marked.
+    pub fn checkedHostCount(self: *const NetworkDialog) usize {
+        return self.checked_hosts.items.len;
+    }
+
+    fn removeCheckedHost(self: *NetworkDialog, host: []const u8) bool {
+        for (self.checked_hosts.items, 0..) |checked, index| {
+            if (std.mem.eql(u8, checked, host)) {
+                _ = self.checked_hosts.orderedRemove(index);
+                self.allocator.free(checked);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn addCheckedHost(self: *NetworkDialog, host: []const u8) Error!void {
+        if (self.isHostChecked(host)) return;
+        const copy = self.allocator.dupe(u8, host) catch return error.OutOfMemory;
+        errdefer self.allocator.free(copy);
+        self.checked_hosts.append(self.allocator, copy) catch return error.OutOfMemory;
+    }
+
+    fn pruneCheckedHosts(self: *NetworkDialog) void {
+        var write: usize = 0;
+        for (self.checked_hosts.items) |host| {
+            var keep = false;
+            for (self.connections) |entry| {
+                if (std.mem.eql(u8, entry.host, host)) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (keep) {
+                self.checked_hosts.items[write] = host;
+                write += 1;
+            } else {
+                self.allocator.free(host);
+            }
+        }
+        self.checked_hosts.items.len = write;
+    }
+
+    /// Space: toggle the checklist mark on the focused connection row.
+    pub fn toggleCheckedConnection(self: *NetworkDialog) Error!void {
+        const entry = self.selectedConnection() orelse return;
+        if (self.removeCheckedHost(entry.host)) return;
+        try self.addCheckedHost(entry.host);
+    }
+
+    /// Shift+A: toggle marks across all currently visible filtered connections.
+    pub fn toggleCheckAllConnections(self: *NetworkDialog) Error!void {
+        const visible = self.connectionCount();
+        if (visible == 0) return;
+        var all_checked = true;
+        for (0..visible) |index| {
+            const entry = self.connectionAt(index) orelse continue;
+            if (!self.isHostChecked(entry.host)) {
+                all_checked = false;
+                break;
+            }
+        }
+        if (all_checked) {
+            for (0..visible) |index| {
+                const entry = self.connectionAt(index) orelse continue;
+                _ = self.removeCheckedHost(entry.host);
+            }
+            return;
+        }
+        var missing: usize = 0;
+        for (0..visible) |index| {
+            const entry = self.connectionAt(index) orelse continue;
+            if (self.isHostChecked(entry.host)) continue;
+            var already_counted = false;
+            for (0..index) |prior| {
+                const prior_entry = self.connectionAt(prior) orelse continue;
+                if (std.mem.eql(u8, prior_entry.host, entry.host) and !self.isHostChecked(entry.host)) {
+                    already_counted = true;
+                    break;
+                }
+            }
+            if (!already_counted) missing += 1;
+        }
+        self.checked_hosts.ensureUnusedCapacity(self.allocator, missing) catch return error.OutOfMemory;
+        const start_len = self.checked_hosts.items.len;
+        for (0..visible) |index| {
+            const entry = self.connectionAt(index) orelse continue;
+            if (self.isHostChecked(entry.host)) continue;
+            const copy = self.allocator.dupe(u8, entry.host) catch {
+                while (self.checked_hosts.items.len > start_len) {
+                    const popped = self.checked_hosts.pop().?;
+                    self.allocator.free(popped);
+                }
+                return error.OutOfMemory;
+            };
+            self.checked_hosts.appendAssumeCapacity(copy);
+        }
+    }
+
+    fn freeTargetHosts(self: *NetworkDialog, hosts: *std.ArrayListUnmanaged([]u8)) void {
+        for (hosts.items) |host| self.allocator.free(host);
+        hosts.deinit(self.allocator);
+        hosts.* = .empty;
+    }
+
+    fn collectVisibleCheckedTargets(self: *NetworkDialog) Error!std.ArrayListUnmanaged([]u8) {
+        var targets: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer self.freeTargetHosts(&targets);
+        const visible = self.connectionCount();
+        for (0..visible) |index| {
+            const entry = self.connectionAt(index) orelse continue;
+            if (!self.isHostChecked(entry.host)) continue;
+            var duplicate = false;
+            for (targets.items) |existing| {
+                if (std.mem.eql(u8, existing, entry.host)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            const copy = self.allocator.dupe(u8, entry.host) catch return error.OutOfMemory;
+            targets.append(self.allocator, copy) catch {
+                self.allocator.free(copy);
+                return error.OutOfMemory;
+            };
+        }
+        return targets;
+    }
+
     /// Refresh connection log, active rules and open approvals from `backend`.
     /// @implements(NET-POL-001.I7#f2e474de)
     pub fn refreshFromBackend(self: *NetworkDialog, backend: sandbox.backend.SbxBackend) Error!void {
@@ -305,6 +478,7 @@ pub const NetworkDialog = struct {
                 self.freeConnections();
                 self.connections = items;
                 self.clampConnections();
+                self.pruneCheckedHosts();
             },
             .err => |be_val| {
                 var be = be_val;
@@ -422,8 +596,32 @@ pub const NetworkDialog = struct {
                 if (self.section == .approvals) try self.approveSelected(backend, origin);
                 return;
             },
+            .space => {
+                switch (self.section) {
+                    .connections => try self.toggleCheckedConnection(),
+                    .approvals => try self.approvals.toggleCheckedSelected(),
+                    .rules => {},
+                }
+                return;
+            },
             .char => |ch| {
                 switch (ch) {
+                    ' ' => {
+                        switch (self.section) {
+                            .connections => try self.toggleCheckedConnection(),
+                            .approvals => try self.approvals.toggleCheckedSelected(),
+                            .rules => {},
+                        }
+                        return;
+                    },
+                    'A' => {
+                        switch (self.section) {
+                            .connections => try self.toggleCheckAllConnections(),
+                            .approvals => try self.approvals.toggleCheckAll(),
+                            .rules => {},
+                        }
+                        return;
+                    },
                     'f' => {
                         self.filter = switch (self.filter) {
                             .all => .blocked,
@@ -443,7 +641,9 @@ pub const NetworkDialog = struct {
                     },
                     'a' => {
                         if (self.section == .connections) {
-                            if (self.selectedConnection()) |entry| {
+                            if (self.checked_hosts.items.len > 0) {
+                                try self.batchDecision(backend, .allow, origin);
+                            } else if (self.selectedConnection()) |entry| {
                                 const host_copy = self.allocator.dupe(u8, entry.host) catch return error.OutOfMemory;
                                 defer self.allocator.free(host_copy);
                                 const outcome = try self.requestDecision(backend, host_copy, .allow, origin);
@@ -454,7 +654,9 @@ pub const NetworkDialog = struct {
                     },
                     'b' => {
                         if (self.section == .connections) {
-                            if (self.selectedConnection()) |entry| {
+                            if (self.checked_hosts.items.len > 0) {
+                                try self.batchDecision(backend, .deny, origin);
+                            } else if (self.selectedConnection()) |entry| {
                                 const host_copy = self.allocator.dupe(u8, entry.host) catch return error.OutOfMemory;
                                 defer self.allocator.free(host_copy);
                                 const outcome = try self.requestDecision(backend, host_copy, .deny, origin);
@@ -480,13 +682,7 @@ pub const NetworkDialog = struct {
                         return;
                     },
                     'x' => {
-                        if (self.section == .approvals) {
-                            const outcome = try self.approvals.dismissSelected(backend, origin);
-                            if (outcome == .responded) {
-                                _ = self.approvals.consumeCounterUpdate();
-                                self.syncTuiCounters();
-                            }
-                        }
+                        if (self.section == .approvals) try self.dismissSelectedApproval(backend, origin);
                         return;
                     },
                     else => return,
@@ -512,8 +708,20 @@ pub const NetworkDialog = struct {
         backend: sandbox.backend.SbxBackend,
         origin: security.authz.Origin,
     ) Error!void {
-        const outcome = try self.approvals.approveSelected(backend, origin);
-        if (outcome == .responded) {
+        const outcome = try self.approvals.approveBatch(backend, origin);
+        if (outcome.succeeded > 0) {
+            _ = self.approvals.consumeCounterUpdate();
+            self.syncTuiCounters();
+        }
+    }
+
+    fn dismissSelectedApproval(
+        self: *NetworkDialog,
+        backend: sandbox.backend.SbxBackend,
+        origin: security.authz.Origin,
+    ) Error!void {
+        const outcome = try self.approvals.dismissBatch(backend, origin);
+        if (outcome.succeeded > 0) {
             _ = self.approvals.consumeCounterUpdate();
             self.syncTuiCounters();
         }
@@ -586,7 +794,7 @@ pub const NetworkDialog = struct {
                     self.manual_buf[self.manual_len] = 0;
                 }
             },
-            .up, .down, .left, .right => {},
+            .up, .down, .left, .right, .space => {},
         }
     }
 
@@ -792,6 +1000,140 @@ pub const NetworkDialog = struct {
         }
     }
 
+    fn batchDecision(
+        self: *NetworkDialog,
+        backend: sandbox.backend.SbxBackend,
+        decision: sandbox.backend.Decision,
+        origin: security.authz.Origin,
+    ) Error!void {
+        self.clearFeedback();
+        self.pruneCheckedHosts();
+        if (self.checked_hosts.items.len == 0) return;
+        var targets = try self.collectVisibleCheckedTargets();
+        defer self.freeTargetHosts(&targets);
+        if (targets.items.len == 0) return;
+
+        var succeeded: usize = 0;
+        var failed: usize = 0;
+        var first_detail: ?[]u8 = null;
+        defer if (first_detail) |detail| self.allocator.free(detail);
+        var conflict_prompted = false;
+
+        for (targets.items) |host| {
+            security.input.validateHostname(host) catch |err| {
+                failed += 1;
+                if (first_detail == null) first_detail = self.allocator.dupe(u8, validationMessage(err)) catch null;
+                continue;
+            };
+            const opposite = policy.findOppositeSandboxRules(
+                self.allocator,
+                self.rules,
+                self.sandbox_name,
+                host,
+                decision,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BackendFailed,
+            };
+            defer self.allocator.free(opposite);
+            if (opposite.len > 0) {
+                try self.openConflictConfirm(host, decision, opposite, false, null);
+                conflict_prompted = true;
+                break;
+            }
+
+            var backend_message: ?[]u8 = null;
+            defer if (backend_message) |message| self.allocator.free(message);
+            const result = if (decision == .allow)
+                policy.allowHostWithMessage(self.allocator, backend, self.sandbox_name, host, origin, &backend_message)
+            else
+                policy.denyHostWithMessage(self.allocator, backend, self.sandbox_name, host, origin, &backend_message);
+            if (result) |_| {
+                _ = self.removeCheckedHost(host);
+                succeeded += 1;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ExplicitHostUserActionRequired => return error.ExplicitHostUserActionRequired,
+                error.Conflict => {
+                    var refreshed_any = false;
+                    switch (backend.listPolicies(self.allocator, self.sandbox_name)) {
+                        .ok => |items| {
+                            self.freeRules();
+                            self.rules = items;
+                            self.clampRules();
+                            refreshed_any = true;
+                        },
+                        .err => |be_val| {
+                            var be = be_val;
+                            defer be.deinit(self.allocator);
+                            try self.setBackendError("policy ls failed", &be);
+                        },
+                    }
+                    if (refreshed_any) {
+                        const fresh_opposite = policy.findOppositeSandboxRules(
+                            self.allocator,
+                            self.rules,
+                            self.sandbox_name,
+                            host,
+                            decision,
+                        ) catch |find_err| switch (find_err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => return error.BackendFailed,
+                        };
+                        defer self.allocator.free(fresh_opposite);
+                        if (fresh_opposite.len > 0) {
+                            try self.openConflictConfirm(host, decision, fresh_opposite, false, backend_message);
+                        } else {
+                            try self.openConflictConfirm(host, decision, &.{}, true, backend_message);
+                        }
+                    } else {
+                        try self.openConflictConfirm(host, decision, &.{}, true, backend_message);
+                    }
+                    conflict_prompted = true;
+                    break;
+                },
+                else => {
+                    failed += 1;
+                    if (first_detail == null) {
+                        first_detail = if (backend_message) |message|
+                            std.fmt.allocPrint(self.allocator, "backend operation failed: {s}", .{message}) catch null
+                        else
+                            self.allocator.dupe(u8, validationMessage(err)) catch null;
+                    }
+                },
+            }
+        }
+
+        if (conflict_prompted) return;
+        if (succeeded > 0) try self.safeRefresh(backend);
+
+        const action_word: []const u8 = if (decision == .allow) "Allowed" else "Denied";
+        const summary = std.fmt.allocPrint(
+            self.allocator,
+            "{s} {d}/{d}",
+            .{ action_word, succeeded, targets.items.len },
+        ) catch return error.OutOfMemory;
+        defer self.allocator.free(summary);
+        var success_buf: [160]u8 = undefined;
+        const success_raw: ?[]const u8 = if (succeeded > 0)
+            std.fmt.bufPrint(&success_buf, "\u{2713} {s}", .{summary}) catch null
+        else
+            null;
+        if (failed == 0) {
+            if (success_raw) |text| try self.setSuccess(text);
+            return;
+        }
+        var error_raw: ?[]u8 = null;
+        defer if (error_raw) |text| self.allocator.free(text);
+        const detail = first_detail orelse "failed";
+        error_raw = std.fmt.allocPrint(
+            self.allocator,
+            "{s} ({d} failed): {s}",
+            .{ summary, failed, detail },
+        ) catch return error.OutOfMemory;
+        try self.setBatchFeedback(success_raw, error_raw, null);
+    }
+
     fn openConflictConfirm(
         self: *NetworkDialog,
         host: []const u8,
@@ -987,9 +1329,9 @@ pub const NetworkDialogRenderer = struct {
 
     fn tabFooter(section: Section) []const u8 {
         return switch (section) {
-            .connections => "Tab tab \u{00B7} f filter \u{00B7} j/k move \u{00B7} a allow \u{00B7} b deny \u{00B7} m manual \u{00B7} Esc close",
+            .connections => "Tab \u{00B7} f filter \u{00B7} j/k \u{00B7} Space check \u{00B7} Shift+A all \u{00B7} a allow \u{00B7} b deny \u{00B7} m \u{00B7} Esc close",
             .rules => "Tab tab \u{00B7} j/k move \u{00B7} m manual \u{00B7} r remove \u{00B7} Esc close",
-            .approvals => "Tab tab \u{00B7} j/k move \u{00B7} \u{2190}/\u{2192} option \u{00B7} y approve \u{00B7} x dismiss \u{00B7} Esc close",
+            .approvals => "Tab \u{00B7} j/k \u{00B7} Space check \u{00B7} Shift+A all \u{00B7} \u{2190}/\u{2192} \u{00B7} y/Enter approve \u{00B7} x dismiss \u{00B7} Esc close",
         };
     }
 
@@ -1003,7 +1345,7 @@ pub const NetworkDialogRenderer = struct {
 
     /// Draw the Network dialog into `win` with zero column overflow.
     /// @implements(NET-POL-001.I4#a3e5e0fb)
-    /// @implements(NET-POL-001.I8#b340ad02)
+    /// @implements(NET-POL-001.I8#dd84c5e2)
     pub fn drawIntoWindow(self: *NetworkDialogRenderer, win: vaxis.Window, dialog: *const NetworkDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.arena.reset(.retain_capacity);
@@ -1107,19 +1449,52 @@ pub const NetworkDialogRenderer = struct {
                             const entry = dialog.connectionAt(index).?;
                             const row: u16 = content_top + @as(u16, @intCast(offset));
                             const selected = index == dialog.selected_connection;
-                            const clean_host = try cleanField(arena, entry.host);
-                            const line = std.fmt.allocPrint(
-                                arena,
-                                "{s}{s} {s} x{d} ",
-                                .{
-                                    if (selected) "> " else "  ",
-                                    clean_host,
-                                    if (entry.decision == .allow) "allowed" else "blocked",
-                                    entry.count,
-                                },
-                            ) catch return error.OutOfMemory;
+                            const checked = dialog.isHostChecked(entry.host);
                             const row_fg = if (entry.decision == .allow) tui.tokens.success_color else tui.tokens.danger_color;
-                            const used = drawCleanText(win, inner_x, row, line, inner_w, row_fg, bg, selected);
+                            var used: usize = drawCleanText(
+                                win,
+                                inner_x,
+                                row,
+                                if (selected) "> " else "  ",
+                                inner_w,
+                                row_fg,
+                                bg,
+                                selected,
+                            );
+                            if (used < inner_w) {
+                                used += drawCleanText(
+                                    win,
+                                    inner_x + @as(u16, @intCast(used)),
+                                    row,
+                                    if (checked) "[x] " else "[ ] ",
+                                    inner_w - @as(u16, @intCast(used)),
+                                    if (checked) tui.tokens.success_color else tui.tokens.text_secondary,
+                                    bg,
+                                    checked,
+                                );
+                            }
+                            if (used < inner_w) {
+                                const clean_host = try cleanField(arena, entry.host);
+                                const line = std.fmt.allocPrint(
+                                    arena,
+                                    "{s} {s} x{d} ",
+                                    .{
+                                        clean_host,
+                                        if (entry.decision == .allow) "allowed" else "blocked",
+                                        entry.count,
+                                    },
+                                ) catch return error.OutOfMemory;
+                                used += drawCleanText(
+                                    win,
+                                    inner_x + @as(u16, @intCast(used)),
+                                    row,
+                                    line,
+                                    inner_w - @as(u16, @intCast(used)),
+                                    row_fg,
+                                    bg,
+                                    selected,
+                                );
+                            }
                             if (policyBadgeForHost(dialog, entry.host)) |match| {
                                 const badge = if (match.is_allow) "[ALLOWED]" else "[DENIED]";
                                 const badge_fg = if (match.is_allow) tui.tokens.success_color else tui.tokens.danger_color;
@@ -1201,20 +1576,54 @@ pub const NetworkDialogRenderer = struct {
                             const item = dialog.approvals.itemAt(index).?;
                             const row: u16 = content_top + @as(u16, @intCast(offset));
                             const selected = index == dialog.approvals.selectedIndex();
-                            const clean_title = try cleanField(arena, item.title());
-                            const grant_count = approvals.grantOptionCount(&item.request);
-                            const suffix = if (grant_count > 0) blk: {
-                                const option = approvals.nthGrantOption(&item.request, item.selected_grant % grant_count).?;
-                                const clean_label = try cleanField(arena, option.label);
-                                break :blk std.fmt.allocPrint(arena, " [{s}]{s}", .{
-                                    clean_label,
-                                    if (grant_count > 1) blk2: {
-                                        break :blk2 std.fmt.allocPrint(arena, " ({d}/{d})", .{ (item.selected_grant % grant_count) + 1, grant_count }) catch return error.OutOfMemory;
-                                    } else "",
-                                }) catch return error.OutOfMemory;
-                            } else " [no grant option]";
-                            const line = std.fmt.allocPrint(arena, "{s}{s}{s}", .{ if (selected) "> " else "  ", clean_title, suffix }) catch return error.OutOfMemory;
-                            _ = drawCleanText(win, inner_x, row, line, inner_w, if (selected) fg else tui.tokens.warning_color, bg, selected);
+                            const checked = dialog.approvals.isChecked(item.id());
+                            var used: usize = drawCleanText(
+                                win,
+                                inner_x,
+                                row,
+                                if (selected) "> " else "  ",
+                                inner_w,
+                                if (selected) fg else tui.tokens.warning_color,
+                                bg,
+                                selected,
+                            );
+                            if (used < inner_w) {
+                                used += drawCleanText(
+                                    win,
+                                    inner_x + @as(u16, @intCast(used)),
+                                    row,
+                                    if (checked) "[x] " else "[ ] ",
+                                    inner_w - @as(u16, @intCast(used)),
+                                    if (checked) tui.tokens.success_color else tui.tokens.text_secondary,
+                                    bg,
+                                    checked,
+                                );
+                            }
+                            if (used < inner_w) {
+                                const clean_title = try cleanField(arena, item.title());
+                                const grant_count = approvals.grantOptionCount(&item.request);
+                                const suffix = if (grant_count > 0) blk: {
+                                    const option = approvals.nthGrantOption(&item.request, item.selected_grant % grant_count).?;
+                                    const clean_label = try cleanField(arena, option.label);
+                                    break :blk std.fmt.allocPrint(arena, " [{s}]{s}", .{
+                                        clean_label,
+                                        if (grant_count > 1) blk2: {
+                                            break :blk2 std.fmt.allocPrint(arena, " ({d}/{d})", .{ (item.selected_grant % grant_count) + 1, grant_count }) catch return error.OutOfMemory;
+                                        } else "",
+                                    }) catch return error.OutOfMemory;
+                                } else " [no grant option]";
+                                const line = std.fmt.allocPrint(arena, "{s}{s}", .{ clean_title, suffix }) catch return error.OutOfMemory;
+                                _ = drawCleanText(
+                                    win,
+                                    inner_x + @as(u16, @intCast(used)),
+                                    row,
+                                    line,
+                                    inner_w - @as(u16, @intCast(used)),
+                                    if (selected) fg else tui.tokens.warning_color,
+                                    bg,
+                                    selected,
+                                );
+                            }
                         }
                     }
                 },
@@ -1851,6 +2260,7 @@ pub const SessionDialogs = struct {
         if (vkey.codepoint == vaxis.Key.escape) return .escape;
         if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
         if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
+        if (vkey.codepoint == vaxis.Key.space) return .space;
         if (plainChar(vkey)) |ch| return .{ .char = ch };
         return null;
     }
@@ -1864,6 +2274,7 @@ pub const SessionDialogs = struct {
         if (vkey.codepoint == vaxis.Key.escape) return .escape;
         if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
         if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
+        if (vkey.codepoint == vaxis.Key.space) return .space;
         if (plainChar(vkey)) |ch| return .{ .char = ch };
         return null;
     }
@@ -2018,7 +2429,7 @@ test "NET-POL-001.I7 NetworkDialog entry refresh loads policy ls, log and approv
 }
 
 test "NET-POL-001.I8 NetworkDialog Tab/filter/navigation and scope rules" {
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     const allocator = std.testing.allocator;
     const log_json = try readFixture(allocator, "testdata/sbx/json/policy_log.json");
     defer allocator.free(log_json);
@@ -2134,7 +2545,7 @@ test "NET-POL-001.S3 E2 conflict confirm removes opposite rule and retries allow
 test "NET-POL-001.E1 manual entry rejects invalid hosts inline without backend calls" {
     // @test(NET-POL-001.E1#49fd0345)
     // @test(NET-POL-001.I3#6b8b9d92)
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
     const sx = fake.asBackend();
@@ -2162,7 +2573,7 @@ test "NET-POL-001.E1 manual entry rejects invalid hosts inline without backend c
 }
 
 test "NET-POL-001.I8 NetworkDialog refuses non-removable rules and confirms removable rule removal" {
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     // @test(NET-POL-001.I4#a3e5e0fb)
     // @test(NET-POL-001.I5#5f8c6eb9)
     const allocator = std.testing.allocator;
@@ -2220,7 +2631,7 @@ test "NET-POL-001.I8 NetworkDialog refuses non-removable rules and confirms remo
 }
 
 test "NET-POL-001.I8 NetworkDialog approvals section delegates Left/Right/y/x" {
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     // @test(NET-POL-001.E2#7acc63a5)
     const allocator = std.testing.allocator;
     const apr_json = try readFixture(allocator, "testdata/sbx/json/real_v054_approval_ls.json");
@@ -2246,7 +2657,7 @@ test "NET-POL-001.I8 NetworkDialog approvals section delegates Left/Right/y/x" {
 
 test "NET-POL-001.I6 I8 NetworkDialog rejects non-host origins at handleKey top in every layer" {
     // @test(NET-POL-001.I6#0650faca)
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
     const sx = fake.asBackend();
@@ -2384,7 +2795,7 @@ test "NET-POL-001.I4 renderer sanitizes every field with tokens, shadows, wide g
 }
 
 test "NET-POL-001.I8 renderer uses rounded tabbed modal with padding, scroll indicator and context footers" {
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     // @test(NET-POL-001.I4#a3e5e0fb)
     const allocator = std.testing.allocator;
     var log_buf: std.ArrayList(u8) = .empty;
@@ -2427,8 +2838,9 @@ test "NET-POL-001.I8 renderer uses rounded tabbed modal with padding, scroll ind
     try std.testing.expect(std.mem.indexOf(u8, conn_text, "Active Rules (0)") != null);
     try std.testing.expect(std.mem.indexOf(u8, conn_text, "Approvals (0)") != null);
     try std.testing.expect(std.mem.indexOf(u8, conn_text, "1-14 / 19") != null);
-    try std.testing.expect(std.mem.indexOf(u8, conn_text, "Tab tab \u{00B7} f filter \u{00B7} j/k move \u{00B7} a allow \u{00B7} b deny \u{00B7} m manual \u{00B7} Esc close") != null);
-    try std.testing.expect(std.mem.indexOf(u8, conn_text, "> host0.example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "Space check \u{00B7} Shift+A all \u{00B7} a allow \u{00B7} b deny") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "Esc close") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "> [ ] host0.example.com") != null);
 
     // Active Rules tab footer and single cursor.
     try dialog.handleKey(.tab, .host_user_key, fake.asBackend());
@@ -2442,7 +2854,8 @@ test "NET-POL-001.I8 renderer uses rounded tabbed modal with padding, scroll ind
     try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
     const apr_text = try gatherScreen(allocator, &screen);
     defer allocator.free(apr_text);
-    try std.testing.expect(std.mem.indexOf(u8, apr_text, "Tab tab \u{00B7} j/k move \u{00B7} \u{2190}/\u{2192} option \u{00B7} y approve \u{00B7} x dismiss \u{00B7} Esc close") != null);
+    try std.testing.expect(std.mem.indexOf(u8, apr_text, "Space check \u{00B7} Shift+A all \u{00B7} \u{2190}/\u{2192} \u{00B7} y/Enter approve \u{00B7} x dismiss") != null);
+    try std.testing.expect(std.mem.indexOf(u8, apr_text, "Esc close") != null);
 }
 
 test "NET-POL-001.S1 S2 renderer shows success feedback line and live [ALLOWED]/[DENIED] badges" {
@@ -2624,7 +3037,7 @@ test "NET-POL-001.S1 S2 I4 badges skip default-deny-all and other-sandbox rules 
 }
 
 test "NET-POL-001.I8 I4 narrow modal keeps right border intact on tab row" {
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     // @test(NET-POL-001.I4#a3e5e0fb)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -2648,7 +3061,7 @@ test "NET-POL-001.I8 I4 narrow modal keeps right border intact on tab row" {
 }
 
 test "NET-POL-001.I8 Active Rules remove success feedback and Enter approves in Approvals tab" {
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     // @test(NET-POL-001.S3#daa9da5f)
     const allocator = std.testing.allocator;
     const ls_json = "{\"rules\":[{\"id\":\"rule-rm\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}]}";
@@ -2695,12 +3108,35 @@ const ConflictBackend = struct {
     fake: *sandbox.fake_backend.FakeSbxBackend,
     conflicts_left: usize = 1,
     allow_attempts: usize = 0,
+    deny_attempts: usize = 0,
     removed_resource: [128]u8 = @splat(0),
     removed_resource_len: usize = 0,
     removed_was_resource: bool = false,
     late_fake: ?*sandbox.fake_backend.FakeSbxBackend = null,
     use_late: bool = false,
     remove_failure_stderr: ?[]const u8 = null,
+    fail_allow_host: ?[]const u8 = null,
+    fail_deny_host: ?[]const u8 = null,
+    allow_hosts: [8][80]u8 = @splat(@splat(0)),
+    allow_host_lens: [8]usize = @splat(0),
+    allow_host_count: usize = 0,
+    deny_hosts: [8][80]u8 = @splat(@splat(0)),
+    deny_host_lens: [8]usize = @splat(0),
+    deny_host_count: usize = 0,
+
+    fn recordHost(bufs: *[8][80]u8, lens: *[8]usize, count: *usize, host: []const u8) void {
+        if (count.* >= bufs.len) return;
+        const index = count.*;
+        const n = @min(host.len, bufs[index].len);
+        @memcpy(bufs[index][0..n], host[0..n]);
+        lens[index] = n;
+        count.* += 1;
+    }
+
+    fn recordedHost(bufs: *const [8][80]u8, lens: *const [8]usize, count: usize, index: usize) []const u8 {
+        if (index >= count) return "";
+        return bufs[index][0..lens[index]];
+    }
 
     fn asBackend(self: *ConflictBackend) sandbox.backend.SbxBackend {
         return .{ .ctx = self, .vtable = &vtable };
@@ -2744,6 +3180,13 @@ const ConflictBackend = struct {
     fn allowNetwork(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
         const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
         self.allow_attempts += 1;
+        recordHost(&self.allow_hosts, &self.allow_host_lens, &self.allow_host_count, host);
+        if (self.fail_allow_host) |target| {
+            if (std.mem.eql(u8, host, target)) {
+                const stderr = allocator.dupe(u8, "allow denied by daemon\x1b[31m!\x1b[0m \x1b]2;hijack\x07") catch return .{ .err = .{ .kind = .io_failed } };
+                return .{ .err = .{ .kind = .non_zero_exit, .stderr = stderr } };
+            }
+        }
         if (self.conflicts_left > 0) {
             self.conflicts_left -= 1;
             self.use_late = true;
@@ -2754,6 +3197,14 @@ const ConflictBackend = struct {
     }
     fn denyNetwork(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
         const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
+        self.deny_attempts += 1;
+        recordHost(&self.deny_hosts, &self.deny_host_lens, &self.deny_host_count, host);
+        if (self.fail_deny_host) |target| {
+            if (std.mem.eql(u8, host, target)) {
+                const stderr = allocator.dupe(u8, "deny denied by daemon\x1b[31m!\x1b[0m \x1b]2;hijack\x07") catch return .{ .err = .{ .kind = .io_failed } };
+                return .{ .err = .{ .kind = .non_zero_exit, .stderr = stderr } };
+            }
+        }
         return self.fake.asBackend().denyNetwork(allocator, sandbox_name, host);
     }
     fn removeNetworkRule(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, selector: sandbox.backend.RemoveRuleSelector) sandbox.backend.Outcome(void) {
@@ -3411,7 +3862,7 @@ test "NET-POL-001.E2 confirm backend failure shows sanitized backend error not i
 test "NET-POL-001.I5 I7 refreshFromBackend while confirm pending clears dangling rule pointers" {
     // @test(NET-POL-001.I5#5f8c6eb9)
     // @test(NET-POL-001.I7#f2e474de)
-    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I8#dd84c5e2)
     const allocator = std.testing.allocator;
     const ls_json = try readFixture(allocator, "testdata/sbx/json/policy_ls.json");
     defer allocator.free(ls_json);
@@ -3779,4 +4230,337 @@ test "NET-APR-001.I5 NetworkDialog refresh and live blocked events keep blocked_
     // Repeating the same blocked host increments dedup count but not distinct blocked_hosts.
     provider.vtable.event.?(provider.ctx, &host, &live);
     try std.testing.expectEqual(@as(u32, 3), router.menu_model.counts.blocked_hosts);
+}
+
+const three_blocked_log_json =
+    "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
+    "{\"host\":\"alpha.example.com\",\"count\":1,\"reason\":\"denied\"}," ++
+    "{\"host\":\"beta.example.com\",\"count\":1,\"reason\":\"denied\"}," ++
+    "{\"host\":\"gamma.example.com\",\"count\":1,\"reason\":\"denied\"}]}";
+
+test "NET-POL-001.S4 batch allows checked connections individually and refreshes policy once" {
+    // @test(NET-POL-001.S4#da66f60f)
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I1#3f7471d6)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = three_blocked_log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{ .fake = &fake, .conflicts_left = 0 };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.connectionCount());
+
+    try dialog.handleKey(.space, .host_user_key, sx);
+    try std.testing.expect(dialog.isHostChecked("alpha.example.com"));
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try dialog.handleKey(.space, .host_user_key, sx);
+    try std.testing.expect(dialog.isHostChecked("gamma.example.com"));
+    try std.testing.expectEqual(@as(usize, 2), dialog.checkedHostCount());
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.deny_calls);
+    try std.testing.expectEqual(@as(usize, 2), policy_backend.allow_attempts);
+    try std.testing.expectEqualStrings("alpha.example.com", ConflictBackend.recordedHost(&policy_backend.allow_hosts, &policy_backend.allow_host_lens, policy_backend.allow_host_count, 0));
+    try std.testing.expectEqualStrings("gamma.example.com", ConflictBackend.recordedHost(&policy_backend.allow_hosts, &policy_backend.allow_host_lens, policy_backend.allow_host_count, 1));
+    try std.testing.expectEqualStrings("claude-demo", fake.lastSandbox());
+    try std.testing.expectEqual(@as(usize, 2), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_list_calls);
+    try std.testing.expectEqual(@as(usize, 0), dialog.checkedHostCount());
+    try std.testing.expectEqualStrings("\u{2713} Allowed 2/2", dialog.success().?);
+}
+
+test "NET-POL-001.I8 Shift+A and batch actions scope to visible filtered connections and prune stale marks" {
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I1#3f7471d6)
+    // @test(NET-POL-001.I2#25cfe3cc)
+    const allocator = std.testing.allocator;
+    const log_json =
+        "{\"updated_at\":null,\"allowed\":[{\"host\":\"api.example.com\",\"count\":2}]," ++
+        "\"blocked\":[{\"host\":\"registry.npmjs.org\",\"count\":1},{\"host\":\"ads.example.com\",\"count\":1}]}";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{ .fake = &fake, .conflicts_left = 0 };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try std.testing.expectEqual(ConnectionFilter.blocked, dialog.filter);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), dialog.checkedHostCount());
+    try std.testing.expect(dialog.isHostChecked("registry.npmjs.org"));
+    try std.testing.expect(dialog.isHostChecked("ads.example.com"));
+    try std.testing.expect(!dialog.isHostChecked("api.example.com"));
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 0), dialog.checkedHostCount());
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), dialog.checkedHostCount());
+
+    // Marks remain keyed by host across filters; actions only touch visible checked rows.
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try std.testing.expectEqual(ConnectionFilter.allowed, dialog.filter);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 0), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 2), dialog.checkedHostCount());
+
+    try dialog.handleKey(.{ .char = 'f' }, .host_user_key, sx);
+    try std.testing.expectEqual(ConnectionFilter.all, dialog.filter);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), fake.allow_calls);
+    try std.testing.expectEqualStrings("registry.npmjs.org", ConflictBackend.recordedHost(&policy_backend.allow_hosts, &policy_backend.allow_host_lens, policy_backend.allow_host_count, 0));
+    try std.testing.expectEqualStrings("ads.example.com", ConflictBackend.recordedHost(&policy_backend.allow_hosts, &policy_backend.allow_host_lens, policy_backend.allow_host_count, 1));
+    try std.testing.expectEqual(@as(usize, 0), dialog.checkedHostCount());
+    try std.testing.expectEqualStrings("\u{2713} Allowed 2/2", dialog.success().?);
+
+    // Focused fallback deny still works, then refresh prunes vanished checked hosts.
+    dialog.selected_connection = 1;
+    try dialog.handleKey(.space, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.checkedHostCount());
+    try dialog.handleKey(.{ .char = 'b' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), fake.deny_calls);
+    try std.testing.expectEqualStrings("\u{2713} Denied 1/1", dialog.success().?);
+
+    try dialog.handleKey(.space, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.checkedHostCount());
+    fake.fixtures.policy_log_json = "{\"updated_at\":null,\"allowed\":[{\"host\":\"fresh.example.com\",\"count\":1}],\"blocked\":[]}";
+    try dialog.refreshFromBackend(sx);
+    try std.testing.expectEqual(@as(usize, 0), dialog.checkedHostCount());
+}
+
+test "NET-POL-001.I8 batch deny partial failure preserves failed mark and reports sanitized counts" {
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I2#25cfe3cc)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = three_blocked_log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{
+        .fake = &fake,
+        .conflicts_left = 0,
+        .fail_deny_host = "beta.example.com",
+    };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.checkedHostCount());
+    try dialog.handleKey(.{ .char = 'b' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), policy_backend.deny_attempts);
+    try std.testing.expectEqual(@as(usize, 2), fake.deny_calls);
+    try std.testing.expectEqual(@as(usize, 1), dialog.checkedHostCount());
+    try std.testing.expect(dialog.isHostChecked("beta.example.com"));
+    try std.testing.expect(!dialog.isHostChecked("alpha.example.com"));
+    try std.testing.expectEqualStrings("\u{2713} Denied 2/3", dialog.success().?);
+    const err_text = dialog.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "Denied 2/3 (1 failed)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "deny denied by daemon") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "hijack") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, err_text, 0x1b) == null);
+    try std.testing.expectEqual(@as(usize, 2), fake.policy_list_calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.network_log_loads);
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_list_calls);
+}
+
+test "NET-POL-001.I8 batch allow partial failure keeps succeeded unmarked and failed checked" {
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I1#3f7471d6)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = three_blocked_log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{
+        .fake = &fake,
+        .conflicts_left = 0,
+        .fail_allow_host = "gamma.example.com",
+    };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), policy_backend.allow_attempts);
+    try std.testing.expectEqual(@as(usize, 2), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 1), dialog.checkedHostCount());
+    try std.testing.expect(dialog.isHostChecked("gamma.example.com"));
+    try std.testing.expectEqualStrings("\u{2713} Allowed 2/3", dialog.success().?);
+    const err_text = dialog.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "Allowed 2/3 (1 failed)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "allow denied by daemon") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "hijack") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, err_text, 0x1b) == null);
+}
+
+test "NET-POL-001.I8 approvals tab checklist batch y/x and refresh pruning" {
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-APR-001.S3#9520b95c)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-3\",\"title\":\"Third\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a3-allow\",\"label\":\"Allow\"},{\"id\":\"a3-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .approvals_json = json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+    });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try std.testing.expectEqual(@as(usize, 3), dialog.approvals.count());
+
+    try dialog.handleKey(.space, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.checkedCount());
+    try dialog.handleKey(.enter, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), fake.approval_responses);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.count());
+    try std.testing.expectEqualStrings("apr-2", dialog.approvals.itemAt(0).?.id());
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.checkedCount());
+    try std.testing.expectEqualStrings("\u{2713} Approved 2/2", dialog.success().?);
+
+    fake.fixtures.approvals_json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), dialog.approvals.checkedCount());
+    fake.fixtures.approvals_json =
+        "[{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    try dialog.refreshFromBackend(sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.checkedCount());
+    try std.testing.expect(dialog.approvals.isChecked("apr-2"));
+    try dialog.handleKey(.{ .char = 'x' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 0), dialog.approvals.count());
+    try std.testing.expectEqualStrings("\u{2713} Dismissed 1/1", dialog.success().?);
+}
+
+test "NET-POL-001.I8 renderer shows connection/approval checkboxes and clips footers within borders" {
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    const allocator = std.testing.allocator;
+    const log_json = "{\"updated_at\":null,\"allowed\":[{\"host\":\"api.example.com\",\"count\":2}],\"blocked\":[{\"host\":\"evil.example.com\",\"count\":1}]}";
+    const apr_json =
+        "[{\"id\":\"apr-1\",\"title\":\"First request\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second request\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = apr_json,
+    });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.space, .host_user_key, sx);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const conn_text = try gatherScreen(allocator, &screen);
+    defer allocator.free(conn_text);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "[x] api.example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "[ ] evil.example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "Space check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn_text, "Shift+A all") != null);
+
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.space, .host_user_key, sx);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const apr_text = try gatherScreen(allocator, &screen);
+    defer allocator.free(apr_text);
+    try std.testing.expect(std.mem.indexOf(u8, apr_text, "[x] First request") != null);
+    try std.testing.expect(std.mem.indexOf(u8, apr_text, "[ ] Second request") != null);
+    try std.testing.expect(std.mem.indexOf(u8, apr_text, "y/Enter approve") != null);
+    try std.testing.expect(std.mem.indexOf(u8, apr_text, "x dismiss") != null);
+
+    const widths = [_]u16{ 6, 8, 10, 16, 24, 40, 60, 80 };
+    for ([_]Section{ .connections, .rules, .approvals }) |section| {
+        dialog.section = section;
+        for (widths) |width| {
+            var small = try vaxis.Screen.init(allocator, .{ .rows = 12, .cols = width, .x_pixel = 0, .y_pixel = 0 });
+            defer small.deinit(allocator);
+            try renderer.drawIntoWindow(rootWindow(&small), &dialog);
+            try std.testing.expectEqualStrings("\u{256D}", small.readCell(0, 0).?.char.grapheme);
+            try std.testing.expectEqualStrings("\u{256E}", small.readCell(width - 1, 0).?.char.grapheme);
+            try std.testing.expectEqualStrings("\u{2570}", small.readCell(0, 11).?.char.grapheme);
+            try std.testing.expectEqualStrings("\u{256F}", small.readCell(width - 1, 11).?.char.grapheme);
+            for (1..11) |row_usize| {
+                const row: u16 = @intCast(row_usize);
+                try std.testing.expectEqualStrings("\u{2502}", small.readCell(0, row).?.char.grapheme);
+                try std.testing.expectEqualStrings("\u{2502}", small.readCell(width - 1, row).?.char.grapheme);
+            }
+            for (0..small.height) |row_usize| {
+                for (0..small.width) |col_usize| {
+                    const cell = small.readCell(@intCast(col_usize), @intCast(row_usize)).?;
+                    try expectCellSafe(cell.char.grapheme);
+                }
+            }
+        }
+    }
+}
+
+test "NET-POL-001.S4 I8 batch connection and approval flows pass checkAllAllocationFailures" {
+    // @test(NET-POL-001.S4#da66f60f)
+    // @test(NET-POL-001.I8#dd84c5e2)
+    const Impl = struct {
+        const log_json =
+            "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
+            "{\"host\":\"alpha.example.com\",\"count\":1},{\"host\":\"beta.example.com\",\"count\":1}]}";
+        const apr_json =
+            "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+            "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+        fn run(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+                .policy_log_json = log_json,
+                .policy_ls_json = "{\"rules\":[]}",
+                .approvals_json = apr_json,
+            });
+            var policy_backend = ConflictBackend{ .fake = &fake, .conflicts_left = 0 };
+            const sx = policy_backend.asBackend();
+            var dialog = try NetworkDialog.init(allocator, "s");
+            defer dialog.deinit();
+            try dialog.refreshFromBackend(sx);
+            try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+            try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+            try dialog.handleKey(.tab, .host_user_key, sx);
+            try dialog.handleKey(.tab, .host_user_key, sx);
+            try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+            try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+            var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+            defer screen.deinit(allocator);
+            var renderer = NetworkDialogRenderer.init(allocator);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }

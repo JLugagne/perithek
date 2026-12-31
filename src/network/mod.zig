@@ -40,7 +40,7 @@ fn readFixture(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 test "network: fixture contract loads both ground-truth approval ls captures" {
     // @test(NET-APR-001.I1#e781e5c2)
     // @test(NET-APR-001.I2#0a683dc0)
-    // @test(NET-APR-001.I3#15dcfa15)
+    // @test(NET-APR-001.I3#c1d58a35)
     const allocator = std.testing.allocator;
 
     const real_json = try readFixture(allocator, "testdata/sbx/json/real_v054_approval_ls.json");
