@@ -359,8 +359,10 @@ pub const Manager = struct {
             null;
         const parent_norm: ?[]const u8 = self.resolveDirReal(std.fs.path.dirname(declared_exec_norm) orelse "", &parent_norm_buf);
 
-        var candidates_buf: [4][]const u8 = undefined;
+        var candidates_buf: [5][]const u8 = undefined;
         var candidate_count: usize = 0;
+        candidates_buf[candidate_count] = declared_exec;
+        candidate_count += 1;
         candidates_buf[candidate_count] = declared_exec_norm;
         candidate_count += 1;
         candidates_buf[candidate_count] = real_exec;
@@ -1268,8 +1270,10 @@ test "CRT-MGT-001.I6 rejects lexical, dot-dot, and symlinked-parent executable b
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "ws");
+    try tmp.dir.createDirPath(std.testing.io, "ws/sub");
     try tmp.dir.createDirPath(std.testing.io, "other");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other/tool", .data = "#!/bin/true\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "other/tool", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
     try tmp.dir.symLink(std.testing.io, "/usr/bin/true", "ws/evil", .{});
     const root = try testAbsPath(&tmp, allocator, "");
     defer allocator.free(root);
@@ -1293,8 +1297,10 @@ test "CRT-MGT-001.I6 rejects lexical, dot-dot, and symlinked-parent executable b
     defer allocator.free(dot_dot);
     const symlinked_parent = try std.fmt.allocPrint(allocator, "{s}/link_to_ws/evil", .{root});
     defer allocator.free(symlinked_parent);
+    const traverse_out = try std.fmt.allocPrint(allocator, "{s}/sub/../../other/tool", .{ws});
+    defer allocator.free(traverse_out);
 
-    const variants = [_][]const u8{ double_slash, dot_segment, dot_dot, symlinked_parent };
+    const variants = [_][]const u8{ double_slash, dot_segment, dot_dot, symlinked_parent, traverse_out };
     for (variants) |variant| {
         try std.testing.expectError(error.CommandInsideWritableMount, mgr.validateCommand(variant));
     }
