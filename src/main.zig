@@ -97,9 +97,21 @@ const CompositeDialogProvider = struct {
 
     fn tick(ctx: ?*anyopaque, host: *tui.session.DialogHost) void {
         const self: *CompositeDialogProvider = @ptrCast(@alignCast(ctx.?));
+        // Always tick network and secrets so background dialog jobs finish and
+        // join cleanly even if the user closed the modal with Esc.
+        if (self.network.vtable.tick) |func| func(self.network.ctx, host);
+        if (self.secrets.vtable.tick) |func| func(self.secrets.ctx, host);
         const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
-        const selected = self.select(kind);
-        if (selected.vtable.tick) |func| func(selected.ctx, host);
+        if (kind == .folders) {
+            if (self.folders.vtable.tick) |func| func(self.folders.ctx, host);
+        }
+    }
+
+    fn shutdown(ctx: ?*anyopaque) void {
+        const self: *CompositeDialogProvider = @ptrCast(@alignCast(ctx.?));
+        if (self.network.vtable.shutdown) |func| func(self.network.ctx);
+        if (self.secrets.vtable.shutdown) |func| func(self.secrets.ctx);
+        if (self.folders.vtable.shutdown) |func| func(self.folders.ctx);
     }
 
     const vtable = tui.session.DialogProvider.VTable{
@@ -113,6 +125,7 @@ const CompositeDialogProvider = struct {
         .escapeSublayer = escapeSublayer,
         .notice = notice,
         .tick = tick,
+        .shutdown = shutdown,
     };
 };
 

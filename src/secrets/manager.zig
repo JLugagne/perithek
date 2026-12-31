@@ -178,6 +178,12 @@ pub const Manager = struct {
         return self.entries.len;
     }
 
+    /// Replace the cached sandbox entries with a newly fetched owned slice.
+    pub fn replaceEntries(self: *Manager, owned: []sandbox.backend.SecretEntry) void {
+        self.freeEntries();
+        self.entries = owned;
+    }
+
     pub fn entryAt(self: *const Manager, index: usize) ?*const sandbox.backend.SecretEntry {
         if (index >= self.entries.len) return null;
         return &self.entries[index];

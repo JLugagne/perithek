@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:592cc5138990aba835a4f4a5c86df2e39acbcf6d22cb7b83f0da7cd2396bfcef
+code_hash: sha256:1b2e1f890f8f75996276a929e9518d726fcf42ecbbfea2026c2d47eb5b1bdaaf
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -49,8 +49,8 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
 - `tui` (`src/tui/mod.zig`, imports `vaxis`):
   - `src/tui/tokens.zig`, `src/tui/focus.zig` & `src/tui/menu.zig` — 24-bit `Rgb` tokens, `FocusMachine` (`agent`/`vm`/`menu`/`dialog`), `which-key`-style `MenuModel` (`init`/`deinit`, `Context`/`setContext`, `menuRows`, grapheme `Cell`), and `computeChromeLayout`.
   - `src/tui/router.zig` — bounded streaming `Router` (`TUI-IN-001`), `TerminalPort`/`OverlaySink` (incl. `hostHitTest` click-to-approvals dispatch), `encodeKey`/`matchChord`, and 64 KiB partial-sequence cap.
-  - `src/tui/status_bar.zig`, `src/tui/toast.zig` & `src/tui/osc2.zig` — `StatusBarRenderer` (`ColSpan`/`Hitboxes`, `hitTestApprovalsOrUnread`, green `✓ 0` counters), bounded 3-card `ToastStack` (TTL, hitboxes), and lazy `Osc2Controller` (`TUI-OSC-001`).
-  - `src/tui/session.zig` — live session loop, `ExitTail`, `resolveLocalSbxenvPath`, `DialogHost`, `DialogProvider` (`notice`/`tick`), `OverlayState` (`toast_stack`, `bar_renderer`, `hostHitTest`, `recreation_base_generation`), and `runner()`/`runnerWithProvider()`.
+  - `src/tui/status_bar.zig`, `src/tui/toast.zig`, `src/tui/osc2.zig` & `src/tui/loader.zig` — `StatusBarRenderer` (`ColSpan`/`Hitboxes`, `hitTestApprovalsOrUnread`, green `✓ 0` counters), bounded 3-card `ToastStack` (TTL, hitboxes), lazy `Osc2Controller` (`TUI-OSC-001`), and animated braille spinner + thread-safe `Progress`/`Display` loader primitives.
+  - `src/tui/session.zig` — live session loop, `ExitTail`, `resolveLocalSbxenvPath`, `DialogHost` (`async_jobs`, `now_ms`, `dialog_busy`, `needs_redraw`), `DialogProvider` (`notice`/`tick`/`shutdown`), `OverlayState` (`toast_stack`, `bar_renderer`, `hostHitTest`, `recreation_base_generation`), and `runner()`/`runnerWithProvider()`.
 - `folders` (`src/folders/mod.zig`, links libc, imports `vaxis` and `yaml_c`/`libyaml`):
   - `src/folders/yaml_codec.zig` — hardened `libyaml` AST codec (`CommandSecret`, `hasSecret`, `removeSecret`, `listCommandSecrets`), `writableEnvFiles: false`, and template header comments (`FLD-STR-001`).
   - `src/folders/store.zig` — atomic temp/fsync/rename store with fault-injection `Hooks`, `canonicalizeRequestMounts`, and `envStore()` implementing `terminal.cli.EnvStore`.
@@ -60,10 +60,10 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
 - `network` (`src/network/mod.zig`, imports `vaxis`):
   - `src/network/approvals.zig` & `src/network/notifications.zig` — `ApprovalStore`/`ApprovalItem` (`NET-APR-001`, multi-select checklist, `approveBatch`/`dismissBatch`/`BatchOutcome`, `success()` feedback) and deduplicating `NotificationFeed` (`NET-NTF-001`).
   - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer` (`Key.space`), `RuleScope`, `ruleBelongsToSandbox`/`ruleMatchesHost`/`isImplicitFallbackDeny`, outer-deny shadowing, and rule actions (`NET-POL-001`).
-  - `src/network/network_dialog.zig` — tabbed `NetworkDialog` (`connections`/`rules`/`approvals`, `Key.space` multi-select host checklist, `success()` feedback), `NetworkDialogRenderer` (`BadgeMatch`), and `SessionDialogs` (`[a]`/`[n]`).
+  - `src/network/network_dialog.zig` — tabbed `NetworkDialog` (`connections`/`rules`/`approvals`, `Key.space` multi-select host checklist, `success()` feedback, `loading` display), `NetworkDialogRenderer` (`BadgeMatch`), and `SessionDialogs` (`[a]`/`[n]` with async background jobs + live loader).
 - `secrets` (`src/secrets/mod.zig`, imports `vaxis`):
   - `src/secrets/manager.zig` — `Manager` sandbox-scoped static/command secret CRUD, refresh/command safety checks, and local `sbxenv.yaml` persistence (`CRT-MGT-001`).
-  - `src/secrets/dialog.zig` — `SecretsDialog` (`root`/`add_form`/`confirm_delete`/`confirm_overwrite`, zeroing `AddForm`), `SecretsDialogRenderer`, and `SessionSecretsDialog` (`[s]`, `CRT-IN-001`).
+  - `src/secrets/dialog.zig` — `SecretsDialog` (`root`/`add_form`/`confirm_delete`/`confirm_overwrite`, zeroing `AddForm`, `success()`/`loading`), `SecretsDialogRenderer`, and `SessionSecretsDialog` (`[s]`, `CRT-IN-001`, async background jobs + live loader).
 
 ## Composition Root & Integration Tests
 

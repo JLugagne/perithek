@@ -49,6 +49,134 @@ pub const ApprovalItem = struct {
 
 const ResponseMode = enum { grant, dismiss };
 
+/// Public response mode used by async approval response planning.
+pub const RespondMode = enum { grant, dismiss };
+
+/// One validated approval target prepared on the UI thread for background execution.
+pub const RespondTarget = struct {
+    id: []u8,
+    option_id: ?[]u8 = null,
+    title: []u8,
+    skip_reason: ?[]const u8 = null,
+    validation_error: bool = false,
+
+    pub fn deinit(self: *RespondTarget, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        if (self.option_id) |opt| allocator.free(opt);
+        allocator.free(self.title);
+        self.* = undefined;
+    }
+};
+
+/// Prepared single or batch approval response plan executed off the UI thread.
+pub const RespondPlan = struct {
+    mode: RespondMode,
+    is_batch: bool,
+    targets: std.ArrayListUnmanaged(RespondTarget) = .empty,
+
+    pub fn deinit(self: *RespondPlan, allocator: std.mem.Allocator) void {
+        for (self.targets.items) |*target| target.deinit(allocator);
+        self.targets.deinit(allocator);
+        self.* = .{ .mode = self.mode, .is_batch = self.is_batch };
+    }
+};
+
+/// Result of executing a `RespondPlan` on a background thread.
+pub const RespondResult = struct {
+    mode: RespondMode,
+    is_batch: bool,
+    attempted: usize = 0,
+    succeeded: usize = 0,
+    failed: usize = 0,
+    had_error: bool = false,
+    responded_ids: std.ArrayListUnmanaged([]u8) = .empty,
+    first_detail: ?[]u8 = null,
+    refreshed_items: ?[]sandbox.backend.ApprovalRequest = null,
+
+    pub fn deinit(self: *RespondResult, allocator: std.mem.Allocator) void {
+        for (self.responded_ids.items) |id| allocator.free(id);
+        self.responded_ids.deinit(allocator);
+        if (self.first_detail) |detail| allocator.free(detail);
+        if (self.refreshed_items) |items| {
+            sandbox.backend.freeItems(sandbox.backend.ApprovalRequest, allocator, items);
+        }
+        self.* = .{ .mode = self.mode, .is_batch = self.is_batch };
+    }
+};
+
+/// Execute a prepared `RespondPlan` against `backend`, publishing live step
+/// descriptions to `progress` without touching any dialog UI state.
+pub fn executeRespondPlan(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    plan: *const RespondPlan,
+    progress: ?*tui.loader.Progress,
+) RespondResult {
+    var out = RespondResult{
+        .mode = plan.mode,
+        .is_batch = plan.is_batch,
+        .attempted = plan.targets.items.len,
+    };
+    const verb: []const u8 = if (plan.mode == .grant) "Approving" else "Dismissing";
+
+    for (plan.targets.items, 0..) |*target, idx| {
+        if (target.skip_reason) |reason| {
+            out.failed += 1;
+            if (target.validation_error) out.had_error = true;
+            if (out.first_detail == null) {
+                out.first_detail = allocator.dupe(u8, reason) catch null;
+            }
+            continue;
+        }
+        const opt_id = target.option_id orelse {
+            out.failed += 1;
+            continue;
+        };
+        if (progress) |p| {
+            const label = if (target.title.len > 0) target.title else target.id;
+            if (plan.targets.items.len > 1) {
+                p.setFmt("{s} {d}/{d}: {s}...", .{ verb, idx + 1, plan.targets.items.len, label });
+            } else {
+                p.setFmt("{s} {s}...", .{ verb, label });
+            }
+        }
+        switch (backend.respondApproval(allocator, target.id, opt_id)) {
+            .ok => {
+                out.succeeded += 1;
+                const id_copy = allocator.dupe(u8, target.id) catch null;
+                if (id_copy) |copy| {
+                    out.responded_ids.append(allocator, copy) catch allocator.free(copy);
+                }
+            },
+            .err => |be_val| {
+                var be = be_val;
+                defer be.deinit(allocator);
+                out.failed += 1;
+                out.had_error = true;
+                if (out.first_detail == null) {
+                    const stderr = be.sanitizedStderr();
+                    out.first_detail = if (stderr.len > 0)
+                        std.fmt.allocPrint(allocator, "approval response failed: {s}: {s}", .{ be.summary(), stderr }) catch null
+                    else
+                        std.fmt.allocPrint(allocator, "approval response failed: {s}", .{be.summary()}) catch null;
+                }
+            },
+        }
+    }
+
+    if (out.had_error) {
+        if (progress) |p| p.set("Refreshing open approvals...");
+        switch (backend.listApprovals(allocator)) {
+            .ok => |items| out.refreshed_items = items,
+            .err => |be_val| {
+                var be = be_val;
+                be.deinit(allocator);
+            },
+        }
+    }
+    return out;
+}
+
 const OptionTokenClass = struct {
     has_dismiss: bool = false,
     has_non_dismiss: bool = false,
@@ -429,6 +557,21 @@ pub const ApprovalStore = struct {
     /// Sanitized green confirmation banner shown in the dialog, if any.
     pub fn success(self: *const ApprovalStore) ?[]const u8 {
         return self.success_text;
+    }
+
+    /// Set a sanitized green confirmation banner (e.g., after quick-allow).
+    pub fn setExternalSuccess(self: *ApprovalStore, text: []const u8) Error!void {
+        try self.setSuccess(text);
+    }
+
+    /// Set a sanitized inline error banner (e.g., after async load failure).
+    pub fn setExternalError(self: *ApprovalStore, text: []const u8) Error!void {
+        try self.setInlineError(text);
+    }
+
+    /// Clear inline feedback banners.
+    pub fn clearExternalFeedback(self: *ApprovalStore) void {
+        self.clearFeedback();
     }
 
     /// Number of successful approval responses.
@@ -815,6 +958,239 @@ pub const ApprovalStore = struct {
             .attempted = target_ids.items.len,
             .succeeded = succeeded,
             .failed = failed,
+        };
+    }
+
+    /// Prepare a `RespondPlan` for checked approvals (or the selected approval)
+    /// on the UI thread, returning null when an immediate inline notice/error
+    /// handled the action without needing a backend call.
+    pub fn prepareRespondPlan(
+        self: *ApprovalStore,
+        origin: security.authz.Origin,
+        mode: RespondMode,
+    ) Error!?RespondPlan {
+        _ = security.authz.authorize(origin, .approval_response) catch return error.ExplicitHostUserActionRequired;
+        self.pruneChecked();
+
+        var is_batch = self.checked_ids.items.len > 0;
+        var plan = RespondPlan{ .mode = mode, .is_batch = is_batch };
+        errdefer plan.deinit(self.allocator);
+
+        if (is_batch) {
+            for (self.items.items) |*item| {
+                if (!self.isChecked(item.id())) continue;
+                try self.appendTargetToPlan(&plan, item, mode);
+            }
+            if (plan.targets.items.len == 0) {
+                is_batch = false;
+                plan.is_batch = false;
+            }
+        }
+
+        if (!is_batch) {
+            if (self.selected >= self.items.items.len) {
+                try self.setInlineNotice("no approval selected");
+                return null;
+            }
+            const item = &self.items.items[self.selected];
+            const option = switch (mode) {
+                .grant => self.selectedGrantOption() orelse {
+                    try self.setInlineNotice("no grant option offered");
+                    return null;
+                },
+                .dismiss => dismissOption(&item.request) orelse {
+                    try self.setInlineNotice("no dismiss option offered");
+                    return null;
+                },
+            };
+            security.input.validateApprovalId(item.request.id) catch {
+                try self.setInlineError("invalid approval identifier");
+                return error.InvalidApprovalId;
+            };
+            security.input.validateOptionId(option.id) catch {
+                try self.setInlineError("invalid option identifier");
+                return error.InvalidOptionId;
+            };
+            try self.appendValidatedTarget(&plan, item.request.id, option.id, item.request.title);
+            self.clearFeedback();
+            return plan;
+        }
+
+        // If every checked item was skipped locally with zero actionable backend calls,
+        // execute locally without spawning a worker.
+        var any_callable = false;
+        for (plan.targets.items) |*t| {
+            if (t.skip_reason == null and t.option_id != null) {
+                any_callable = true;
+                break;
+            }
+        }
+        if (!any_callable) {
+            var res = executeRespondPlan(self.allocator, undefined, &plan, null);
+            defer res.deinit(self.allocator);
+            _ = try self.applyRespondResult(&res);
+            plan.deinit(self.allocator);
+            return null;
+        }
+
+        self.clearFeedback();
+        return plan;
+    }
+
+    fn appendValidatedTarget(
+        self: *ApprovalStore,
+        plan: *RespondPlan,
+        id: []const u8,
+        option_id: []const u8,
+        title: []const u8,
+    ) Error!void {
+        const id_copy = self.allocator.dupe(u8, id) catch return error.OutOfMemory;
+        errdefer self.allocator.free(id_copy);
+        const opt_copy = self.allocator.dupe(u8, option_id) catch return error.OutOfMemory;
+        errdefer self.allocator.free(opt_copy);
+        const title_copy = self.allocator.dupe(u8, title) catch return error.OutOfMemory;
+        errdefer self.allocator.free(title_copy);
+        plan.targets.append(self.allocator, .{
+            .id = id_copy,
+            .option_id = opt_copy,
+            .title = title_copy,
+        }) catch return error.OutOfMemory;
+    }
+
+    fn appendTargetToPlan(
+        self: *ApprovalStore,
+        plan: *RespondPlan,
+        item: *const ApprovalItem,
+        mode: RespondMode,
+    ) Error!void {
+        const id_copy = self.allocator.dupe(u8, item.request.id) catch return error.OutOfMemory;
+        errdefer self.allocator.free(id_copy);
+        const title_copy = self.allocator.dupe(u8, item.request.title) catch return error.OutOfMemory;
+        errdefer self.allocator.free(title_copy);
+
+        var skip_reason: ?[]const u8 = null;
+        var validation_error = false;
+        var opt_copy: ?[]u8 = null;
+        errdefer if (opt_copy) |o| self.allocator.free(o);
+
+        const option: ?*const sandbox.backend.ApprovalOption = switch (mode) {
+            .grant => blk: {
+                const grant_count = grantOptionCount(&item.request);
+                if (grant_count == 0) {
+                    skip_reason = "no grant option offered";
+                    break :blk null;
+                }
+                break :blk nthGrantOption(&item.request, item.selected_grant % grant_count);
+            },
+            .dismiss => blk: {
+                const opt = dismissOption(&item.request);
+                if (opt == null) skip_reason = "no dismiss option offered";
+                break :blk opt;
+            },
+        };
+        if (option) |opt| {
+            if (security.input.validateApprovalId(item.request.id)) |_| {
+                if (security.input.validateOptionId(opt.id)) |_| {
+                    opt_copy = self.allocator.dupe(u8, opt.id) catch return error.OutOfMemory;
+                } else |_| {
+                    skip_reason = "invalid option identifier";
+                    validation_error = true;
+                }
+            } else |_| {
+                skip_reason = "invalid approval identifier";
+                validation_error = true;
+            }
+        }
+        plan.targets.append(self.allocator, .{
+            .id = id_copy,
+            .option_id = opt_copy,
+            .title = title_copy,
+            .skip_reason = skip_reason,
+            .validation_error = validation_error,
+        }) catch return error.OutOfMemory;
+    }
+
+    /// Apply a completed `RespondResult` back onto `ApprovalStore` on the UI thread.
+    /// Consumes `result.refreshed_items` when present.
+    pub fn applyRespondResult(self: *ApprovalStore, result: *RespondResult) Error!BatchOutcome {
+        if (result.refreshed_items) |items| {
+            result.refreshed_items = null;
+            self.replaceFromOwnedApprovals(items) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
+        for (result.responded_ids.items) |id| {
+            _ = self.removeCheckedId(id);
+            _ = self.removeItemById(id);
+        }
+        self.pruneChecked();
+        if (result.succeeded > 0) {
+            self.responses +|= @intCast(result.succeeded);
+            self.counter_updates +|= @intCast(result.succeeded);
+        }
+
+        const action: []const u8 = if (result.mode == .grant) "Approved" else "Dismissed";
+        if (!result.is_batch) {
+            if (result.succeeded > 0 and result.responded_ids.items.len > 0) {
+                const summary = std.fmt.allocPrint(
+                    self.allocator,
+                    "\u{2713} {s} {s}",
+                    .{ action, result.responded_ids.items[0] },
+                ) catch return error.OutOfMemory;
+                defer self.allocator.free(summary);
+                try self.setSuccess(summary);
+            } else if (result.first_detail) |detail| {
+                if (result.had_error) {
+                    try self.setInlineError(detail);
+                } else {
+                    try self.setInlineNotice(detail);
+                }
+            }
+            return .{
+                .attempted = result.attempted,
+                .succeeded = result.succeeded,
+                .failed = result.failed,
+            };
+        }
+
+        const summary = std.fmt.allocPrint(
+            self.allocator,
+            "{s} {d}/{d}",
+            .{ action, result.succeeded, result.attempted },
+        ) catch return error.OutOfMemory;
+        defer self.allocator.free(summary);
+
+        var success_buf: [160]u8 = undefined;
+        const success_raw: ?[]const u8 = if (result.succeeded > 0)
+            std.fmt.bufPrint(&success_buf, "\u{2713} {s}", .{summary}) catch null
+        else
+            null;
+        var error_raw: ?[]u8 = null;
+        defer if (error_raw) |text| self.allocator.free(text);
+        var notice_raw: ?[]u8 = null;
+        defer if (notice_raw) |text| self.allocator.free(text);
+        if (result.failed > 0) {
+            const detail = result.first_detail orelse "failed";
+            if (result.had_error) {
+                error_raw = std.fmt.allocPrint(
+                    self.allocator,
+                    "{s} ({d} failed): {s}",
+                    .{ summary, result.failed, detail },
+                ) catch return error.OutOfMemory;
+            } else {
+                notice_raw = std.fmt.allocPrint(
+                    self.allocator,
+                    "{s} ({d} skipped): {s}",
+                    .{ summary, result.failed, detail },
+                ) catch return error.OutOfMemory;
+            }
+        }
+        try self.replaceFeedback(success_raw, error_raw, notice_raw);
+        return .{
+            .attempted = result.attempted,
+            .succeeded = result.succeeded,
+            .failed = result.failed,
         };
     }
 

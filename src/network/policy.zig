@@ -1,6 +1,7 @@
 const std = @import("std");
 const security = @import("security");
 const sandbox = @import("sandbox");
+const tui = @import("tui");
 
 /// Scope classification of a `sbx v0.54.1` policy rule.
 pub const RuleScope = enum { sandbox, global, org, kit };
@@ -602,6 +603,130 @@ fn removeRuleImpl(
     switch (backend.removeNetworkRule(allocator, sandbox_name, .{ .id = id })) {
         .ok => return,
         .err => |be_val| return handleBackendError(allocator, be_val, message_out),
+    }
+}
+
+/// Owned selector describing one validated opposite rule to remove in a background job.
+pub const ConflictRemovalTarget = union(enum) {
+    id: []u8,
+    resource: []u8,
+
+    pub fn deinit(self: ConflictRemovalTarget, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .id => |bytes| allocator.free(bytes),
+            .resource => |bytes| allocator.free(bytes),
+        }
+    }
+};
+
+/// Validate and copy opposite rules on the UI thread into owned removal targets
+/// so conflict resolution can run asynchronously without holding pointers into
+/// reloadable `PolicyRule` slices.
+pub fn prepareConflictRemovalTargets(
+    allocator: std.mem.Allocator,
+    sandbox_name: []const u8,
+    host: []const u8,
+    opposite_rules: []const *const sandbox.backend.PolicyRule,
+    fallback_resource: bool,
+) Error![]ConflictRemovalTarget {
+    try security.input.validateSandboxName(sandbox_name);
+    try security.input.validateHostname(host);
+    if (fallback_resource) {
+        const list = allocator.alloc(ConflictRemovalTarget, 1) catch return error.OutOfMemory;
+        errdefer allocator.free(list);
+        const res = allocator.dupe(u8, host) catch return error.OutOfMemory;
+        list[0] = .{ .resource = res };
+        return list;
+    }
+    for (opposite_rules) |rule| {
+        if (!isRemovableSandboxNetworkRule(rule, sandbox_name)) return error.NonRemovableRule;
+        if (rule.id) |id| try security.input.validatePolicyRuleId(id);
+    }
+    const list = allocator.alloc(ConflictRemovalTarget, opposite_rules.len) catch return error.OutOfMemory;
+    var filled: usize = 0;
+    errdefer {
+        for (list[0..filled]) |item| item.deinit(allocator);
+        allocator.free(list);
+    }
+    for (opposite_rules) |rule| {
+        if (rule.id) |id| {
+            list[filled] = .{ .id = allocator.dupe(u8, id) catch return error.OutOfMemory };
+        } else {
+            list[filled] = .{ .resource = allocator.dupe(u8, host) catch return error.OutOfMemory };
+        }
+        filled += 1;
+    }
+    return list;
+}
+
+/// Remove a validated rule ID directly through the policy facade (for async worker execution).
+pub fn removeRuleByIdWithMessage(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    rule_id: []const u8,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
+    _ = try security.authz.authorize(origin, .network_deny);
+    try security.input.validateSandboxName(sandbox_name);
+    try security.input.validatePolicyRuleId(rule_id);
+    switch (backend.removeNetworkRule(allocator, sandbox_name, .{ .id = rule_id })) {
+        .ok => return,
+        .err => |be_val| return handleBackendError(allocator, be_val, message_out),
+    }
+}
+
+/// Execute conflict removal targets and retry the requested allow/deny decision,
+/// reporting live step progress to `progress`.
+pub fn resolveConflictTargetsWithProgress(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    targets: []const ConflictRemovalTarget,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+    progress: ?*tui.loader.Progress,
+) Error!void {
+    const action: security.authz.UserAction = switch (target_decision) {
+        .allow => .network_allow,
+        .deny => .network_deny,
+    };
+    _ = try security.authz.authorize(origin, action);
+    try security.input.validateSandboxName(sandbox_name);
+    try security.input.validateHostname(host);
+
+    for (targets, 0..) |target, idx| {
+        if (progress) |p| {
+            switch (target) {
+                .id => |id| {
+                    if (targets.len > 1) {
+                        p.setFmt("Removing conflicting rule {d}/{d} ({s})...", .{ idx + 1, targets.len, id });
+                    } else {
+                        p.setFmt("Removing conflicting rule ({s})...", .{id});
+                    }
+                },
+                .resource => |res| p.setFmt("Removing conflicting rule for {s}...", .{res}),
+            }
+        }
+        const selector: sandbox.backend.RemoveRuleSelector = switch (target) {
+            .id => |id| .{ .id = id },
+            .resource => |res| .{ .resource = res },
+        };
+        switch (backend.removeNetworkRule(allocator, sandbox_name, selector)) {
+            .ok => {},
+            .err => |be_val| return handleBackendError(allocator, be_val, message_out),
+        }
+    }
+
+    if (progress) |p| {
+        p.setFmt("{s} {s}...", .{ if (target_decision == .allow) "Allowing" else "Denying", host });
+    }
+    switch (target_decision) {
+        .allow => try allowHostWithMessage(allocator, backend, sandbox_name, host, origin, message_out),
+        .deny => try denyHostWithMessage(allocator, backend, sandbox_name, host, origin, message_out),
     }
 }
 

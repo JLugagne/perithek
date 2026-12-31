@@ -244,6 +244,17 @@ pub const DialogHost = struct {
     templates_dir: ?[]const u8 = null,
     /// Set by the recreation recovery `Exit (q)` path (`FLD-REC-001.E2`).
     exit_with_code: ?u8 = null,
+    /// Enabled by the live session loop so dialog providers run slow backend
+    /// operations asynchronously on a worker thread with animated loader feedback.
+    async_jobs: bool = false,
+    /// Current monotonic session timestamp in milliseconds (used for spinner frames).
+    now_ms: u64 = 0,
+    /// Set by a dialog provider tick when an async job completes so the session
+    /// loop repaints immediately without waiting for the next poll timeout.
+    needs_redraw: bool = false,
+    /// True while an open dialog has an in-flight async job so poll timeout stays
+    /// capped for smooth spinner animation.
+    dialog_busy: bool = false,
 
     /// Record a successful host-user approval response so stale worker
     /// summaries cannot restore the pre-response count before resync finishes.
@@ -323,6 +334,7 @@ pub const DialogProvider = struct {
         escapeSublayer: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind) void = null,
         notice: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, note: router_mod.Notice) void = null,
         tick: ?*const fn (ctx: ?*anyopaque, host: *DialogHost) void = null,
+        shutdown: ?*const fn (ctx: ?*anyopaque) void = null,
     };
 };
 
@@ -1012,8 +1024,15 @@ fn runSessionLoop(
         .sbxenv_name = request.plan.snapshot.name,
         .local_sbxenv_path = local_sbxenv_path,
         .templates_dir = request.host_config.templates_dir,
+        .async_jobs = true,
+        .now_ms = monotonicNowMs(request.io),
     };
     overlay_state.dialog_host = &dialog_host;
+    // Guarantee any in-flight dialog worker threads join cleanly before
+    // `worker`, `mgr`, or `request.backend` leave scope.
+    defer if (dialog_provider) |provider| {
+        if (provider.vtable.shutdown) |shutdown_fn| shutdown_fn(provider.ctx);
+    };
 
     var last_approval_epoch: u64 = 0;
     var last_network_log_generation: u64 = 0;
@@ -1031,7 +1050,14 @@ fn runSessionLoop(
             .{ .fd = request.streams.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = sig_guard.readFd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
-        const poll_timeout_ms: i32 = if (routerIsRecreating(&router)) 0 else request.poll_timeout_ms;
+        const poll_timeout_ms: i32 = if (routerIsRecreating(&router) or dialog_host.needs_redraw)
+            0
+        else if (dialog_host.dialog_busy)
+            @min(request.poll_timeout_ms, 50)
+        else
+            request.poll_timeout_ms;
+        dialog_host.needs_redraw = false;
+        dialog_host.dialog_busy = false;
         _ = std.posix.poll(&fds, poll_timeout_ms) catch return error.Failed;
 
         if (sig_guard.pendingSignal()) |sig| {
@@ -1101,6 +1127,7 @@ fn runSessionLoop(
 
         const sum = worker.summary();
         const now_ms = monotonicNowMs(request.io);
+        dialog_host.now_ms = now_ms;
         if (!osc2_ctl.startupComplete()) {
             const startup_ready = sum.initialized and if (overlay_state.recreation_base_generation) |base|
                 sum.resync_generation > base
@@ -1261,6 +1288,7 @@ fn runSessionLoop(
                 try drainRecreationStdin(&router, request.streams.stdin_fd);
             }
             if (provider.vtable.tick) |tick_fn| tick_fn(provider.ctx, &dialog_host);
+            overlay_state.syncDialogLayer();
         }
     }
 }

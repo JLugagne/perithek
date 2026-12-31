@@ -149,6 +149,8 @@ pub const SecretsDialog = struct {
     pending_delete_service: ?[]u8 = null,
     error_text: ?[]u8 = null,
     notice_text: ?[]u8 = null,
+    success_text: ?[]u8 = null,
+    loading: tui.loader.Display = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -174,8 +176,10 @@ pub const SecretsDialog = struct {
     fn clearFeedback(self: *SecretsDialog) void {
         if (self.error_text) |text| self.allocator.free(text);
         if (self.notice_text) |text| self.allocator.free(text);
+        if (self.success_text) |text| self.allocator.free(text);
         self.error_text = null;
         self.notice_text = null;
+        self.success_text = null;
     }
 
     fn clearError(self: *SecretsDialog) void {
@@ -188,6 +192,11 @@ pub const SecretsDialog = struct {
         self.notice_text = null;
     }
 
+    fn clearSuccess(self: *SecretsDialog) void {
+        if (self.success_text) |text| self.allocator.free(text);
+        self.success_text = null;
+    }
+
     fn clearPendingDelete(self: *SecretsDialog) void {
         if (self.pending_delete_service) |service| self.allocator.free(service);
         self.pending_delete_service = null;
@@ -198,6 +207,7 @@ pub const SecretsDialog = struct {
         if (self.error_text) |old| self.allocator.free(old);
         self.error_text = clean;
         self.clearNotice();
+        self.clearSuccess();
     }
 
     fn setErrorFmt(self: *SecretsDialog, comptime fmt: []const u8, args: anytype) Error!void {
@@ -211,12 +221,27 @@ pub const SecretsDialog = struct {
         if (self.notice_text) |old| self.allocator.free(old);
         self.notice_text = clean;
         self.clearError();
+        self.clearSuccess();
     }
 
     fn setNoticeFmt(self: *SecretsDialog, comptime fmt: []const u8, args: anytype) Error!void {
         const raw = std.fmt.allocPrint(self.allocator, fmt, args) catch return error.OutOfMemory;
         defer self.allocator.free(raw);
         try self.setNotice(raw);
+    }
+
+    fn setSuccess(self: *SecretsDialog, text: []const u8) Error!void {
+        const clean = security.display.sanitizeUiText(self.allocator, text) catch return error.OutOfMemory;
+        if (self.success_text) |old| self.allocator.free(old);
+        self.success_text = clean;
+        self.clearError();
+        self.clearNotice();
+    }
+
+    fn setSuccessFmt(self: *SecretsDialog, comptime fmt: []const u8, args: anytype) Error!void {
+        const raw = std.fmt.allocPrint(self.allocator, fmt, args) catch return error.OutOfMemory;
+        defer self.allocator.free(raw);
+        try self.setSuccess(raw);
     }
 
     fn setManagerError(self: *SecretsDialog, err: manager.Error) Error!void {
@@ -272,6 +297,10 @@ pub const SecretsDialog = struct {
 
     pub fn notice(self: *const SecretsDialog) ?[]const u8 {
         return self.notice_text;
+    }
+
+    pub fn success(self: *const SecretsDialog) ?[]const u8 {
+        return self.success_text;
     }
 
     /// @implements(SEC-MEM-001.I1#40491d84)
@@ -720,7 +749,12 @@ pub const SecretsDialogRenderer = struct {
         _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
         if (content_top >= content_bottom) return;
         if (total == 0) {
-            _ = drawCleanText(win, inner_x, content_top, "(no sandbox secrets)", inner_w, tui.tokens.text_secondary, bg, false);
+            if (dialog.loading.message()) |msg| {
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, content_top, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else {
+                _ = drawCleanText(win, inner_x, content_top, "(no sandbox secrets)", inner_w, tui.tokens.text_secondary, bg, false);
+            }
         } else {
             const visible = @min(rows, total - start);
             for (0..visible) |offset| {
@@ -771,26 +805,38 @@ pub const SecretsDialogRenderer = struct {
         }
         if (has_status) {
             const status_row: u16 = win.height - 3;
-            if (dialog.inlineError()) |text| {
+            if (dialog.loading.message()) |text| {
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, status_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
                 _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
                 _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
+            } else if (dialog.success()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.success_color, bg, true);
             }
         }
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
-            _ = drawCleanText(
-                win,
-                inner_x,
-                footer_row,
-                "j/k move  a add  d delete  Esc close",
-                inner_w,
-                tui.tokens.text_secondary,
-                bg,
-                false,
-            );
+            if (!has_status and dialog.loading.message() != null) {
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else {
+                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc close" else "j/k move  a add  d delete  Esc close";
+                _ = drawCleanText(
+                    win,
+                    inner_x,
+                    footer_row,
+                    footer_text,
+                    inner_w,
+                    tui.tokens.text_secondary,
+                    bg,
+                    false,
+                );
+            }
         }
     }
 
@@ -867,21 +913,30 @@ pub const SecretsDialogRenderer = struct {
             const footer_row: u16 = win.height - 2;
             if (win.height >= 7) {
                 const status_row: u16 = win.height - 3;
-                if (dialog.inlineError()) |text| {
+                if (dialog.loading.message()) |text| {
+                    const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                    _ = drawCleanText(win, inner_x, status_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                } else if (dialog.inlineError()) |text| {
                     const clean = try cleanField(arena, text);
                     _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
                 }
             }
-            _ = drawCleanText(
-                win,
-                inner_x,
-                footer_row,
-                "Tab next/toggle  Enter submit  Esc cancel",
-                inner_w,
-                tui.tokens.text_secondary,
-                bg,
-                false,
-            );
+            if (win.height == 6 and dialog.loading.message() != null) {
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else {
+                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Tab next/toggle  Enter submit  Esc cancel";
+                _ = drawCleanText(
+                    win,
+                    inner_x,
+                    footer_row,
+                    footer_text,
+                    inner_w,
+                    tui.tokens.text_secondary,
+                    bg,
+                    false,
+                );
+            }
         }
     }
 
@@ -900,8 +955,21 @@ pub const SecretsDialogRenderer = struct {
         const clean_service = try cleanField(arena, dialog.pending_delete_service orelse "");
         const line = std.fmt.allocPrint(arena, "Delete sandbox secret {s}?", .{clean_service}) catch return error.OutOfMemory;
         _ = drawCleanText(win, inner_x, 2, line, inner_w, tui.tokens.text_primary, bg, false);
-        if (win.height >= 6) {
-            _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+        if (win.height >= 7) {
+            if (dialog.loading.message()) |text| {
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+            }
+            const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
+            const footer_fg = if (dialog.loading.isActive()) tui.tokens.text_secondary else tui.tokens.danger_color;
+            _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
+        } else if (win.height >= 6) {
+            if (dialog.loading.message()) |text| {
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else {
+                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+            }
         }
     }
 
@@ -921,8 +989,21 @@ pub const SecretsDialogRenderer = struct {
         const line = std.fmt.allocPrint(arena, "Secret {s} already exists in sandbox scope. Overwrite?", .{clean_service}) catch return error.OutOfMemory;
         _ = drawCleanText(win, inner_x, 2, line, inner_w, tui.tokens.text_primary, bg, false);
         _ = drawCleanText(win, inner_x, 3, "This will pass --force to sbx secret set.", inner_w, tui.tokens.danger_color, bg, false);
-        if (win.height >= 6) {
-            _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+        if (win.height >= 7) {
+            if (dialog.loading.message()) |text| {
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+            }
+            const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
+            const footer_fg = if (dialog.loading.isActive()) tui.tokens.text_secondary else tui.tokens.danger_color;
+            _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
+        } else if (win.height >= 6) {
+            if (dialog.loading.message()) |text| {
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else {
+                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+            }
         }
     }
 };
@@ -932,6 +1013,216 @@ pub const SessionSecretsOptions = struct {
     io: std.Io,
     local_path: []const u8 = "./sbxenv.yaml",
     templates_dir: ?[]const u8 = null,
+};
+
+const SecretsJob = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []u8,
+    local_path: []u8,
+    templates_dir: ?[]u8 = null,
+    progress: tui.loader.Progress = .{},
+    done: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    detached: bool = false,
+    task: Task,
+    result: Result = .none,
+
+    const Task = union(enum) {
+        load,
+        set_static: struct {
+            service: []u8,
+            secret: security.secret_buf.DefaultSecretBuffer,
+            confirmed_overwrite: bool,
+        },
+        set_command: struct {
+            service: []u8,
+            command: []u8,
+            refresh: []u8,
+            confirmed_overwrite: bool,
+        },
+        remove: []u8,
+
+        fn deinit(self: *Task, allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                .load => {},
+                .set_static => |*t| {
+                    t.secret.wipe();
+                    allocator.free(t.service);
+                },
+                .set_command => |*t| {
+                    allocator.free(t.service);
+                    allocator.free(t.command);
+                    allocator.free(t.refresh);
+                },
+                .remove => |service| allocator.free(service),
+            }
+            self.* = .load;
+        }
+    };
+
+    const Result = union(enum) {
+        none,
+        loaded: struct {
+            entries: ?[]sandbox.backend.SecretEntry = null,
+            err_msg: ?[]u8 = null,
+        },
+        mutated: struct {
+            kind: enum { set, remove },
+            service: []u8,
+            from_overwrite_confirm: bool = false,
+            entries: ?[]sandbox.backend.SecretEntry = null,
+            outcome: ?manager.MutationOutcome = null,
+            err_msg: ?[]u8 = null,
+        },
+
+        fn deinit(self: *Result, allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                .none => {},
+                .loaded => |*r| {
+                    if (r.entries) |items| sandbox.backend.freeItems(sandbox.backend.SecretEntry, allocator, items);
+                    if (r.err_msg) |m| allocator.free(m);
+                },
+                .mutated => |*r| {
+                    allocator.free(r.service);
+                    if (r.entries) |items| sandbox.backend.freeItems(sandbox.backend.SecretEntry, allocator, items);
+                    if (r.err_msg) |m| allocator.free(m);
+                },
+            }
+            self.* = .none;
+        }
+    };
+
+    fn deinit(self: *SecretsJob) void {
+        if (self.thread) |thread| {
+            thread.join();
+            self.thread = null;
+        }
+        self.task.deinit(self.allocator);
+        self.result.deinit(self.allocator);
+        self.allocator.free(self.sandbox_name);
+        self.allocator.free(self.local_path);
+        if (self.templates_dir) |tdir| self.allocator.free(tdir);
+        self.allocator.destroy(self);
+    }
+
+    fn start(self: *SecretsJob) void {
+        self.thread = std.Thread.spawn(.{}, workerEntry, .{self}) catch {
+            workerEntry(self);
+            return;
+        };
+    }
+
+    fn extractError(allocator: std.mem.Allocator, mgr: *const manager.Manager, err: manager.Error) ?[]u8 {
+        const detail = mgr.lastErrorMessage();
+        const text = if (detail.len > 0) detail else manager.Manager.errorMessage(err);
+        return allocator.dupe(u8, text) catch null;
+    }
+
+    fn stealEntries(mgr: *manager.Manager) []sandbox.backend.SecretEntry {
+        const items = mgr.entries;
+        mgr.entries = &.{};
+        return items;
+    }
+
+    fn workerEntry(self: *SecretsJob) void {
+        defer self.done.store(true, .release);
+        var mgr = manager.Manager.init(self.allocator, self.io, self.sandbox_name, .{
+            .local_path = self.local_path,
+            .templates_dir = self.templates_dir,
+        }) catch |err| {
+            const msg = self.allocator.dupe(u8, manager.Manager.errorMessage(err)) catch null;
+            self.result = .{ .loaded = .{ .err_msg = msg } };
+            return;
+        };
+        defer mgr.deinit();
+
+        switch (self.task) {
+            .load => {
+                self.progress.set("Loading sandbox secrets...");
+                if (mgr.refreshFromBackend(self.backend)) |_| {
+                    self.result = .{ .loaded = .{ .entries = stealEntries(&mgr) } };
+                } else |err| {
+                    self.result = .{ .loaded = .{ .err_msg = extractError(self.allocator, &mgr, err) } };
+                }
+            },
+            .set_static => |*t| {
+                defer t.secret.wipe();
+                self.progress.setFmt("Saving secret '{s}'...", .{t.service});
+                const service_copy = self.allocator.dupe(u8, t.service) catch return;
+                if (mgr.setStaticSecret(self.backend, t.service, &t.secret, t.confirmed_overwrite)) |outcome| {
+                    self.progress.set("Refreshing secrets...");
+                    var entries: ?[]sandbox.backend.SecretEntry = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        entries = stealEntries(&mgr);
+                    } else |_| {}
+                    self.result = .{ .mutated = .{
+                        .kind = .set,
+                        .service = service_copy,
+                        .from_overwrite_confirm = t.confirmed_overwrite,
+                        .entries = entries,
+                        .outcome = outcome,
+                    } };
+                } else |err| {
+                    self.result = .{ .mutated = .{
+                        .kind = .set,
+                        .service = service_copy,
+                        .from_overwrite_confirm = t.confirmed_overwrite,
+                        .err_msg = extractError(self.allocator, &mgr, err),
+                    } };
+                }
+            },
+            .set_command => |*t| {
+                self.progress.setFmt("Saving secret '{s}'...", .{t.service});
+                const service_copy = self.allocator.dupe(u8, t.service) catch return;
+                if (mgr.setCommandSecret(self.backend, t.service, t.command, t.refresh, t.confirmed_overwrite)) |outcome| {
+                    self.progress.set("Refreshing secrets...");
+                    var entries: ?[]sandbox.backend.SecretEntry = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        entries = stealEntries(&mgr);
+                    } else |_| {}
+                    self.result = .{ .mutated = .{
+                        .kind = .set,
+                        .service = service_copy,
+                        .from_overwrite_confirm = t.confirmed_overwrite,
+                        .entries = entries,
+                        .outcome = outcome,
+                    } };
+                } else |err| {
+                    self.result = .{ .mutated = .{
+                        .kind = .set,
+                        .service = service_copy,
+                        .from_overwrite_confirm = t.confirmed_overwrite,
+                        .err_msg = extractError(self.allocator, &mgr, err),
+                    } };
+                }
+            },
+            .remove => |service| {
+                self.progress.setFmt("Deleting secret '{s}'...", .{service});
+                const service_copy = self.allocator.dupe(u8, service) catch return;
+                if (mgr.removeSecret(self.backend, service)) |outcome| {
+                    self.progress.set("Refreshing secrets...");
+                    var entries: ?[]sandbox.backend.SecretEntry = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        entries = stealEntries(&mgr);
+                    } else |_| {}
+                    self.result = .{ .mutated = .{
+                        .kind = .remove,
+                        .service = service_copy,
+                        .entries = entries,
+                        .outcome = outcome,
+                    } };
+                } else |err| {
+                    self.result = .{ .mutated = .{
+                        .kind = .remove,
+                        .service = service_copy,
+                        .err_msg = extractError(self.allocator, &mgr, err),
+                    } };
+                }
+            },
+        }
+    }
 };
 
 /// Session-scoped controller wiring the Secrets dialog into `tui.session`.
@@ -946,6 +1237,7 @@ pub const SessionSecretsDialog = struct {
     allocator: ?std.mem.Allocator = null,
     dialog: ?SecretsDialog = null,
     renderer: ?SecretsDialogRenderer = null,
+    job: ?*SecretsJob = null,
 
     pub fn init(options: SessionSecretsOptions) SessionSecretsDialog {
         var self = SessionSecretsDialog{ .io = options.io };
@@ -965,7 +1257,17 @@ pub const SessionSecretsDialog = struct {
         return self;
     }
 
+    /// Join and destroy any in-flight background worker thread cleanly.
+    pub fn shutdown(self: *SessionSecretsDialog) void {
+        if (self.job) |job| {
+            job.deinit();
+            self.job = null;
+        }
+        if (self.dialog) |*dialog| dialog.loading.clear();
+    }
+
     pub fn deinit(self: *SessionSecretsDialog) void {
+        self.shutdown();
         if (self.dialog) |*dialog| {
             dialog.deinit();
             self.dialog = null;
@@ -995,6 +1297,7 @@ pub const SessionSecretsDialog = struct {
         const alloc = self.allocatorFor(host);
         if (self.dialog) |*existing| {
             if (!std.mem.eql(u8, existing.manager.sandboxName(), host.sandbox_name)) {
+                self.shutdown();
                 existing.deinit();
                 self.dialog = null;
             }
@@ -1018,25 +1321,270 @@ pub const SessionSecretsDialog = struct {
         host.menu_model.setCounts(counts);
     }
 
+    fn spawnJob(self: *SessionSecretsDialog, host: *tui.session.DialogHost, task: SecretsJob.Task, initial_msg: []const u8) void {
+        const alloc = self.allocatorFor(host);
+        const dialog = if (self.dialog) |*d| d else {
+            var owned = task;
+            owned.deinit(alloc);
+            return;
+        };
+        var owned_task = task;
+        const job = alloc.create(SecretsJob) catch {
+            owned_task.deinit(alloc);
+            return;
+        };
+        const sbx_copy = alloc.dupe(u8, dialog.manager.sandboxName()) catch {
+            owned_task.deinit(alloc);
+            alloc.destroy(job);
+            return;
+        };
+        const local_copy = alloc.dupe(u8, dialog.manager.local_path) catch {
+            alloc.free(sbx_copy);
+            owned_task.deinit(alloc);
+            alloc.destroy(job);
+            return;
+        };
+        const tpl_copy: ?[]u8 = if (dialog.manager.templates_dir) |tdir|
+            alloc.dupe(u8, tdir) catch {
+                alloc.free(local_copy);
+                alloc.free(sbx_copy);
+                owned_task.deinit(alloc);
+                alloc.destroy(job);
+                return;
+            }
+        else
+            null;
+        job.* = .{
+            .allocator = alloc,
+            .io = self.io,
+            .backend = host.backend,
+            .sandbox_name = sbx_copy,
+            .local_path = local_copy,
+            .templates_dir = tpl_copy,
+            .task = owned_task,
+        };
+        job.progress.set(initial_msg);
+        dialog.loading.set(initial_msg, tui.loader.frameForMs(host.now_ms));
+        host.dialog_busy = true;
+        self.job = job;
+        job.start();
+    }
+
+    fn finishJob(self: *SessionSecretsDialog, host: *tui.session.DialogHost, job: *SecretsJob) void {
+        defer job.deinit();
+        const dialog = if (self.dialog) |*d| d else return;
+        dialog.loading.clear();
+        const detached = job.detached;
+
+        switch (job.result) {
+            .none => {},
+            .loaded => |*r| {
+                dialog.clearFeedback();
+                dialog.clearPendingDelete();
+                if (dialog.layer == .confirm_delete) dialog.layer = .root;
+                if (r.entries) |items| {
+                    r.entries = null;
+                    dialog.manager.replaceEntries(items);
+                    dialog.clampSelected();
+                } else if (r.err_msg) |msg| {
+                    dialog.setError(msg) catch {};
+                }
+                self.updateCount(host);
+            },
+            .mutated => |*r| {
+                if (r.entries) |items| {
+                    r.entries = null;
+                    dialog.manager.replaceEntries(items);
+                    dialog.clampSelected();
+                }
+                if (r.err_msg) |msg| {
+                    if (r.kind == .remove or r.from_overwrite_confirm or !detached) {
+                        if (r.kind == .remove) {
+                            dialog.clearPendingDelete();
+                            dialog.layer = .root;
+                        } else if (r.from_overwrite_confirm) {
+                            dialog.form.reset();
+                            dialog.layer = .root;
+                        } else {
+                            dialog.form.wipeSecret();
+                        }
+                    }
+                    dialog.setError(msg) catch {};
+                } else if (r.outcome) |outcome| {
+                    dialog.form.reset();
+                    dialog.clearPendingDelete();
+                    dialog.layer = .root;
+                    if (outcome.local_persistence_failed) {
+                        dialog.setNotice("warning: daemon state changed while local file persistence failed") catch {};
+                    } else if (outcome.template_still_declares) {
+                        dialog.setNoticeFmt("warning: inherited template still declares secret '{s}'", .{r.service}) catch {};
+                    } else {
+                        const verb = if (r.kind == .set) "Saved" else "Deleted";
+                        dialog.setSuccessFmt("\u{2713} {s} secret '{s}'", .{ verb, r.service }) catch {};
+                    }
+                }
+                self.updateCount(host);
+            },
+        }
+    }
+
+    fn startAsyncAdd(self: *SessionSecretsDialog, host: *tui.session.DialogHost, dialog: *SecretsDialog, confirmed_overwrite: bool) void {
+        const alloc = self.allocatorFor(host);
+        dialog.clearFeedback();
+        const service = dialog.form.service();
+        const mode = dialog.form.mode;
+        errdefer dialog.form.wipeSecret();
+
+        security.input.validateServiceName(service) catch {
+            dialog.form.wipeSecret();
+            dialog.setError(manager.Manager.errorMessage(error.InvalidService)) catch {};
+            return;
+        };
+
+        if (mode == .static) {
+            if (dialog.form.secret.slice().len == 0) {
+                dialog.form.wipeSecret();
+                dialog.setError(manager.Manager.errorMessage(error.EmptySecret)) catch {};
+                return;
+            }
+            if (dialog.manager.hasService(service) and !confirmed_overwrite) {
+                dialog.layer = .confirm_overwrite;
+                return;
+            }
+            const service_copy = alloc.dupe(u8, service) catch {
+                dialog.form.wipeSecret();
+                return;
+            };
+            var secret_copy = security.secret_buf.DefaultSecretBuffer{};
+            secret_copy.set(dialog.form.secret.slice()) catch {
+                secret_copy.wipe();
+                dialog.form.wipeSecret();
+                alloc.free(service_copy);
+                dialog.setError("secret value exceeds maximum capacity") catch {};
+                return;
+            };
+            // Wipe the form buffer immediately once transferred to the job (`SEC-MEM-001`).
+            dialog.form.wipeSecret();
+            var msg_buf: [300]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "Saving secret '{s}'...", .{service_copy}) catch "Saving secret...";
+            self.spawnJob(host, .{ .set_static = .{
+                .service = service_copy,
+                .secret = secret_copy,
+                .confirmed_overwrite = confirmed_overwrite,
+            } }, msg);
+            return;
+        }
+
+        dialog.manager.validateCommand(dialog.form.command()) catch |err| {
+            dialog.form.wipeSecret();
+            dialog.setError(manager.Manager.errorMessage(err)) catch {};
+            return;
+        };
+        const refresh = manager.Manager.resolveRefreshPolicy(dialog.form.refresh()) catch |err| {
+            dialog.form.wipeSecret();
+            dialog.setError(manager.Manager.errorMessage(err)) catch {};
+            return;
+        };
+        if (dialog.manager.hasService(service) and !confirmed_overwrite) {
+            dialog.layer = .confirm_overwrite;
+            return;
+        }
+        const service_copy = alloc.dupe(u8, service) catch return;
+        const cmd_copy = alloc.dupe(u8, dialog.form.command()) catch {
+            alloc.free(service_copy);
+            return;
+        };
+        const refresh_copy = alloc.dupe(u8, refresh) catch {
+            alloc.free(cmd_copy);
+            alloc.free(service_copy);
+            return;
+        };
+        var msg_buf: [300]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "Saving secret '{s}'...", .{service_copy}) catch "Saving secret...";
+        self.spawnJob(host, .{ .set_command = .{
+            .service = service_copy,
+            .command = cmd_copy,
+            .refresh = refresh_copy,
+            .confirmed_overwrite = confirmed_overwrite,
+        } }, msg);
+    }
+
+    fn startAsyncDelete(self: *SessionSecretsDialog, host: *tui.session.DialogHost, dialog: *SecretsDialog) void {
+        const alloc = self.allocatorFor(host);
+        const service = dialog.pending_delete_service orelse {
+            dialog.layer = .root;
+            return;
+        };
+        const service_copy = alloc.dupe(u8, service) catch return;
+        var msg_buf: [300]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "Deleting secret '{s}'...", .{service_copy}) catch "Deleting secret...";
+        self.spawnJob(host, .{ .remove = service_copy }, msg);
+    }
+
     fn open(self: *SessionSecretsDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
         if (kind != .secrets) return;
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.loadFromBackend(host.backend) catch {};
-            self.updateCount(host);
+            if (host.async_jobs) {
+                if (self.job) |job| {
+                    job.detached = false;
+                    job.progress.syncToDisplay(&dialog.loading, host.now_ms);
+                    host.dialog_busy = true;
+                } else {
+                    self.spawnJob(host, .load, "Loading sandbox secrets...");
+                }
+            } else {
+                dialog.loadFromBackend(host.backend) catch {};
+                self.updateCount(host);
+            }
         }
     }
 
     fn close(self: *SessionSecretsDialog, kind: tui.focus.DialogKind) void {
         if (kind != .secrets) return;
+        if (self.job) |job| job.detached = true;
         if (self.dialog) |*dialog| dialog.close();
     }
 
     fn key(self: *SessionSecretsDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, vkey: vaxis.Key) void {
         if (kind != .secrets) return;
+        if (self.job != null) return;
         self.ensureDialog(host) catch return;
         const mapped = mapKey(vkey) orelse return;
         if (self.dialog) |*dialog| {
+            if (host.async_jobs) {
+                switch (dialog.layer) {
+                    .add_form => {
+                        if (mapped == .enter) {
+                            self.startAsyncAdd(host, dialog, false);
+                            return;
+                        }
+                    },
+                    .confirm_overwrite => {
+                        const confirmed = switch (mapped) {
+                            .enter => true,
+                            .char => |ch| ch == 'y' or ch == 'Y',
+                            else => false,
+                        };
+                        if (confirmed) {
+                            self.startAsyncAdd(host, dialog, true);
+                            return;
+                        }
+                    },
+                    .confirm_delete => {
+                        const confirmed = switch (mapped) {
+                            .enter => true,
+                            .char => |ch| ch == 'y' or ch == 'Y',
+                            else => false,
+                        };
+                        if (confirmed) {
+                            self.startAsyncDelete(host, dialog);
+                            return;
+                        }
+                    },
+                    .root => {},
+                }
+            }
             dialog.handleKey(mapped, .host_user_key, host.backend) catch {};
             self.updateCount(host);
         }
@@ -1044,15 +1592,37 @@ pub const SessionSecretsDialog = struct {
 
     fn paste(self: *SessionSecretsDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, text: []const u8) void {
         if (kind != .secrets) return;
+        if (self.job != null) return;
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
             dialog.handlePaste(text, .host_user_key) catch {};
         }
     }
 
+    fn tick(self: *SessionSecretsDialog, host: *tui.session.DialogHost) void {
+        if (self.job) |job| {
+            if (job.done.load(.acquire)) {
+                self.job = null;
+                self.finishJob(host, job);
+                host.needs_redraw = true;
+            } else {
+                if (self.dialog) |*dialog| {
+                    job.progress.syncToDisplay(&dialog.loading, host.now_ms);
+                }
+                host.dialog_busy = true;
+            }
+        }
+    }
+
     fn draw(self: *SessionSecretsDialog, host: *tui.session.DialogHost, win: vaxis.Window, kind: tui.focus.DialogKind) bool {
         if (kind != .secrets) return false;
         self.ensureDialog(host) catch return false;
+        if (self.job) |job| {
+            if (self.dialog) |*dialog| {
+                job.progress.syncToDisplay(&dialog.loading, host.now_ms);
+            }
+            host.dialog_busy = true;
+        }
         if (self.renderer) |*renderer| {
             if (self.dialog) |*dialog| {
                 renderer.drawIntoWindow(win, dialog) catch {};
@@ -1075,6 +1645,7 @@ pub const SessionSecretsDialog = struct {
     fn escapeSublayer(self: *SessionSecretsDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
         _ = host;
         if (kind != .secrets) return;
+        if (self.job) |job| job.detached = true;
         if (self.dialog) |*dialog| dialog.cancelSublayer();
     }
 
@@ -1092,6 +1663,8 @@ pub const SessionSecretsDialog = struct {
         .draw = drawVtable,
         .layer = layerVtable,
         .escapeSublayer = escapeVtable,
+        .tick = tickVtable,
+        .shutdown = shutdownVtable,
     };
 
     fn openVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
@@ -1122,6 +1695,14 @@ pub const SessionSecretsDialog = struct {
     fn escapeVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
         const self: *SessionSecretsDialog = @ptrCast(@alignCast(ctx.?));
         self.escapeSublayer(host, kind);
+    }
+    fn tickVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost) void {
+        const self: *SessionSecretsDialog = @ptrCast(@alignCast(ctx.?));
+        self.tick(host);
+    }
+    fn shutdownVtable(ctx: ?*anyopaque) void {
+        const self: *SessionSecretsDialog = @ptrCast(@alignCast(ctx.?));
+        self.shutdown();
     }
 };
 
@@ -2267,4 +2848,247 @@ test "CRT-MGT-001 mapKey resolves shifted vaxis keys" {
     try std.testing.expectEqual(Key{ .char = 'A' }, mapKey(.{ .codepoint = 'a', .shifted_codepoint = 'A', .mods = .{ .shift = true } }).?);
     try std.testing.expectEqual(Key{ .char = 'S' }, mapKey(.{ .codepoint = 's', .mods = .{ .shift = true } }).?);
     try std.testing.expectEqual(Key{ .char = 'j' }, mapKey(.{ .codepoint = 0, .text = "j" }).?);
+}
+
+const GatedSecretsBackend = struct {
+    secrets_json: []const u8,
+    gate_list: std.atomic.Value(bool) = .init(false),
+    gate_set: std.atomic.Value(bool) = .init(false),
+    gate_rm: std.atomic.Value(bool) = .init(false),
+    list_entered: std.atomic.Value(usize) = .init(0),
+    set_entered: std.atomic.Value(usize) = .init(0),
+    rm_entered: std.atomic.Value(usize) = .init(0),
+    set_calls: std.atomic.Value(usize) = .init(0),
+    rm_calls: std.atomic.Value(usize) = .init(0),
+
+    fn from(ctx: ?*anyopaque) *GatedSecretsBackend {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn asBackend(self: *GatedSecretsBackend) sandbox.backend.SbxBackend {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn waitFlag(flag: *std.atomic.Value(bool)) void {
+        while (!flag.load(.acquire)) {
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+
+    fn listSandboxes(_: ?*anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.SandboxInfo) {
+        const items = allocator.alloc(sandbox.backend.SandboxInfo, 0) catch return .{ .err = .{ .kind = .io_failed } };
+        return .{ .ok = items };
+    }
+    fn loadNetworkLog(_: ?*anyopaque, allocator: std.mem.Allocator, _: []const u8) sandbox.backend.Outcome([]sandbox.backend.NetworkLogEntry) {
+        const items = allocator.alloc(sandbox.backend.NetworkLogEntry, 0) catch return .{ .err = .{ .kind = .io_failed } };
+        return .{ .ok = items };
+    }
+    fn listPolicies(_: ?*anyopaque, allocator: std.mem.Allocator, _: []const u8) sandbox.backend.Outcome([]sandbox.backend.PolicyRule) {
+        const items = allocator.alloc(sandbox.backend.PolicyRule, 0) catch return .{ .err = .{ .kind = .io_failed } };
+        return .{ .ok = items };
+    }
+    fn listApprovals(_: ?*anyopaque, allocator: std.mem.Allocator) sandbox.backend.Outcome([]sandbox.backend.ApprovalRequest) {
+        const items = allocator.alloc(sandbox.backend.ApprovalRequest, 0) catch return .{ .err = .{ .kind = .io_failed } };
+        return .{ .ok = items };
+    }
+    fn respondApproval(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn listSecrets(ctx: ?*anyopaque, allocator: std.mem.Allocator, _: []const u8) sandbox.backend.Outcome([]sandbox.backend.SecretEntry) {
+        const self = from(ctx);
+        _ = self.list_entered.fetchAdd(1, .acq_rel);
+        waitFlag(&self.gate_list);
+        const items = sandbox.json_parsers.parseSecretLs(allocator, self.secrets_json) catch return .{ .err = .{ .kind = .malformed_json } };
+        return .{ .ok = items };
+    }
+    fn setSecret(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: sandbox.backend.SetSecretOptions, secret: ?*security.secret_buf.DefaultSecretBuffer) sandbox.backend.Outcome(void) {
+        const self = from(ctx);
+        defer if (secret) |buf| buf.wipe();
+        _ = self.set_entered.fetchAdd(1, .acq_rel);
+        waitFlag(&self.gate_set);
+        _ = self.set_calls.fetchAdd(1, .acq_rel);
+        return .{ .ok = {} };
+    }
+    fn removeSecret(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) sandbox.backend.Outcome(void) {
+        const self = from(ctx);
+        _ = self.rm_entered.fetchAdd(1, .acq_rel);
+        waitFlag(&self.gate_rm);
+        _ = self.rm_calls.fetchAdd(1, .acq_rel);
+        return .{ .ok = {} };
+    }
+    fn allowNetwork(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn denyNetwork(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn removeNetworkRule(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: sandbox.backend.RemoveRuleSelector) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn removeEnvironment(_: ?*anyopaque, _: std.mem.Allocator, _: []const []const u8) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn runEnvironment(_: ?*anyopaque, _: std.mem.Allocator, _: []const []const u8, _: []const []const u8) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn execEnvironment(_: ?*anyopaque, _: std.mem.Allocator, _: []const []const u8, _: []const []const u8) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+    fn streamEvents(_: ?*anyopaque, _: std.mem.Allocator, _: sandbox.backend.EventCallback) sandbox.backend.Outcome(void) {
+        return .{ .ok = {} };
+    }
+
+    const vtable = sandbox.backend.SbxBackend.VTable{
+        .listSandboxes = listSandboxes,
+        .loadNetworkLog = loadNetworkLog,
+        .listPolicies = listPolicies,
+        .listApprovals = listApprovals,
+        .respondApproval = respondApproval,
+        .listSecrets = listSecrets,
+        .setSecret = setSecret,
+        .removeSecret = removeSecret,
+        .allowNetwork = allowNetwork,
+        .denyNetwork = denyNetwork,
+        .removeNetworkRule = removeNetworkRule,
+        .removeEnvironment = removeEnvironment,
+        .runEnvironment = runEnvironment,
+        .execEnvironment = execEnvironment,
+        .streamEvents = streamEvents,
+    };
+};
+
+fn waitSecretsAtomic(counter: *std.atomic.Value(usize), expected: usize) !void {
+    for (0..500) |_| {
+        if (counter.load(.acquire) >= expected) return;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    return error.TestTimeout;
+}
+
+fn tickSecretsUntilIdle(provider: tui.session.DialogProvider, host: *tui.session.DialogHost, controller: *SessionSecretsDialog) !void {
+    const tick_fn = provider.vtable.tick.?;
+    for (0..500) |_| {
+        tick_fn(provider.ctx, host);
+        if (controller.job == null) return;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    return error.TestTimeout;
+}
+
+test "SessionSecretsDialog async loader displays live progress for load, add, and delete while wiping secrets" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: claude-demo\nagent: claude\nworkspace: /tmp\nsandboxOptions:\n  writableEnvFiles: false\n",
+    });
+
+    var gated = GatedSecretsBackend{
+        .secrets_json = "{\"secrets\":[{\"scope\":\"claude-demo\",\"type\":\"service\",\"name\":\"anthropic\",\"secret\":\"(stored)\"}],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}",
+    };
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = gated.asBackend(),
+        .worker = &dummy_worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = local_path,
+        .async_jobs = true,
+        .now_ms = 0,
+    };
+
+    var controller = SessionSecretsDialog.init(.{
+        .io = std.testing.io,
+        .local_path = local_path,
+    });
+    defer controller.deinit();
+    const provider = controller.provider();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 16, .cols = 88, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    // 1. Opening Secrets shows loader instead of "(no sandbox secrets)".
+    provider.vtable.open.?(provider.ctx, &host, .secrets);
+    try waitSecretsAtomic(&gated.list_entered, 1);
+    try std.testing.expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading sandbox secrets...") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "(no sandbox secrets)") == null);
+    }
+    gated.gate_list.store(true, .release);
+    try tickSecretsUntilIdle(provider, &host, &controller);
+    try std.testing.expectEqual(@as(usize, 1), controller.dialog.?.count());
+
+    // 2. Adding a static secret immediately wipes form.secret and renders loader.
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'a' });
+    provider.vtable.paste.?(provider.ctx, &host, .secrets, "github");
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.tab });
+    provider.vtable.paste.?(provider.ctx, &host, .secrets, "super-secret-token");
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.enter });
+
+    try std.testing.expect(controller.dialog.?.form.secret.isWiped());
+    try waitSecretsAtomic(&gated.set_entered, 1);
+    host.now_ms = tui.loader.frame_interval_ms * 2;
+    try std.testing.expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, tui.loader.spinner_frames[2]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Saving secret 'github'...") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "super-secret-token") == null);
+    }
+    gated.gate_set.store(true, .release);
+    try tickSecretsUntilIdle(provider, &host, &controller);
+    try std.testing.expectEqual(@as(usize, 1), gated.set_calls.load(.acquire));
+    try std.testing.expectEqual(Layer.root, controller.dialog.?.layer);
+    try std.testing.expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\u{2713} Saved secret 'github'") != null);
+    }
+
+    // 3. Deleting a secret shows loader in confirm modal, then returns to root with success.
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'd' });
+    try std.testing.expectEqual(Layer.confirm_delete, controller.dialog.?.layer);
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'y' });
+    try waitSecretsAtomic(&gated.rm_entered, 1);
+    try std.testing.expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Deleting secret 'anthropic'...") != null);
+    }
+    gated.gate_rm.store(true, .release);
+    try tickSecretsUntilIdle(provider, &host, &controller);
+    try std.testing.expectEqual(@as(usize, 1), gated.rm_calls.load(.acquire));
+    try std.testing.expectEqual(Layer.root, controller.dialog.?.layer);
+    try std.testing.expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\u{2713} Deleted secret 'anthropic'") != null);
+    }
+
+    provider.vtable.shutdown.?(provider.ctx);
 }

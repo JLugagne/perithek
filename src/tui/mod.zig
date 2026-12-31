@@ -21,6 +21,8 @@ pub const status_bar = @import("status_bar.zig");
 pub const toast = @import("toast.zig");
 /// OSC 2 window title and optional BEL controller.
 pub const osc2 = @import("osc2.zig");
+/// Animated modal loader spinner and thread-safe progress channel.
+pub const loader = @import("loader.zig");
 /// Live interactive TUI session loop.
 pub const session = @import("session.zig");
 
@@ -32,6 +34,7 @@ test {
     _ = status_bar;
     _ = toast;
     _ = osc2;
+    _ = loader;
     _ = session;
 }
 

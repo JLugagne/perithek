@@ -223,6 +223,7 @@ pub const FoldersDialog = struct {
     notice_text: ?[]u8 = null,
     recreate_state: recreate.State,
     write_hooks: branch_store.Hooks = .{},
+    spinner_frame: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1341,7 +1342,10 @@ pub const FoldersDialogRenderer = struct {
             const done = if (last_done) |completed| completed.number() >= step.number() else false;
             const active = if (current) |next| next == step else false;
             const marker: []const u8 = if (done) "[x]" else if (active) "[>]" else "[ ]";
-            const line = std.fmt.allocPrint(arena, "{s} {s}", .{ marker, step.label() }) catch return error.OutOfMemory;
+            const line = if (active)
+                std.fmt.allocPrint(arena, "{s} {s}  {s}", .{ marker, step.label(), tui.loader.glyphForFrame(dialog.spinner_frame) }) catch return error.OutOfMemory
+            else
+                std.fmt.allocPrint(arena, "{s} {s}", .{ marker, step.label() }) catch return error.OutOfMemory;
             const color = if (active) tui.tokens.warning_color else tui.tokens.text_primary;
             _ = drawCleanText(win, inner_x, row, line, inner_w, color, bg, active);
             row += 1;
@@ -1510,6 +1514,8 @@ pub const SessionFoldersDialog = struct {
         self.ensureDialog(host) catch return false;
         if (self.renderer) |*renderer| {
             if (self.dialog) |*dialog| {
+                dialog.spinner_frame = tui.loader.frameForMs(host.now_ms);
+                if (dialog.layer == .recreating) host.dialog_busy = true;
                 renderer.drawIntoWindow(win, dialog) catch {};
                 return true;
             }
@@ -3298,4 +3304,29 @@ test "FLD-REC-001.I1 FoldersDialog renderer and modal state are OOM-safe under c
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{&screen});
+}
+
+test "FoldersDialogRenderer draws animated spinner glyph on active recreating step" {
+    const allocator = std.testing.allocator;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{});
+    defer dialog.deinit();
+    dialog.layer = .recreating;
+    dialog.spinner_frame = 1;
+
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 12, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const frame1 = try screenText(allocator, &screen);
+    defer allocator.free(frame1);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "[>]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, tui.loader.spinner_frames[1]) != null);
+
+    dialog.spinner_frame = 4;
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const frame4 = try screenText(allocator, &screen);
+    defer allocator.free(frame4);
+    try std.testing.expect(std.mem.indexOf(u8, frame4, tui.loader.spinner_frames[4]) != null);
 }

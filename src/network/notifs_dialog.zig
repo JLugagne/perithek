@@ -54,6 +54,7 @@ pub const NotifsDialog = struct {
     status_bar: ?*tui.status_bar.StatusBarState = null,
     osc2: ?*tui.osc2.Osc2Controller = null,
     unread_count: u32 = 0,
+    loading: tui.loader.Display = .{},
 
     /// Initialize the dialog for one active sandbox.
     pub fn init(allocator: std.mem.Allocator, sandbox_name: []const u8) Error!NotifsDialog {
@@ -348,7 +349,12 @@ pub const NotifsDialogRenderer = struct {
             _ = try drawSanitizedText(win, arena, inner_x, content_top, header, inner_w, header_fg, bg, dialog.section == .approvals);
             if (list_rows > 0) {
                 if (total == 0) {
-                    _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, "(no open approvals)", inner_w, tui.tokens.text_secondary, bg, false);
+                    if (dialog.loading.message()) |msg| {
+                        const loading_line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
+                        _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, loading_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                    } else {
+                        _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, "(no open approvals)", inner_w, tui.tokens.text_secondary, bg, false);
+                    }
                 } else {
                     const start = scrollStart(dialog.approvals.selectedIndex(), total, list_rows);
                     const visible = @min(list_rows, total - start);
@@ -471,7 +477,10 @@ pub const NotifsDialogRenderer = struct {
 
         if (has_status) {
             const status_row: u16 = win.height - 3;
-            if (dialog.approvals.inlineError()) |text| {
+            if (dialog.loading.message()) |text| {
+                const loader_line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, loader_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else if (dialog.approvals.inlineError()) |text| {
                 _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.danger_color, bg, true);
             } else if (dialog.approvals.notice()) |text| {
                 _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.warning_color, bg, false);
@@ -481,17 +490,26 @@ pub const NotifsDialogRenderer = struct {
         }
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
-            _ = try drawSanitizedText(
-                win,
-                arena,
-                inner_x,
-                footer_row,
-                "Tab section  j/k move  Space check  Shift+A all  y/Enter approve  x dismiss  d ack  D clear  a allow",
-                inner_w,
-                tui.tokens.text_secondary,
-                bg,
-                false,
-            );
+            if (!has_status and dialog.loading.message() != null) {
+                const loader_line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
+                _ = try drawSanitizedText(win, arena, inner_x, footer_row, loader_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            } else {
+                const footer_text = if (dialog.loading.isActive())
+                    "Processing...  Esc close"
+                else
+                    "Tab section  j/k move  Space check  Shift+A all  y/Enter approve  x dismiss  d ack  D clear  a allow";
+                _ = try drawSanitizedText(
+                    win,
+                    arena,
+                    inner_x,
+                    footer_row,
+                    footer_text,
+                    inner_w,
+                    tui.tokens.text_secondary,
+                    bg,
+                    false,
+                );
+            }
         }
     }
 };
