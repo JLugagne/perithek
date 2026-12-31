@@ -116,7 +116,7 @@ pub const Decision = enum {
 };
 
 /// Pure, allocation-free focus state machine for TUI-NAV-001 and TUI-NAV-002.
-/// @implements(TUI-NAV-001#9880c728)
+/// @implements(TUI-NAV-001#d8a4123b)
 pub const FocusMachine = struct {
     mode: Focus = .agent,
     return_target: PtyTarget = .agent,

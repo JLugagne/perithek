@@ -891,8 +891,6 @@ fn runSessionLoop(
     });
     defer mgr.deinit();
 
-    mgr.startup() catch return .{ .exit_code = 1 };
-
     var osc_writer = OscWriter{ .fd = request.streams.stdout_fd };
     var osc2_ctl = osc2.Osc2Controller.init(allocator, .{
         .agent = request.plan.resolved_agent,
@@ -942,6 +940,11 @@ fn runSessionLoop(
     };
     frame_aw.writer.end = 0;
 
+    // Draw the startup splash before spawning the agent PTY so the host sees
+    // the logo immediately; `Manager.startup` still restores the host terminal
+    // and reports stderr on failure (`TRM-PTY-001.E1`).
+    mgr.startup() catch return .{ .exit_code = 1 };
+
     const worker = sandbox.events.EventWorker.start(allocator, request.backend, .{
         .sandbox_name = request.plan.resolved_name.slice(),
         .io = request.io,
@@ -980,6 +983,8 @@ fn runSessionLoop(
 
     var guest_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
     const guest_label = request.host_config.guest_shortcut.canonical(&guest_label_buf);
+    var host_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
+    const host_label = request.host_config.host_shortcut.canonical(&host_label_buf);
 
     var bar_state = status_bar.StatusBarState{
         .sandbox_name = request.plan.resolved_name.slice(),
@@ -1161,21 +1166,29 @@ fn runSessionLoop(
         bar_state.focus = mode;
         bar_state.offline = sum.offline;
         dialog_host.applyLiveCounters(sum);
+        router.menu_model.setContext(.{
+            .sandbox_name = request.plan.resolved_name.slice(),
+            .host_shortcut_label = host_label,
+            .guest_shortcut_label = guest_label,
+            .return_target = router.returnTarget(),
+        });
 
         const root_win = vx.window();
         const vp_win = if (vp.layout.paused) root_win else root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
         const agent_has_output = mgr.agentHasOutput();
+        const vm_has_output = mgr.vmHasOutput();
         const show_vm = (mode == .vm or ((mode == .menu or mode == .dialog) and router.returnTarget() == .vm)) and
             mgr.vmVt() != null;
         if (vp.layout.paused) {
             drawPausedNotice(vp_win);
         } else if (show_vm) {
-            vp.drawFloatingVmFrame(
+            vp.drawFloatingVmFrameWithSplash(
                 vp_win,
                 mgr.agentVt(),
-                mgr.vmVt().?,
+                mgr.vmVt(),
                 request.plan.resolved_name.slice(),
                 guest_label,
+                if (vm_has_output) null else &splash_renderer,
             ) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Failed,

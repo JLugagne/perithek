@@ -195,10 +195,33 @@ pub const SplashRenderer = struct {
         self.* = undefined;
     }
 
+    fn prepareBackdrop(win: vaxis.Window) void {
+        win.clear();
+        win.hideCursor();
+        win.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = base_bg },
+        });
+    }
+
+    fn paintSplash(self: *SplashRenderer, win: vaxis.Window, label: []const u8, compact: bool) Error!void {
+        const arena_alloc = self.arena.allocator();
+        if (compact) {
+            try writeCenteredText(win, arena_alloc, win.height / 2, label, text_fg);
+            return;
+        }
+        const total_h: u16 = logo_rows + 2;
+        const top: u16 = if (win.height > total_h) (win.height - total_h) / 2 else 0;
+        const left: u16 = if (win.width > logo_cols) (win.width - logo_cols) / 2 else 0;
+        drawLogo(win, left, top);
+        const label_row = top + logo_rows + 1;
+        if (label_row < win.height) try writeCenteredText(win, arena_alloc, label_row, label, text_fg);
+    }
+
     /// Draw the centered startup splash screen into the viewport window
     /// (`rows 0 .. H - 2`), falling back to a compact text line when the
     /// viewport is smaller than 32 columns or 16 rows.
-    /// @implements(TRM-RND-001.I7#db45f3c6)
+    /// @implements(TRM-RND-001.I7#51c99666)
     /// @implements(SEC-DSP-001.I1#537d2660)
     pub fn draw(
         self: *SplashRenderer,
@@ -208,12 +231,7 @@ pub const SplashRenderer = struct {
     ) Error!void {
         _ = self.arena.reset(.retain_capacity);
         if (win.width == 0 or win.height == 0) return;
-        win.clear();
-        win.hideCursor();
-        win.fill(.{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = base_bg },
-        });
+        prepareBackdrop(win);
 
         // Sanitize each untrusted field independently before formatting so an
         // unterminated escape in one field cannot swallow separators or the
@@ -224,19 +242,43 @@ pub const SplashRenderer = struct {
         defer self.allocator.free(clean_sandbox);
 
         const arena_alloc = self.arena.allocator();
-        if (win.width < logo_min_cols or win.height < logo_min_rows) {
+        const compact = win.width < logo_min_cols or win.height < logo_min_rows;
+        if (compact) {
             const label = std.fmt.allocPrint(arena_alloc, "perithek \u{00B7} Starting {s}...", .{clean_agent}) catch return error.OutOfMemory;
-            try writeCenteredText(win, arena_alloc, win.height / 2, label, text_fg);
+            try self.paintSplash(win, label, true);
             return;
         }
 
         const label = std.fmt.allocPrint(arena_alloc, "Starting {s} in {s}...", .{ clean_agent, clean_sandbox }) catch return error.OutOfMemory;
-        const total_h: u16 = logo_rows + 2;
-        const top: u16 = if (win.height > total_h) (win.height - total_h) / 2 else 0;
-        const left: u16 = if (win.width > logo_cols) (win.width - logo_cols) / 2 else 0;
-        drawLogo(win, left, top);
-        const label_row = top + logo_rows + 1;
-        if (label_row < win.height) try writeCenteredText(win, arena_alloc, label_row, label, text_fg);
+        try self.paintSplash(win, label, false);
+    }
+
+    /// Draw the centered lazy-VM splash screen into the floating VM inner
+    /// window, clearing automatically on the first VM PTY output byte.
+    /// @implements(TRM-RND-001.I7#51c99666)
+    /// @implements(SEC-DSP-001.I1#537d2660)
+    pub fn drawVm(
+        self: *SplashRenderer,
+        win: vaxis.Window,
+        sandbox_name: []const u8,
+    ) Error!void {
+        _ = self.arena.reset(.retain_capacity);
+        if (win.width == 0 or win.height == 0) return;
+        prepareBackdrop(win);
+
+        // Sanitize the untrusted sandbox field before formatting the status line.
+        const clean_sandbox = security.display.sanitizeUiText(self.allocator, sandbox_name) catch return error.OutOfMemory;
+        defer self.allocator.free(clean_sandbox);
+
+        const arena_alloc = self.arena.allocator();
+        const compact = win.width < logo_min_cols or win.height < logo_min_rows;
+        if (compact) {
+            const label = std.fmt.allocPrint(arena_alloc, "perithek \u{00B7} Starting VM...", .{}) catch return error.OutOfMemory;
+            try self.paintSplash(win, label, true);
+            return;
+        }
+        const label = std.fmt.allocPrint(arena_alloc, "Starting VM shell in {s}...", .{clean_sandbox}) catch return error.OutOfMemory;
+        try self.paintSplash(win, label, false);
     }
 };
 
@@ -292,7 +334,7 @@ fn screenTextBytes(screen: *const vaxis.Screen, buf: []u8) []const u8 {
 }
 
 test "TRM-RND-001.I7 splash rasterizes logo.svg colors into half-blocks with centered status label" {
-    // @test(TRM-RND-001.I7#db45f3c6)
+    // @test(TRM-RND-001.I7#51c99666)
     const allocator = std.testing.allocator;
     var renderer = SplashRenderer.init(allocator);
     defer renderer.deinit();
@@ -347,7 +389,7 @@ test "TRM-RND-001.I7 splash rasterizes logo.svg colors into half-blocks with cen
 }
 
 test "TRM-RND-001.I7 compact splash fallback renders text only on small viewports" {
-    // @test(TRM-RND-001.I7#db45f3c6)
+    // @test(TRM-RND-001.I7#51c99666)
     const allocator = std.testing.allocator;
     var renderer = SplashRenderer.init(allocator);
     defer renderer.deinit();
@@ -377,7 +419,7 @@ test "TRM-RND-001.I7 compact splash fallback renders text only on small viewport
 }
 
 test "TRM-RND-001.I7 SEC-DSP-001.I1 SEC-DSP-001.E1 splash sanitizes fields independently before formatting" {
-    // @test(TRM-RND-001.I7#db45f3c6)
+    // @test(TRM-RND-001.I7#51c99666)
     // @test(SEC-DSP-001.I1#537d2660)
     // @test(SEC-DSP-001.E1#827c213d)
     const allocator = std.testing.allocator;
@@ -421,7 +463,7 @@ test "TRM-RND-001.I7 SEC-DSP-001.I1 SEC-DSP-001.E1 splash sanitizes fields indep
 }
 
 test "TRM-RND-001.I7 splash OOM paths free arena and allocations" {
-    // @test(TRM-RND-001.I7#db45f3c6)
+    // @test(TRM-RND-001.I7#51c99666)
     const Impl = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var renderer = SplashRenderer.init(allocator);
@@ -435,7 +477,77 @@ test "TRM-RND-001.I7 splash OOM paths free arena and allocations" {
             defer screen.deinit(allocator);
             try renderer.draw(testWindow(&screen), "claude\x1b[31m", "demo\x1b]0;x\x07");
             try renderer.draw(testWindow(&screen), "claude", "demo");
+            try renderer.drawVm(testWindow(&screen), "demo\x1b]0;x\x07");
+            try renderer.drawVm(testWindow(&screen), "demo");
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "TRM-RND-001.I7 drawVm renders logo, sanitized VM status and compact fallback" {
+    // @test(TRM-RND-001.I7#51c99666)
+    // @test(SEC-DSP-001.I1#537d2660)
+    const allocator = std.testing.allocator;
+    var renderer = SplashRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{
+        .rows = 31,
+        .cols = 98,
+        .x_pixel = 0,
+        .y_pixel = 0,
+    });
+    defer screen.deinit(allocator);
+    screen.cursor_vis = true;
+    try renderer.drawVm(testWindow(&screen), "demo\x1b]0;HIDDEN_VM\x07\u{202E}");
+
+    const coral = vaxis.Color{ .rgb = .{ 0xFA, 0x5D, 0x34 } };
+    const dark = vaxis.Color{ .rgb = .{ 0x18, 0x18, 0x1B } };
+    const white = vaxis.Color{ .rgb = .{ 0xFF, 0xFF, 0xFF } };
+    var found_coral: usize = 0;
+    var found_dark: usize = 0;
+    var found_white: usize = 0;
+    for (0..screen.height) |row| {
+        for (0..screen.width) |col| {
+            const cell = screen.readCell(@intCast(col), @intCast(row)).?;
+            const is_block = std.mem.eql(u8, cell.char.grapheme, "\u{2580}") or
+                std.mem.eql(u8, cell.char.grapheme, "\u{2584}") or
+                std.mem.eql(u8, cell.char.grapheme, "\u{2588}");
+            if (!is_block) continue;
+            if (cell.style.fg.eql(coral) or cell.style.bg.eql(coral)) found_coral += 1;
+            if (cell.style.fg.eql(dark) or cell.style.bg.eql(dark)) found_dark += 1;
+            if (cell.style.fg.eql(white) or cell.style.bg.eql(white)) found_white += 1;
+        }
+    }
+    try std.testing.expect(found_coral >= 20);
+    try std.testing.expect(found_dark >= 50);
+    try std.testing.expect(found_white >= 3);
+    try std.testing.expect(screenTextContains(&screen, "Starting VM shell in demo..."));
+    try std.testing.expect(!screen.cursor_vis);
+    var buf: [8192]u8 = undefined;
+    const all = screenTextBytes(&screen, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, all, "HIDDEN_VM") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, all, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, all, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\u{202E}") == null);
+
+    // Compact fallback for panes smaller than 32x16.
+    var small = try vaxis.Screen.init(allocator, .{
+        .rows = 15,
+        .cols = 31,
+        .x_pixel = 0,
+        .y_pixel = 0,
+    });
+    defer small.deinit(allocator);
+    try renderer.drawVm(testWindow(&small), "demo\xff\x1b]0;HIDDEN\x07");
+    try std.testing.expect(screenTextContains(&small, "perithek \u{00B7} Starting VM..."));
+    const small_text = screenTextBytes(&small, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, small_text, "HIDDEN") == null);
+    for (0..small.height) |row| {
+        for (0..small.width) |col| {
+            const cell = small.readCell(@intCast(col), @intCast(row)).?;
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2580}"));
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2584}"));
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2588}"));
+        }
+    }
 }

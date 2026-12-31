@@ -607,7 +607,7 @@ fn convertMouse(m: vaxis.Mouse) ?PtyMouseEvent {
 pub const Router = struct {
     allocator: std.mem.Allocator,
     focus: focus.FocusMachine = .{},
-    menu_model: menu.MenuModel = .{},
+    menu_model: menu.MenuModel,
     terminal: TerminalPort,
     overlay: OverlaySink,
     host_chord: Chord,
@@ -630,6 +630,7 @@ pub const Router = struct {
         if (options.host_shortcut.eql(options.guest_shortcut)) return error.DuplicateShortcut;
         var self = Router{
             .allocator = allocator,
+            .menu_model = menu.MenuModel.init(allocator),
             .terminal = options.terminal,
             .overlay = options.overlay,
             .host_chord = options.host_shortcut,
@@ -658,6 +659,7 @@ pub const Router = struct {
         self.parser.deinit();
         self.pending.deinit(self.allocator);
         self.pending = .empty;
+        self.menu_model.deinit();
     }
 
     /// Current focus mode (`agent`, `vm`, `menu`, `dialog`).

@@ -3,6 +3,7 @@ const ghostty = @import("ghostty-vt");
 const vaxis = @import("vaxis");
 const security = @import("security");
 const vt = @import("vt.zig");
+const splash = @import("splash.zig");
 
 pub const Error = vt.Error;
 
@@ -164,7 +165,7 @@ const ascii_table: [95][1]u8 = blk: {
 
 /// Headless libvaxis viewport sized W x (H - 1), reserving row H - 1 for the
 /// status bar and guarding minimum host dimensions.
-/// @implements(TRM-RND-001#d9c15d5e)
+/// @implements(TRM-RND-001#8cf23ba6)
 /// @implements(TRM-RND-001.I1#80ac2530)
 /// @implements(TRM-RND-001.I3#f7d7f045)
 /// @implements(TRM-RND-001.E1#cd2d4787)
@@ -274,6 +275,25 @@ pub const Viewport = struct {
         sandbox_name: []const u8,
         guest_shortcut_label: []const u8,
     ) Error!void {
+        return self.drawFloatingVmFrameWithSplash(win, agent_vt, vm_vt, sandbox_name, guest_shortcut_label, null);
+    }
+
+    /// Render the floating VM frame; when `vm_splash` is non-null, draw the
+    /// centered VM startup splash inside the inner VM subwindow with the
+    /// cursor hidden instead of live `vm_vt` content.
+    /// @implements(TRM-RND-001.I7#51c99666)
+    /// @implements(TRM-RND-001.I1#80ac2530)
+    /// @implements(TRM-RND-001.I4#d56173be)
+    /// @implements(SEC-DSP-001.I1#537d2660)
+    pub fn drawFloatingVmFrameWithSplash(
+        self: *Viewport,
+        win: vaxis.Window,
+        agent_vt: ?*vt.VtState,
+        vm_vt: ?*vt.VtState,
+        sandbox_name: []const u8,
+        guest_shortcut_label: []const u8,
+        vm_splash: ?*splash.SplashRenderer,
+    ) Error!void {
         if (self.layout.paused) {
             self.drawNotice(win);
             return;
@@ -292,6 +312,7 @@ pub const Viewport = struct {
             try self.renderStateIntoWindow(viewport_win, agent, false);
         } else {
             viewport_win.clear();
+            viewport_win.hideCursor();
         }
 
         if (rect.bordered) {
@@ -302,8 +323,13 @@ pub const Viewport = struct {
                 .width = rect.inner_w,
                 .height = rect.inner_h,
             });
-            inner_win.clear();
-            try self.renderStateIntoWindow(inner_win, vm_vt, false);
+            if (vm_splash) |splash_renderer| {
+                try splash_renderer.drawVm(inner_win, sandbox_name);
+            } else {
+                inner_win.clear();
+                inner_win.hideCursor();
+                if (vm_vt) |vm_state| try self.renderStateIntoWindow(inner_win, vm_state, false);
+            }
         } else {
             const full_win = win.child(.{
                 .x_off = 0,
@@ -311,8 +337,13 @@ pub const Viewport = struct {
                 .width = @min(win.width, rect.inner_w),
                 .height = @min(win.height, rect.inner_h),
             });
-            full_win.clear();
-            try self.renderStateIntoWindow(full_win, vm_vt, false);
+            if (vm_splash) |splash_renderer| {
+                try splash_renderer.drawVm(full_win, sandbox_name);
+            } else {
+                full_win.clear();
+                full_win.hideCursor();
+                if (vm_vt) |vm_state| try self.renderStateIntoWindow(full_win, vm_state, false);
+            }
         }
     }
 
@@ -1032,6 +1063,125 @@ test "TRM-RND-001.S3 floating VM renders agent background, border, sanitized hea
     try std.testing.expect(std.mem.indexOfScalar(u8, header_text, 0x07) == null);
 }
 
+test "TRM-RND-001.I7 floating VM renders centered VM splash with cursor hidden until first VM byte" {
+    // @integration(TRM-RND-001.S4#68f4281d)
+    // @test(TRM-RND-001.I7#51c99666)
+    // @test(TRM-RND-001.I1#80ac2530)
+    // @test(SEC-DSP-001.I1#537d2660)
+    const allocator = std.testing.allocator;
+    var vp = try Viewport.init(allocator, 120, 40);
+    defer vp.deinit();
+    const win = vp.window().?;
+
+    var agent = try vt.VtState.init(allocator, 120, 39);
+    defer agent.deinit();
+    try agent.feed("\x1b[2J\x1b[HAGENT-BG");
+    var vm = try vt.VtState.init(allocator, 98, 31);
+    defer vm.deinit();
+    try vm.feed("\x1b[2J\x1b[HVM-LIVE");
+
+    var splash_renderer = splash.SplashRenderer.init(allocator);
+    defer splash_renderer.deinit();
+
+    const rect = floatingVmRect(120, 40);
+    try vp.drawFloatingVmFrameWithSplash(
+        win,
+        agent,
+        vm,
+        "sandbox\u{202E}\x1b]0;HIDDEN",
+        "Alt+G\x1b[31m\x07",
+        &splash_renderer,
+    );
+
+    // Agent still visible behind the outer margins.
+    const bg = vp.screen.?.readCell(0, 0).?;
+    try std.testing.expectEqualStrings("A", bg.char.grapheme);
+    // Floating VM border and sanitized header intact.
+    const corner = vp.screen.?.readCell(rect.outer_x, rect.outer_y).?;
+    try std.testing.expectEqualStrings("\u{256D}", corner.char.grapheme);
+    try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 0xc0, 0x84, 0xfc } }, corner.style.fg);
+    var header_buf: [512]u8 = undefined;
+    var header_len: usize = 0;
+    var hcol: u16 = rect.outer_x;
+    while (hcol < rect.outer_x + rect.outer_w and hcol < vp.screen.?.width) : (hcol += 1) {
+        const cell = vp.screen.?.readCell(hcol, rect.outer_y).?;
+        if (cell.char.grapheme.len > 0 and header_len + cell.char.grapheme.len <= header_buf.len) {
+            @memcpy(header_buf[header_len..][0..cell.char.grapheme.len], cell.char.grapheme);
+            header_len += cell.char.grapheme.len;
+        }
+    }
+    const header_text = header_buf[0..header_len];
+    try std.testing.expect(std.mem.indexOf(u8, header_text, "[ VM \u{00B7} sandbox ]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header_text, "Alt+G agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header_text, "HIDDEN") == null);
+
+    // Splash inside the inner VM subwindow: coral logo + sanitized status, cursor hidden.
+    const coral = vaxis.Color{ .rgb = .{ 0xFA, 0x5D, 0x34 } };
+    var saw_coral = false;
+    var saw_status = false;
+    var row: u16 = rect.inner_y;
+    while (row < rect.inner_y + rect.inner_h and row < vp.screen.?.height) : (row += 1) {
+        var line: [1024]u8 = undefined;
+        var line_len: usize = 0;
+        var col: u16 = rect.inner_x;
+        while (col < rect.inner_x + rect.inner_w and col < vp.screen.?.width) : (col += 1) {
+            const cell = vp.screen.?.readCell(col, row).?;
+            if (cell.style.fg.eql(coral) or cell.style.bg.eql(coral)) saw_coral = true;
+            if (cell.char.grapheme.len > 0 and line_len + cell.char.grapheme.len <= line.len) {
+                @memcpy(line[line_len..][0..cell.char.grapheme.len], cell.char.grapheme);
+                line_len += cell.char.grapheme.len;
+            }
+        }
+        if (std.mem.indexOf(u8, line[0..line_len], "Starting VM shell in sandbox...") != null) saw_status = true;
+    }
+    try std.testing.expect(saw_coral);
+    try std.testing.expect(saw_status);
+    try std.testing.expect(!vp.screen.?.cursor_vis);
+
+    // Live VM replaces the splash immediately once output exists.
+    try vp.drawFloatingVmFrameWithSplash(win, agent, vm, "sandbox", "Alt+G", null);
+    const live = vp.screen.?.readCell(rect.inner_x, rect.inner_y).?;
+    try std.testing.expectEqualStrings("V", live.char.grapheme);
+    try std.testing.expect(vp.screen.?.cursor_vis);
+}
+
+test "TRM-RND-001.I7 full-viewport VM splash uses compact fallback on small panes" {
+    // @test(TRM-RND-001.I7#51c99666)
+    const allocator = std.testing.allocator;
+    var vp = try Viewport.init(allocator, 30, 8);
+    defer vp.deinit();
+    const win = vp.window().?;
+    var agent = try vt.VtState.init(allocator, 30, 7);
+    defer agent.deinit();
+    try agent.feed("\x1b[2J\x1b[HAGENT");
+    var vm = try vt.VtState.init(allocator, 30, 7);
+    defer vm.deinit();
+    var splash_renderer = splash.SplashRenderer.init(allocator);
+    defer splash_renderer.deinit();
+    try vp.drawFloatingVmFrameWithSplash(win, agent, vm, "sandbox", "Alt+G", &splash_renderer);
+    var found = false;
+    for (0..vp.screen.?.height) |r| {
+        var line: [128]u8 = undefined;
+        var len: usize = 0;
+        for (0..vp.screen.?.width) |c| {
+            const cell = vp.screen.?.readCell(@intCast(c), @intCast(r)).?;
+            if (cell.char.grapheme.len > 0 and len + cell.char.grapheme.len <= line.len) {
+                @memcpy(line[len..][0..cell.char.grapheme.len], cell.char.grapheme);
+                len += cell.char.grapheme.len;
+            }
+        }
+        if (std.mem.indexOf(u8, line[0..len], "perithek \u{00B7} Starting VM...") != null) found = true;
+    }
+    try std.testing.expect(found);
+    try std.testing.expect(!vp.screen.?.cursor_vis);
+    for (0..vp.screen.?.height) |r| {
+        for (0..vp.screen.?.width) |c| {
+            const cell = vp.screen.?.readCell(@intCast(c), @intCast(r)).?;
+            try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{256D}"));
+        }
+    }
+}
+
 test "TRM-RND-001.I1 floating VM falls back to full viewport when too small" {
     // @test(TRM-RND-001.I1#80ac2530)
     const allocator = std.testing.allocator;
@@ -1068,6 +1218,10 @@ test "TRM-RND-001.I1 floating VM rendering OOM paths free memory" {
             defer vm.deinit();
             try vm.feed("VM");
             try vp.drawFloatingVmFrame(win, agent, vm, "sandbox\x1b[31m", "Alt+G");
+            var splash_renderer = splash.SplashRenderer.init(allocator);
+            defer splash_renderer.deinit();
+            try vp.drawFloatingVmFrameWithSplash(win, agent, vm, "sandbox\x1b[31m", "Alt+G", &splash_renderer);
+            try vp.drawFloatingVmFrameWithSplash(win, agent, vm, "sandbox", "Alt+G", null);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});

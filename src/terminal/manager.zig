@@ -122,6 +122,7 @@ pub const Manager = struct {
     overlay_return: Focus = .agent,
     agent_generation: u64 = 0,
     agent_has_output: bool = false,
+    vm_has_output: bool = false,
     vm_fallback_active: bool = false,
     vm_input_received: bool = false,
     notifications: [max_notifications]Notification = @splat(Notification{}),
@@ -194,6 +195,7 @@ pub const Manager = struct {
             handle.deinit();
             self.vm = null;
         }
+        self.vm_has_output = false;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
         if (self.focus == .vm) self.focus = .agent;
@@ -224,6 +226,7 @@ pub const Manager = struct {
         self.agent_generation += 1;
         self.agent = handle;
         self.agent_has_output = false;
+        self.vm_has_output = false;
         self.focus = .agent;
         self.overlay_return = .agent;
         self.vm_fallback_active = false;
@@ -258,6 +261,7 @@ pub const Manager = struct {
         defer argv.deinit();
         const handle = try self.spawnPty(.vm, argv.slice());
         self.vm = handle;
+        self.vm_has_output = false;
     }
 
     pub fn sendInput(self: *Manager, bytes: []const u8) Error!void {
@@ -377,11 +381,16 @@ pub const Manager = struct {
 
     pub fn tick(self: *Manager) ?Event {
         if (self.vm) |vm_handle| {
+            if (!self.vm_has_output) {
+                var probe: [1]u8 = undefined;
+                if (vm_handle.screen(&probe).len > 0) self.vm_has_output = true;
+            }
             if (vm_handle.pollExit()) |info| {
                 var output_buf: [256]u8 = undefined;
                 const snapshot = vm_handle.screenTail(&output_buf);
                 vm_handle.deinit();
                 self.vm = null;
+                self.vm_has_output = false;
                 return self.handleVmExit(info, snapshot);
             }
         }
@@ -434,6 +443,7 @@ pub const Manager = struct {
         } else if (self.focus == .menu or self.focus == .dialog) {
             self.overlay_return = .agent;
         }
+        self.vm_has_output = false;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
     }
@@ -446,6 +456,7 @@ pub const Manager = struct {
             vm_handle.deinit();
             self.vm = null;
         }
+        self.vm_has_output = false;
         self.stopEventWorkerOnce();
         if (self.agent) |agent_handle| {
             _ = agent_handle.terminate();
@@ -469,6 +480,7 @@ pub const Manager = struct {
         self.stopEventWorkerOnce();
         self.restoreHostTerminal(true);
         self.agent_has_output = false;
+        self.vm_has_output = false;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
     }
@@ -483,6 +495,7 @@ pub const Manager = struct {
             vm_handle.deinit();
             self.vm = null;
         }
+        self.vm_has_output = false;
         self.stopEventWorkerOnce();
         if (self.agent) |agent_handle| {
             _ = agent_handle.terminate();
@@ -564,10 +577,20 @@ pub const Manager = struct {
 
     /// Whether the current agent PTY generation has emitted at least one
     /// output byte (false at startup and after agent replacement/relaunch).
-    /// @implements(TRM-RND-001.I7#db45f3c6)
+    /// @implements(TRM-RND-001.I7#51c99666)
     pub fn agentHasOutput(self: *const Manager) bool {
         const handle = self.agent orelse return false;
         if (self.agent_has_output) return true;
+        var probe: [1]u8 = undefined;
+        return handle.screen(&probe).len > 0;
+    }
+
+    /// Whether the current VM console PTY has emitted at least one output byte
+    /// (false before lazy spawn and after close, fallback, relaunch or exit).
+    /// @implements(TRM-RND-001.I7#51c99666)
+    pub fn vmHasOutput(self: *const Manager) bool {
+        const handle = self.vm orelse return false;
+        if (self.vm_has_output) return true;
         var probe: [1]u8 = undefined;
         return handle.screen(&probe).len > 0;
     }
@@ -1909,7 +1932,7 @@ test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isola
 }
 
 test "TRM-RND-001.I7 agentHasOutput tracks first agent byte and resets on replace/relaunch" {
-    // @test(TRM-RND-001.I7#db45f3c6)
+    // @test(TRM-RND-001.I7#51c99666)
     const allocator = std.testing.allocator;
     var spawner = FakeSpawner{};
     var manager = Manager.init(allocator, .{
@@ -1940,9 +1963,67 @@ test "TRM-RND-001.I7 agentHasOutput tracks first agent byte and resets on replac
     try std.testing.expect(manager.agentHasOutput());
 }
 
+test "TRM-RND-001.I7 vmHasOutput tracks first VM byte, fallback reset and close/exit/relaunch resets" {
+    // @test(TRM-RND-001.I7#51c99666)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expect(!manager.vmHasOutput());
+
+    try manager.guestShortcut();
+    try std.testing.expect(!manager.vmHasOutput());
+    // The thread-safe probe sees output even before tick() runs.
+    manager.vmHandle().?.pushOutput("x");
+    try std.testing.expect(manager.vmHasOutput());
+    _ = manager.tick();
+    try std.testing.expect(manager.vmHasOutput());
+
+    // Exit 127 before input spawns the /bin/sh fallback and resets the flag.
+    manager.vmHandle().?.simulateExit(.{ .code = 127 });
+    const fallback_event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (fallback_event) {
+        .vm_fallback_started => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(!manager.vmHasOutput());
+    manager.vmHandle().?.pushOutput("y");
+    _ = manager.tick();
+    try std.testing.expect(manager.vmHasOutput());
+
+    manager.closeVmForRecreation();
+    try std.testing.expect(!manager.vmHasOutput());
+
+    // Guest shortcut re-spawns; VM exit resets to false.
+    try manager.guestShortcut();
+    try std.testing.expect(!manager.vmHasOutput());
+    manager.vmHandle().?.pushOutput("z");
+    _ = manager.tick();
+    try std.testing.expect(manager.vmHasOutput());
+    manager.vmHandle().?.simulateExit(.{ .code = 0 });
+    const exit_event = manager.tick() orelse return error.TestUnexpectedResult;
+    switch (exit_event) {
+        .vm_exited => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(!manager.vmHasOutput());
+
+    // Relaunching the agent also clears any stale VM output state.
+    manager.vm_has_output = true;
+    manager.detachAndReapAgentForRecreation();
+    try manager.relaunchAgentForRecreation();
+    try std.testing.expect(!manager.vmHasOutput());
+}
+
 test "TRM-RND-001.S4 splash frame precedes live agent viewport after first agent byte" {
-    // @integration(TRM-RND-001.S4#03eaac3a)
-    // @test(TRM-RND-001.I7#db45f3c6)
+    // @integration(TRM-RND-001.S4#68f4281d)
+    // @test(TRM-RND-001.I7#51c99666)
     const allocator = std.testing.allocator;
     const vaxis = @import("vaxis");
     const splash = @import("splash.zig");
@@ -1990,5 +2071,75 @@ test "TRM-RND-001.S4 splash frame precedes live agent viewport after first agent
     try std.testing.expect(manager.agentHasOutput());
     try vp.draw(manager.agentVt().?);
     const first = vp.screen.?.readCell(0, 0).?;
+    try std.testing.expectEqualStrings("L", first.char.grapheme);
+}
+
+test "TRM-RND-001.S4 VM splash frame precedes live VM viewport after first VM byte" {
+    // @integration(TRM-RND-001.S4#68f4281d)
+    // @test(TRM-RND-001.I7#51c99666)
+    const allocator = std.testing.allocator;
+    const vaxis = @import("vaxis");
+    const splash = @import("splash.zig");
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    try std.testing.expect(!manager.vmHasOutput());
+
+    var vp = try viewport.Viewport.init(allocator, 120, 40);
+    defer vp.deinit();
+    var splash_renderer = splash.SplashRenderer.init(allocator);
+    defer splash_renderer.deinit();
+    const win = vp.window().?;
+    try vp.drawFloatingVmFrameWithSplash(
+        win,
+        manager.agentVt(),
+        manager.vmVt(),
+        "claude-demo",
+        "Alt+G",
+        &splash_renderer,
+    );
+
+    const rect = viewport.floatingVmRect(120, 40);
+    const coral = vaxis.Color{ .rgb = .{ 0xFA, 0x5D, 0x34 } };
+    var saw_coral = false;
+    var saw_status = false;
+    var row: u16 = rect.inner_y;
+    while (row < rect.inner_y + rect.inner_h and row < vp.screen.?.height) : (row += 1) {
+        var line: [1024]u8 = undefined;
+        var line_len: usize = 0;
+        var col: u16 = rect.inner_x;
+        while (col < rect.inner_x + rect.inner_w and col < vp.screen.?.width) : (col += 1) {
+            const cell = vp.screen.?.readCell(col, row).?;
+            if (cell.style.fg.eql(coral) or cell.style.bg.eql(coral)) saw_coral = true;
+            if (cell.char.grapheme.len > 0 and line_len + cell.char.grapheme.len <= line.len) {
+                @memcpy(line[line_len..][0..cell.char.grapheme.len], cell.char.grapheme);
+                line_len += cell.char.grapheme.len;
+            }
+        }
+        if (std.mem.indexOf(u8, line[0..line_len], "Starting VM shell in claude-demo...") != null) saw_status = true;
+    }
+    try std.testing.expect(saw_coral);
+    try std.testing.expect(saw_status);
+    try std.testing.expect(!vp.screen.?.cursor_vis);
+
+    manager.vmHandle().?.pushOutput("LIVE-VM-BYTES");
+    _ = manager.tick();
+    try std.testing.expect(manager.vmHasOutput());
+    try vp.drawFloatingVmFrameWithSplash(
+        win,
+        manager.agentVt(),
+        manager.vmVt(),
+        "claude-demo",
+        "Alt+G",
+        null,
+    );
+    const first = vp.screen.?.readCell(rect.inner_x, rect.inner_y).?;
     try std.testing.expectEqualStrings("L", first.char.grapheme);
 }
