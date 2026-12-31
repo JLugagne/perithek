@@ -911,6 +911,7 @@ pub const Router = struct {
         // While recording a shortcut inside Settings, every chord (including
         // configured navigation shortcuts and Esc) goes straight to the modal.
         if (settings_recording) {
+            if (self.focus.exit_requested or self.focus.session_ended) return .overlay_key_ignored;
             self.overlay.vtable.dialogKey(self.overlay.ctx, key);
             if (self.overlay.vtable.dialogLayer) |get_layer| {
                 if (get_layer(self.overlay.ctx, .settings)) |desired| {

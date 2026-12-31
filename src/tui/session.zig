@@ -673,7 +673,6 @@ pub const OverlayState = struct {
         }, draft.split_position) catch {};
         if (host.manager) |mgr| {
             mgr.setSplitSettings(draft.split_position, draft.split_size_percent) catch {};
-            mgr.resizeAll() catch {};
         }
         host.status_bar.host_shortcut = draft.host_shortcut;
         host.status_bar.guest_shortcut = draft.guest_shortcut;

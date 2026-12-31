@@ -580,10 +580,12 @@ pub const SettingsDialog = struct {
 
         const inner_x: u16 = 2;
         const inner_w: u16 = win.width - 4;
-        _ = try writeClipped(win, arena, inner_x, 1, inner_w, "Settings", fg, bg, true);
+        const title = "Settings";
+        _ = try writeClipped(win, arena, inner_x, 1, inner_w, title, fg, bg, true);
         const subtitle = "Split layout & shortcuts";
-        if (inner_w > 28) {
-            _ = try writeClipped(win, arena, win.width - 2 - textWidth(subtitle), 1, textWidth(subtitle), subtitle, secondary, bg, false);
+        const sub_w = textWidth(subtitle);
+        if (inner_w >= textWidth(title) + 2 + sub_w) {
+            _ = try writeClipped(win, arena, win.width - 2 - sub_w, 1, sub_w, subtitle, secondary, bg, false);
         }
 
         const footer_row = win.height - 2;
