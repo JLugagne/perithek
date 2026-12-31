@@ -185,9 +185,10 @@ fn joinTemplatePath(allocator: std.mem.Allocator, templates_dir: []const u8, fil
 }
 
 fn execToken(source: []const u8) []const u8 {
+    const trimmed = std.mem.trimStart(u8, source, " \t\r\n\x0b\x0c");
     var end: usize = 0;
-    while (end < source.len and !isAsciiWhitespace(source[end])) end += 1;
-    return source[0..end];
+    while (end < trimmed.len and !isAsciiWhitespace(trimmed[end])) end += 1;
+    return trimmed[0..end];
 }
 
 const LoadError = error{
@@ -498,18 +499,32 @@ pub const FoldersDialog = struct {
         return buf[0..len];
     }
 
-    fn normalizedExistingPath(self: *FoldersDialog, path: []const u8) error{OutOfMemory}![]u8 {
-        var buf: [max_path_bytes]u8 = undefined;
-        if (self.realPathAny(path, &buf)) |real| {
-            return self.allocator.dupe(u8, real) catch error.OutOfMemory;
-        }
+    /// Resolve the directory containing `local_path` (fallback cwd) so relative
+    /// workspace mounts resolve the same way the secrets manager validates them.
+    fn localBaseDir(self: *FoldersDialog) error{OutOfMemory}![]u8 {
         var cwd_buf: [max_path_bytes]u8 = undefined;
         const cwd_len = std.Io.Dir.cwd().realPath(self.io, &cwd_buf) catch 0;
         const cwd_real = if (cwd_len > 0) cwd_buf[0..cwd_len] else "/";
-        if (std.fs.path.isAbsolute(path)) {
-            return std.fs.path.resolveAlloc(self.allocator, &.{path}) catch error.OutOfMemory;
+        const local_dir = std.fs.path.dirname(self.local_path) orelse ".";
+        if (std.fs.path.isAbsolute(local_dir)) {
+            return std.fs.path.resolveAlloc(self.allocator, &.{local_dir}) catch error.OutOfMemory;
         }
-        return std.fs.path.resolveAlloc(self.allocator, &.{ cwd_real, path }) catch error.OutOfMemory;
+        return std.fs.path.resolveAlloc(self.allocator, &.{ cwd_real, local_dir }) catch error.OutOfMemory;
+    }
+
+    fn normalizedExistingPath(self: *FoldersDialog, path: []const u8) error{OutOfMemory}![]u8 {
+        const local_base = try self.localBaseDir();
+        defer self.allocator.free(local_base);
+        const resolved = if (std.fs.path.isAbsolute(path))
+            (self.allocator.dupe(u8, path) catch return error.OutOfMemory)
+        else
+            (std.fs.path.resolveAlloc(self.allocator, &.{ local_base, path }) catch return error.OutOfMemory);
+        defer self.allocator.free(resolved);
+        var buf: [max_path_bytes]u8 = undefined;
+        if (self.realPathAny(resolved, &buf)) |real| {
+            return self.allocator.dupe(u8, real) catch error.OutOfMemory;
+        }
+        return std.fs.path.resolveAlloc(self.allocator, &.{resolved}) catch error.OutOfMemory;
     }
 
     fn isDuplicateMount(self: *FoldersDialog, canonical_path: []const u8, target: ?[]const u8) Error!bool {
@@ -573,13 +588,12 @@ pub const FoldersDialog = struct {
     /// live `sbx secret ls` command sources with raw, lexical, realpath(exec),
     /// and realpath(dirname(exec)) candidates against declared and realpath mount.
     fn writableMountEnclosesCommandSecret(self: *FoldersDialog, host: *tui.session.DialogHost, mount_path: []const u8) CheckError!bool {
-        var cwd_buf: [max_path_bytes]u8 = undefined;
-        const cwd_len = std.Io.Dir.cwd().realPath(self.io, &cwd_buf) catch 0;
-        const cwd_real = if (cwd_len > 0) cwd_buf[0..cwd_len] else "/";
+        const local_base = self.localBaseDir() catch return error.OutOfMemory;
+        defer self.allocator.free(local_base);
         const mount_abs = if (std.fs.path.isAbsolute(mount_path))
             (std.fs.path.resolveAlloc(self.allocator, &.{mount_path}) catch return error.OutOfMemory)
         else
-            (std.fs.path.resolveAlloc(self.allocator, &.{ cwd_real, mount_path }) catch return error.OutOfMemory);
+            (std.fs.path.resolveAlloc(self.allocator, &.{ local_base, mount_path }) catch return error.OutOfMemory);
         defer self.allocator.free(mount_abs);
         var mount_real_buf: [max_path_bytes]u8 = undefined;
         const mount_real: ?[]const u8 = self.realPathAny(mount_abs, &mount_real_buf);
@@ -855,47 +869,72 @@ pub const FoldersDialog = struct {
         host.router.finishRecreation(.failed) catch {};
     }
 
-    fn executeRecreation(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
-        const pending = self.pending_mounts orelse {
+    fn beginRecreation(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
+        if (self.pending_mounts == null) {
             self.layer = .root;
             return;
+        }
+        self.recreate_state.reset();
+        host.router.beginRecreation(.host_user_key) catch {};
+        self.layer = .recreating;
+    }
+
+    /// Execute exactly one recreation step, painting happens between calls by
+    /// the session loop so the non-dismissible progress modal stays live.
+    /// @implements(FLD-REC-001.I5#f6e28d80)
+    pub fn stepRecreation(self: *FoldersDialog, host: *tui.session.DialogHost) Error!bool {
+        if (self.layer != .recreating) return false;
+        if (self.recreate_state.isComplete()) {
+            try self.finishRecreationAttempt(host, true);
+            return true;
+        }
+        const pending = self.pending_mounts orelse {
+            self.layer = .root;
+            return false;
         };
         const workspace_mounts = try self.workspaceMountsFromPending(pending);
         defer self.allocator.free(workspace_mounts);
-        host.router.beginRecreation(.host_user_key) catch {};
-        self.layer = .recreating;
-        self.recreate_state.reset();
         const ctx = self.makeRecreateContext(host, workspace_mounts);
-        const ok = recreate.run(&ctx, &self.recreate_state);
-        try self.finishRecreationAttempt(host, ok);
+        const ok = recreate.runOneStep(&ctx, &self.recreate_state);
+        if (!ok) {
+            try self.finishRecreationAttempt(host, false);
+            return false;
+        }
+        if (self.recreate_state.isComplete()) {
+            try self.finishRecreationAttempt(host, true);
+        }
+        return true;
+    }
+
+    /// Drive the current recreation attempt to completion or failure.
+    pub fn runRecreationToCompletion(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
+        while (self.layer == .recreating) {
+            const ok = try self.stepRecreation(host);
+            if (!ok) return;
+        }
     }
 
     /// Retry the failed recreation step after the recovery modal's `r` key.
-    /// Resumes idempotently from `failed_step` (including an already-removed
-    /// sandbox on step 3) without restarting completed steps.
+    /// Enters the non-dismissible progress modal preserving `failed_step` and
+    /// `last_completed_step`; the session loop advances one step per tick.
     /// @implements(FLD-REC-001.E2#67917890)
-    pub fn retry(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
+    pub fn beginRetry(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
         if (self.layer != .recovery_error) return;
-        const pending = self.pending_mounts orelse return;
+        if (self.pending_mounts == null) return;
         if (host.router.focus.dialog) |dlg| {
             if (dlg.layer != .recreating) {
                 host.router.beginRecreation(.host_user_key) catch {};
             }
         }
         self.layer = .recreating;
-        const workspace_mounts = try self.workspaceMountsFromPending(pending);
-        defer self.allocator.free(workspace_mounts);
-        const ctx = self.makeRecreateContext(host, workspace_mounts);
-        const ok = recreate.run(&ctx, &self.recreate_state);
-        try self.finishRecreationAttempt(host, ok);
     }
 
     fn handleConfirmKey(self: *FoldersDialog, key: Key, host: *tui.session.DialogHost) Error!void {
         switch (key) {
-            .enter => try self.executeRecreation(host),
+            .enter => try self.beginRecreation(host),
             .escape => self.cancelPendingConfirm(),
             .char => |ch| switch (ch) {
-                'y', 'Y' => try self.executeRecreation(host),
+                'y', 'Y' => try self.beginRecreation(host),
                 'n', 'N' => self.cancelPendingConfirm(),
                 else => {},
             },
@@ -1488,9 +1527,17 @@ pub const SessionFoldersDialog = struct {
         }
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.retry(host) catch {};
+            dialog.beginRetry(host) catch {};
             self.updateCount(host);
         }
+    }
+
+    fn tick(self: *SessionFoldersDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        if (kind != .folders) return;
+        const dialog = if (self.dialog) |*d| d else return;
+        if (dialog.layer != .recreating) return;
+        _ = dialog.stepRecreation(host) catch {};
+        self.updateCount(host);
     }
 
     /// Build the vtable hook handed to the composition root's provider composite.
@@ -1508,6 +1555,7 @@ pub const SessionFoldersDialog = struct {
         .layer = layerVtable,
         .escapeSublayer = escapeVtable,
         .notice = noticeVtable,
+        .tick = tickVtable,
     };
 
     fn openVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
@@ -1545,6 +1593,11 @@ pub const SessionFoldersDialog = struct {
     fn noticeVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost, note: tui.router.Notice) void {
         const self: *SessionFoldersDialog = @ptrCast(@alignCast(ctx.?));
         self.notice(host, note);
+    }
+    fn tickVtable(ctx: ?*anyopaque, host: *tui.session.DialogHost) void {
+        const self: *SessionFoldersDialog = @ptrCast(@alignCast(ctx.?));
+        const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        self.tick(host, kind);
     }
 };
 
@@ -2295,6 +2348,175 @@ test "FLD-REC-001.E1 writable mount enclosure checks merged command secrets, liv
     try expect(dialog.pending_mounts == null);
 }
 
+test "FLD-REC-001.E1 adversarial containment closes symlink, sibling-prefix, root, whitespace, and local-base bypasses" {
+    // @test(FLD-REC-001.E1#d773eb01)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    try tmp.dir.createDirPath(std.testing.io, "work2");
+    try tmp.dir.createDirPath(std.testing.io, "sub/shared");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ws/tool", .data = "#!/bin/sh\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "ws/tool", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work2/tool", .data = "#!/bin/sh\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "work2/tool", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/shared/tool", .data = "#!/bin/sh\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "sub/shared/tool", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
+    try tmp.dir.symLink(std.testing.io, "ws", "mount_link", .{});
+    try tmp.dir.symLink(std.testing.io, "ws/tool", "outside_tool", .{});
+    const ws = try testAbsPath(&tmp, allocator, "ws");
+    defer allocator.free(ws);
+    const mount_link = try testAbsPath(&tmp, allocator, "mount_link");
+    defer allocator.free(mount_link);
+    const outside_tool = try testAbsPath(&tmp, allocator, "outside_tool");
+    defer allocator.free(outside_tool);
+    const work = try testAbsPath(&tmp, allocator, "work");
+    defer allocator.free(work);
+    const work2_tool = try testAbsPath(&tmp, allocator, "work2/tool");
+    defer allocator.free(work2_tool);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+
+    // 1. Symlinked mount directory encloses real executable.
+    const yaml_symlink_mount = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\secrets:
+        \\  declared:
+        \\    command: {s}/tool arg
+        \\    refresh: 30m
+        \\
+    , .{ mount_link, ws });
+    defer allocator.free(yaml_symlink_mount);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_symlink_mount });
+    try dialog.refresh();
+    try expect(try dialog.writableMountEnclosesCommandSecret(&rig.host, mount_link));
+
+    // 2. Symlinked command executable resolves into the writable mount.
+    const yaml_symlink_exec = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\secrets:
+        \\  declared:
+        \\    command: {s} arg
+        \\    refresh: 30m
+        \\
+    , .{ ws, outside_tool });
+    defer allocator.free(yaml_symlink_exec);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_symlink_exec });
+    try dialog.refresh();
+    try expect(try dialog.writableMountEnclosesCommandSecret(&rig.host, ws));
+
+    // 3. Sibling prefix /work does not enclose /work2/tool.
+    const yaml_sibling = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\secrets:
+        \\  declared:
+        \\    command: {s} arg
+        \\    refresh: 30m
+        \\
+    , .{ work, work2_tool });
+    defer allocator.free(yaml_sibling);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_sibling });
+    try dialog.refresh();
+    try expect(!try dialog.writableMountEnclosesCommandSecret(&rig.host, work));
+
+    // 4. Root mount "/" encloses any absolute command executable.
+    const yaml_root = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: /
+        \\    readOnly: false
+        \\secrets:
+        \\  declared:
+        \\    command: {s}/tool arg
+        \\    refresh: 30m
+        \\
+    , .{ws});
+    defer allocator.free(yaml_root);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_root });
+    try dialog.refresh();
+    try expect(try dialog.writableMountEnclosesCommandSecret(&rig.host, "/"));
+
+    // 5. Leading-whitespace command secret executable is still inspected.
+    const yaml_whitespace = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\secrets:
+        \\  declared:
+        \\    command: "   {s}/tool arg"
+        \\    refresh: 30m
+        \\
+    , .{ ws, ws });
+    defer allocator.free(yaml_whitespace);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_whitespace });
+    try dialog.refresh();
+    try expect(try dialog.writableMountEnclosesCommandSecret(&rig.host, ws));
+
+    // 6. Relative local mount resolves against dirname(local_path), not cwd.
+    const sub_local_path = try testAbsPath(&tmp, allocator, "sub/sbxenv.yaml");
+    defer allocator.free(sub_local_path);
+    const sub_shared = try testAbsPath(&tmp, allocator, "sub/shared");
+    defer allocator.free(sub_shared);
+    const sub_tool = try testAbsPath(&tmp, allocator, "sub/shared/tool");
+    defer allocator.free(sub_tool);
+    const yaml_relative = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: shared
+        \\    readOnly: true
+        \\secrets:
+        \\  declared:
+        \\    command: {s} arg
+        \\    refresh: 30m
+        \\
+    , .{sub_tool});
+    defer allocator.free(yaml_relative);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/sbxenv.yaml", .data = yaml_relative });
+    rig.host.local_sbxenv_path = sub_local_path;
+    var sub_dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = sub_local_path });
+    defer sub_dialog.deinit();
+    try sub_dialog.refresh();
+    try expect(try sub_dialog.writableMountEnclosesCommandSecret(&rig.host, "shared"));
+    const normalized = try sub_dialog.normalizedExistingPath("shared");
+    defer allocator.free(normalized);
+    try expectEqualStrings(sub_shared, normalized);
+}
+
 test "FLD-REC-001.S1 I5 I6 I7 I8 hot recreation end to end resets focus to AGENT without exiting" {
     // @test(FLD-REC-001.S1#b7acea3f)
     // @test(FLD-REC-001.I5#f6e28d80)
@@ -2373,6 +2595,8 @@ test "FLD-REC-001.S1 I5 I6 I7 I8 hot recreation end to end resets focus to AGENT
     try expectEqual(Layer.confirm_recreate, dialog.layer);
 
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try expectEqual(Layer.recreating, dialog.layer);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.root, dialog.layer);
     try expect(dialog.recreate_state.isComplete());
     try expectEqualStrings("custom-name", rig.fake.lastEnvironmentName());
@@ -2449,6 +2673,8 @@ test "FLD-REC-001.E2 retry resumes failed steps idempotently and Exit (q) sets n
     try typeText(&dialog, &rig.host, new_dir);
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try expectEqual(Layer.recreating, dialog.layer);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.recovery_error, dialog.layer);
     try expectEqual(tui.focus.DialogLayer.recovery_error, rig.router.focus.dialog.?.layer);
     try expectEqual(recreate.Step.step_3_remove_environment, dialog.recreate_state.failed_step.?);
@@ -2475,7 +2701,9 @@ test "FLD-REC-001.E2 retry resumes failed steps idempotently and Exit (q) sets n
 
     // Retry after already-removed sandbox: listSandboxes is empty so step 3 is skipped
     // and steps 4..6 complete idempotently.
-    try dialog.retry(&rig.host);
+    try dialog.beginRetry(&rig.host);
+    try expectEqual(Layer.recreating, dialog.layer);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.root, dialog.layer);
     try expect(dialog.recreate_state.isComplete());
     try expectEqual(tui.focus.Focus.agent, rig.router.currentFocus());
@@ -2495,12 +2723,14 @@ test "FLD-REC-001.E2 retry resumes failed steps idempotently and Exit (q) sets n
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
     dialog.write_hooks = .{ .fault = .rename };
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.recovery_error, dialog.layer);
     try expectEqual(recreate.Step.step_4_write_local, dialog.recreate_state.failed_step.?);
     try expectEqual(recreate.Step.step_3_remove_environment, dialog.recreate_state.last_completed_step.?);
     const removals_after_write_fail = rig.fake.environment_removals;
     dialog.write_hooks = .{};
-    try dialog.retry(&rig.host);
+    try dialog.beginRetry(&rig.host);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.root, dialog.layer);
     try expect(dialog.recreate_state.isComplete());
     try expectEqual(removals_after_write_fail, rig.fake.environment_removals);
@@ -2515,10 +2745,12 @@ test "FLD-REC-001.E2 retry resumes failed steps idempotently and Exit (q) sets n
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
     rig.spawner.fail_next_spawn = true;
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.recovery_error, dialog.layer);
     try expectEqual(recreate.Step.step_5_launch_agent, dialog.recreate_state.failed_step.?);
     const removals_after_launch_fail = rig.fake.environment_removals;
-    try dialog.retry(&rig.host);
+    try dialog.beginRetry(&rig.host);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.root, dialog.layer);
     try expect(dialog.recreate_state.isComplete());
     try expectEqual(removals_after_launch_fail, rig.fake.environment_removals);
@@ -2535,6 +2767,7 @@ test "FLD-REC-001.E2 retry resumes failed steps idempotently and Exit (q) sets n
     rig.fake.remove_environment_failures_remaining = 1;
     rig.fake.fixtures.ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]";
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try dialog.runRecreationToCompletion(&rig.host);
     try expectEqual(Layer.recovery_error, dialog.layer);
     try expectEqual(tui.focus.DialogLayer.recovery_error, rig.router.focus.dialog.?.layer);
     const q_outcome = try rig.router.handleKey(.{ .codepoint = 'q' });
@@ -2542,6 +2775,350 @@ test "FLD-REC-001.E2 retry resumes failed steps idempotently and Exit (q) sets n
     try expect(rig.router.exitRequested());
     try expectEqual(@as(u8, 1), rig.router.exitCode());
     try expectEqual(@as(?u8, 1), rig.host.exit_with_code);
+}
+
+test "FLD-REC-001.I5 drawRecreating paints warning border, step markers, and discards Esc/Alt+H/Ctrl+G" {
+    // @test(FLD-REC-001.I5#f6e28d80)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_dir = try testAbsPath(&tmp, allocator, "local-mount");
+    defer allocator.free(local_dir);
+    try tmp.dir.createDirPath(std.testing.io, "local-mount");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const local_yaml = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{local_dir});
+    defer allocator.free(local_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml });
+
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.env_paths = &.{local_path};
+
+    var session_dialog = SessionFoldersDialog.init(.{ .io = std.testing.io, .local_path = local_path });
+    defer session_dialog.deinit();
+    const provider = session_dialog.provider();
+    rig.overlay_state.provider = &provider;
+    try rig.router.openDialogForHost(.folders);
+    try expect(session_dialog.dialog != null);
+
+    // Select the local mount, toggle RO -> RW, confirm recreation via Router keys.
+    _ = try rig.router.handleKey(.{ .codepoint = 'j' });
+    _ = try rig.router.handleKey(.{ .codepoint = 'r' });
+    try expectEqual(Layer.confirm_recreate, session_dialog.dialog.?.layer);
+    try expectEqual(tui.focus.DialogLayer.confirm, rig.router.focus.dialog.?.layer);
+    _ = try rig.router.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try expectEqual(Layer.recreating, session_dialog.dialog.?.layer);
+    try expectEqual(tui.focus.DialogLayer.recreating, rig.router.focus.dialog.?.layer);
+    try expectEqual(@as(usize, 0), rig.fake.environment_removals);
+
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const labels = [_][]const u8{
+        "1. close VM console PTY",
+        "2. detach and reap agent PTY",
+        "3. sbx env rm --no-input --force",
+        "4. write ./sbxenv.yaml atomically",
+        "5. launch replacement agent PTY",
+        "6. resynchronize events and approvals",
+    };
+    for (1..7) |step_number| {
+        try expectEqual(@as(u8, @intCast(step_number)), session_dialog.dialog.?.recreate_state.nextStep().?.number());
+        try renderer.drawIntoWindow(rootWindow(&screen), &session_dialog.dialog.?);
+        try expectEqual(tui.tokens.warning_color.toVaxis(), screen.readCell(0, 0).?.style.fg);
+        try expect(screen.readCell(0, 0).?.style.fg.rgb[0] == 0xfb);
+        try expect(screen.readCell(0, 0).?.style.fg.rgb[1] == 0xbf);
+        try expect(screen.readCell(0, 0).?.style.fg.rgb[2] == 0x24);
+        const frame = try screenText(allocator, &screen);
+        defer allocator.free(frame);
+        try expect(std.mem.indexOf(u8, frame, "Recreating Sandbox (non-dismissible)") != null);
+        try expect(std.mem.indexOf(u8, frame, "Esc and shortcuts are disabled while recreation is running") != null);
+        for (labels, 0..) |label, idx| {
+            const marker: []const u8 = if (idx + 1 < step_number)
+                "[x]"
+            else if (idx + 1 == step_number)
+                "[>]"
+            else
+                "[ ]";
+            const expected_line = try std.fmt.allocPrint(allocator, "{s} {s}", .{ marker, label });
+            defer allocator.free(expected_line);
+            try expect(std.mem.indexOf(u8, frame, expected_line) != null);
+        }
+        if (step_number == 3) {
+            const removals_before = rig.fake.environment_removals;
+            try expectEqual(tui.router.Outcome.overlay_key_ignored, try rig.router.handleKey(.{ .codepoint = vaxis.Key.escape }));
+            try expectEqual(tui.router.Outcome.overlay_key_ignored, try rig.router.handleKey(.{ .codepoint = 'h', .mods = .{ .alt = true } }));
+            try expectEqual(tui.router.Outcome.overlay_key_ignored, try rig.router.handleKey(.{ .codepoint = 'g', .mods = .{ .ctrl = true } }));
+            try expectEqual(Layer.recreating, session_dialog.dialog.?.layer);
+            try expectEqual(tui.focus.DialogLayer.recreating, rig.router.focus.dialog.?.layer);
+            try expectEqual(@as(u8, 3), session_dialog.dialog.?.recreate_state.nextStep().?.number());
+            try expectEqual(removals_before, rig.fake.environment_removals);
+        }
+        provider.vtable.tick.?(provider.ctx, &rig.host);
+        if (step_number < 6) {
+            try expectEqual(Layer.recreating, session_dialog.dialog.?.layer);
+            try expectEqual(tui.focus.DialogLayer.recreating, rig.router.focus.dialog.?.layer);
+        } else {
+            try expectEqual(Layer.root, session_dialog.dialog.?.layer);
+            try expectEqual(tui.focus.Focus.agent, rig.router.currentFocus());
+            try expect(session_dialog.dialog.?.recreate_state.isComplete());
+        }
+    }
+}
+
+test "FLD-REC-001.E2 I8 Router to OverlayState SessionFoldersDialog step ticks retry and exit" {
+    // @test(FLD-REC-001.E2#67917890)
+    // @test(FLD-REC-001.I8#f2f9eda7)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_dir = try testAbsPath(&tmp, allocator, "local-mount");
+    defer allocator.free(local_dir);
+    try tmp.dir.createDirPath(std.testing.io, "local-mount");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const local_yaml = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{local_dir});
+    defer allocator.free(local_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml });
+
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.env_paths = &.{local_path};
+    var session_dialog = SessionFoldersDialog.init(.{ .io = std.testing.io, .local_path = local_path });
+    defer session_dialog.deinit();
+    const provider = session_dialog.provider();
+    rig.overlay_state.provider = &provider;
+
+    // Confirm via Router -> OverlayState -> SessionFoldersDialog; no step runs on confirm.
+    try rig.router.openDialogForHost(.folders);
+    _ = try rig.router.handleKey(.{ .codepoint = 'j' });
+    _ = try rig.router.handleKey(.{ .codepoint = 'r' });
+    try expectEqual(tui.focus.DialogLayer.confirm, rig.router.focus.dialog.?.layer);
+    _ = try rig.router.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try expectEqual(Layer.recreating, session_dialog.dialog.?.layer);
+    try expectEqual(tui.focus.DialogLayer.recreating, rig.router.focus.dialog.?.layer);
+    try expectEqual(@as(usize, 0), rig.fake.environment_removals);
+
+    rig.fake.remove_environment_failures_remaining = 1;
+    rig.fake.fixtures.ls_json = "[]";
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    try expectEqual(recreate.Step.step_1_close_vm, session_dialog.dialog.?.recreate_state.last_completed_step.?);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    try expectEqual(recreate.Step.step_2_detach_agent, session_dialog.dialog.?.recreate_state.last_completed_step.?);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    try expectEqual(Layer.recovery_error, session_dialog.dialog.?.layer);
+    try expectEqual(tui.focus.DialogLayer.recovery_error, rig.router.focus.dialog.?.layer);
+    try expectEqual(recreate.Step.step_3_remove_environment, session_dialog.dialog.?.recreate_state.failed_step.?);
+    try expectEqual(recreate.Step.step_2_detach_agent, session_dialog.dialog.?.recreate_state.last_completed_step.?);
+    try expectEqual(@as(usize, 1), rig.fake.environment_removals);
+
+    // Retry r enters .recreating preserving the failed step for the first painted frame.
+    try expectEqual(tui.router.Outcome.recreation_retrying, try rig.router.handleKey(.{ .codepoint = 'r' }));
+    try expectEqual(Layer.recreating, session_dialog.dialog.?.layer);
+    try expectEqual(tui.focus.DialogLayer.recreating, rig.router.focus.dialog.?.layer);
+    try expectEqual(recreate.Step.step_3_remove_environment, session_dialog.dialog.?.recreate_state.failed_step.?);
+    try expectEqual(recreate.Step.step_2_detach_agent, session_dialog.dialog.?.recreate_state.last_completed_step.?);
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 18, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &session_dialog.dialog.?);
+    const retry_frame = try screenText(allocator, &screen);
+    defer allocator.free(retry_frame);
+    try expect(std.mem.indexOf(u8, retry_frame, "[x] 2. detach and reap agent PTY") != null);
+    try expect(std.mem.indexOf(u8, retry_frame, "[>] 3. sbx env rm --no-input --force") != null);
+    try expectEqual(@as(usize, 1), rig.fake.environment_removals);
+
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    try expectEqual(Layer.root, session_dialog.dialog.?.layer);
+    try expect(session_dialog.dialog.?.recreate_state.isComplete());
+    try expectEqual(tui.focus.Focus.agent, rig.router.currentFocus());
+    try expectEqual(@as(usize, 1), rig.fake.environment_removals);
+    try expect(rig.manager.hasAgent());
+
+    // Failure again then Router q requests exit and records non-zero exit code.
+    try rig.router.openDialogForHost(.folders);
+    _ = try rig.router.handleKey(.{ .codepoint = 'j' });
+    _ = try rig.router.handleKey(.{ .codepoint = 'r' });
+    _ = try rig.router.handleKey(.{ .codepoint = vaxis.Key.enter });
+    rig.fake.remove_environment_failures_remaining = 1;
+    rig.fake.fixtures.ls_json = "[{\"name\":\"claude-demo\",\"agent\":\"claude\",\"status\":\"running\"}]";
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    provider.vtable.tick.?(provider.ctx, &rig.host);
+    try expectEqual(Layer.recovery_error, session_dialog.dialog.?.layer);
+    try expectEqual(tui.router.Outcome.exit_pending, try rig.router.handleKey(.{ .codepoint = 'q' }));
+    try expect(rig.router.exitRequested());
+    try expectEqual(@as(u8, 1), rig.router.exitCode());
+    try expectEqual(@as(?u8, 1), rig.host.exit_with_code);
+}
+
+test "FLD-REC-001.I1 I6 toggle and removal persist into sbxenv.yaml preserving template header and inherited mounts" {
+    // @test(FLD-REC-001.I1#730e44be)
+    // @test(FLD-REC-001.I6#38d831ed)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const template_path = try std.fmt.allocPrint(allocator, "{s}/team.yaml", .{templates_dir});
+    defer allocator.free(template_path);
+    const inherited_dir = try testAbsPath(&tmp, allocator, "inherited-mount");
+    defer allocator.free(inherited_dir);
+    const first_dir = try testAbsPath(&tmp, allocator, "first-local");
+    defer allocator.free(first_dir);
+    const second_dir = try testAbsPath(&tmp, allocator, "second-local");
+    defer allocator.free(second_dir);
+    try tmp.dir.createDirPath(std.testing.io, "inherited-mount");
+    try tmp.dir.createDirPath(std.testing.io, "first-local");
+    try tmp.dir.createDirPath(std.testing.io, "second-local");
+    const template_yaml = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{inherited_dir});
+    defer allocator.free(template_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/team.yaml", .data = template_yaml });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const local_yaml = try std.fmt.allocPrint(allocator,
+        \\# perithek-template: team.yaml
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    readOnly: false
+        \\
+    , .{ first_dir, second_dir });
+    defer allocator.free(local_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml });
+
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.templates_dir = templates_dir;
+    rig.host.env_paths = &.{ template_path, local_path };
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+    });
+    defer dialog.deinit();
+    try dialog.refresh();
+    try expectEqual(@as(usize, 2), dialog.local_mounts.len);
+    try expectEqual(@as(usize, 1), dialog.inherited_mounts.len);
+    try expect(dialog.local_mounts[0].read_only);
+
+    // Select first local mount, toggle RO -> RW, confirm, and drive recreation steps.
+    try rig.router.openDialogForHost(.folders);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try expectEqual(@as(usize, 2), dialog.selected);
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, &rig.host);
+    try expectEqual(Layer.confirm_recreate, dialog.layer);
+    try expect(!dialog.pending_mounts.?[0].read_only);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try expectEqual(Layer.recreating, dialog.layer);
+    try dialog.runRecreationToCompletion(&rig.host);
+    try expectEqual(Layer.root, dialog.layer);
+    try expect(dialog.recreate_state.isComplete());
+    try expectEqual(tui.focus.Focus.agent, rig.router.currentFocus());
+
+    const after_toggle = try readFile(allocator, local_path);
+    defer allocator.free(after_toggle);
+    try expect(std.mem.startsWith(u8, after_toggle, "# perithek-template: team.yaml\n"));
+    var doc_after_toggle = try yaml_codec.Document.parse(allocator, after_toggle);
+    defer doc_after_toggle.deinit(allocator);
+    try expectEqualStrings("team.yaml", doc_after_toggle.templateFilename().?);
+    const toggled = try doc_after_toggle.additionalWorkspaces(allocator);
+    defer {
+        for (toggled) |*m| m.deinit(allocator);
+        if (toggled.len > 0) allocator.free(toggled);
+    }
+    try expectEqual(@as(usize, 2), toggled.len);
+    try expectEqualStrings(first_dir, toggled[0].path);
+    try expect(!toggled[0].read_only);
+    try expectEqualStrings(second_dir, toggled[1].path);
+    try expect(!toggled[1].read_only);
+    try expectEqual(@as(usize, 1), dialog.inherited_mounts.len);
+    try expectEqualStrings(inherited_dir, dialog.inherited_mounts[0].path);
+    const template_after_toggle = try readFile(allocator, template_path);
+    defer allocator.free(template_after_toggle);
+    try expectEqualStrings(template_yaml, template_after_toggle);
+
+    // Reload dialog, select second local mount, remove it, confirm recreation.
+    try rig.router.openDialogForHost(.folders);
+    try dialog.refresh();
+    try expectEqual(@as(usize, 2), dialog.local_mounts.len);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try expectEqual(@as(usize, 3), dialog.selected);
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try expectEqual(Layer.confirm_recreate, dialog.layer);
+    try expectEqual(@as(usize, 1), dialog.pending_mounts.?.len);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try expectEqual(Layer.recreating, dialog.layer);
+    try dialog.runRecreationToCompletion(&rig.host);
+    try expectEqual(Layer.root, dialog.layer);
+
+    const after_remove = try readFile(allocator, local_path);
+    defer allocator.free(after_remove);
+    try expect(std.mem.startsWith(u8, after_remove, "# perithek-template: team.yaml\n"));
+    var doc_after_remove = try yaml_codec.Document.parse(allocator, after_remove);
+    defer doc_after_remove.deinit(allocator);
+    try expectEqualStrings("team.yaml", doc_after_remove.templateFilename().?);
+    const remaining = try doc_after_remove.additionalWorkspaces(allocator);
+    defer {
+        for (remaining) |*m| m.deinit(allocator);
+        if (remaining.len > 0) allocator.free(remaining);
+    }
+    try expectEqual(@as(usize, 1), remaining.len);
+    try expectEqualStrings(first_dir, remaining[0].path);
+    try expect(!remaining[0].read_only);
+    try expect(std.mem.indexOf(u8, after_remove, second_dir) == null);
+    try expectEqual(@as(usize, 1), dialog.inherited_mounts.len);
+    try expectEqualStrings(inherited_dir, dialog.inherited_mounts[0].path);
+    const template_after_remove = try readFile(allocator, template_path);
+    defer allocator.free(template_after_remove);
+    try expectEqualStrings(template_yaml, template_after_remove);
 }
 
 test "FLD-REC-001.I1 I8 SessionFoldersDialog provider opens, forwards keys, draws, and handles retry notice" {
@@ -2640,12 +3217,19 @@ test "FLD-REC-001.E2 property: sanitized recreation errors contain no controls o
             state.setErrorText(sample);
             const clean = state.error_text orelse "";
             try std.testing.expect(std.mem.indexOfScalar(u8, clean, 0x1b) == null);
+            // No C0 control bytes at all (including tab/CR/LF) and no DEL.
             for (clean) |byte| {
-                try std.testing.expect(byte == '\t' or byte == '\n' or byte == '\r' or byte >= 0x20);
+                try std.testing.expect(byte >= 0x20);
                 try std.testing.expect(byte != 0x7f);
             }
-            try std.testing.expect(std.mem.indexOf(u8, clean, "\u{202E}") == null);
-            try std.testing.expect(std.mem.indexOf(u8, clean, "\u{2066}") == null);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(clean));
+            var it = std.unicode.Utf8View.initUnchecked(clean).iterator();
+            while (it.nextCodepoint()) |cp| {
+                // No C1 controls and none of the 9 Unicode bidi overrides/isolates.
+                try std.testing.expect(!(cp >= 0x80 and cp <= 0x9F));
+                try std.testing.expect(!(cp >= 0x202A and cp <= 0x202E));
+                try std.testing.expect(!(cp >= 0x2066 and cp <= 0x2069));
+            }
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);

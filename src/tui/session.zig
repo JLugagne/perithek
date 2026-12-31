@@ -205,6 +205,21 @@ pub fn emitExitDiagnostic(
     }
 }
 
+/// Derive the project-local sbxenv path from ordered env paths while skipping
+/// any temporary `-a <agent>` overlay file appended at the end by `runCli`.
+/// Keeps `DialogHost.env_paths` unchanged for `sbx env rm` / `sbx env run`.
+pub fn resolveLocalSbxenvPath(env_paths: []const []const u8, overlay_path: ?[]const u8) []const u8 {
+    var index = env_paths.len;
+    while (index > 0) {
+        index -= 1;
+        if (overlay_path) |overlay| {
+            if (std.mem.eql(u8, env_paths[index], overlay)) continue;
+        }
+        return env_paths[index];
+    }
+    return "./sbxenv.yaml";
+}
+
 /// Runtime handles passed to optional `DialogProvider` modal controllers.
 pub const DialogHost = struct {
     allocator: std.mem.Allocator,
@@ -306,6 +321,7 @@ pub const DialogProvider = struct {
         layer: ?*const fn (ctx: ?*anyopaque, kind: focus.DialogKind) focus.DialogLayer = null,
         escapeSublayer: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind) void = null,
         notice: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, note: router_mod.Notice) void = null,
+        tick: ?*const fn (ctx: ?*anyopaque, host: *DialogHost) void = null,
     };
 };
 
@@ -691,6 +707,42 @@ fn displayVt(mgr: *terminal.manager.Manager, router: *router_mod.Router) ?*termi
     };
 }
 
+fn routerIsRecreating(router: *const router_mod.Router) bool {
+    if (router.currentFocus() != .dialog) return false;
+    const dlg = router.focus.dialog orelse return false;
+    return dlg.layer == .recreating;
+}
+
+const max_recreation_stdin_drains: usize = 16;
+
+/// Drain queued host stdin bytes while recreation is active so Esc, Alt+H,
+/// Ctrl+G, and other keys cannot leak into the replacement AGENT PTY.
+fn drainRecreationStdin(router: *router_mod.Router, stdin_fd: c_int) LoopError!void {
+    var drained: usize = 0;
+    while (drained < max_recreation_stdin_drains) : (drained += 1) {
+        var fds = [_]std.posix.pollfd{.{ .fd = stdin_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, 0) catch return error.Failed;
+        if (ready == 0) return;
+        if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) == 0) return;
+        var in_buf: [4096]u8 = undefined;
+        const rc = std.c.read(stdin_fd, &in_buf, in_buf.len);
+        if (rc > 0) {
+            if (router.feedHostBytes(in_buf[0..@intCast(rc)])) |_| {} else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+            continue;
+        } else if (rc == 0) {
+            return;
+        } else {
+            const err = std.posix.errno(rc);
+            if (err == .INTR) continue;
+            if (err == .AGAIN) return;
+            return error.Failed;
+        }
+    }
+}
+
 fn runSessionLoop(
     allocator: std.mem.Allocator,
     request: terminal.cli.SessionRequest,
@@ -793,12 +845,10 @@ fn runSessionLoop(
         .host_shortcut = request.host_config.host_shortcut,
         .guest_shortcut = request.host_config.guest_shortcut,
     };
-    const local_sbxenv_path = blk: {
-        if (request.plan.snapshot.env_paths.len > 0) {
-            break :blk request.plan.snapshot.env_paths[request.plan.snapshot.env_paths.len - 1];
-        }
-        break :blk "./sbxenv.yaml";
-    };
+    const local_sbxenv_path = resolveLocalSbxenvPath(
+        request.plan.snapshot.env_paths,
+        request.plan.overlay_path,
+    );
     var dialog_host = DialogHost{
         .allocator = allocator,
         .backend = request.backend,
@@ -831,7 +881,8 @@ fn runSessionLoop(
             .{ .fd = request.streams.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = sig_guard.readFd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
-        _ = std.posix.poll(&fds, request.poll_timeout_ms) catch return error.Failed;
+        const poll_timeout_ms: i32 = if (routerIsRecreating(&router)) 0 else request.poll_timeout_ms;
+        _ = std.posix.poll(&fds, poll_timeout_ms) catch return error.Failed;
 
         if (sig_guard.pendingSignal()) |sig| {
             const info = mgr.handleSignal(sig);
@@ -878,8 +929,12 @@ fn runSessionLoop(
             }
         }
 
+        if (routerIsRecreating(&router)) {
+            try drainRecreationStdin(&router, request.streams.stdin_fd);
+        }
         router.pollTick() catch |err| return mapRouterError(err);
         if (dialog_host.exit_with_code) |code| {
+            worker.stopAndJoin();
             mgr.shutdownForExit();
             result.exit_code = code;
             return result;
@@ -973,6 +1028,15 @@ fn runSessionLoop(
             error.OutOfMemory => return error.OutOfMemory,
             error.WouldBlock, error.WriteFailed => {},
         };
+
+        // Paint the current recreation frame before advancing one step so the
+        // progress modal visibly shows `[>] step K` prior to executing it.
+        if (dialog_provider) |provider| {
+            if (routerIsRecreating(&router)) {
+                try drainRecreationStdin(&router, request.streams.stdin_fd);
+            }
+            if (provider.vtable.tick) |tick_fn| tick_fn(provider.ctx, &dialog_host);
+        }
     }
 }
 
@@ -1727,6 +1791,60 @@ const ProviderTestPort = struct {
     };
 };
 
+test "FLD-REC-001.I5 drainRecreationStdin discards queued Esc, Alt+H, Ctrl+G, and text while recreating" {
+    // @test(FLD-REC-001.I5#f6e28d80)
+    const allocator = std.testing.allocator;
+    const RecordingPort = struct {
+        writes: usize = 0,
+        fn writeInput(ctx: ?*anyopaque, _: []const u8) router_mod.PortError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writes += 1;
+        }
+        const vtable = router_mod.TerminalPort.VTable{
+            .writeInput = writeInput,
+            .writePaste = ProviderTestPort.writePaste,
+            .mouse = ProviderTestPort.mouse,
+            .scrollShortcut = ProviderTestPort.scrollShortcut,
+            .toggleGuest = ProviderTestPort.toggleGuest,
+            .syncFocus = ProviderTestPort.syncFocus,
+            .pollLifecycle = ProviderTestPort.pollLifecycle,
+            .hasVm = ProviderTestPort.hasVm,
+            .hasAgent = ProviderTestPort.hasAgent,
+        };
+    };
+    var port = RecordingPort{};
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = .{ .ctx = &port, .vtable = &RecordingPort.vtable },
+        .overlay = router_mod.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    try router.openDialogForHost(.folders);
+    try router.enterConfirm();
+    try router.beginRecreation(.host_user_key);
+    try expect(routerIsRecreating(&router));
+
+    var fds: [2]c_int = .{ -1, -1 };
+    try expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+    }
+    try expect(setNonblockingFd(fds[0]));
+    const input = "\x1b\x1bh\x07typed-during-recreation";
+    var written: usize = 0;
+    while (written < input.len) {
+        const rc = std.c.write(fds[1], input[written..].ptr, input.len - written);
+        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+        if (rc <= 0) return error.TestUnexpectedResult;
+        written += @intCast(rc);
+    }
+    try drainRecreationStdin(&router, fds[0]);
+    try expectEqual(@as(usize, 0), port.writes);
+    try expect(routerIsRecreating(&router));
+    var pfd = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 0));
+}
+
 test "NET-IN-001 DialogProvider hook opens dialogs, forwards keys and syncs FocusMachine subform/confirm/escape" {
     // @test(NET-IN-001#94a69b9d)
     const allocator = std.testing.allocator;
@@ -1962,6 +2080,19 @@ test "session drainLiveEvents drains more than one 32-event batch in a bounded l
     try expect(drained >= 40);
     try expectEqual(drained, counting.count);
     try expectEqual(@as(usize, 0), worker.summary().queue_len);
+}
+
+test "FLD-REC-001.I7 resolveLocalSbxenvPath skips the -a agent overlay" {
+    // @test(FLD-REC-001.I7#d51cac22)
+    const overlay = "/tmp/perithek-agent-123.yaml";
+    try expectEqualStrings("./sbxenv.yaml", resolveLocalSbxenvPath(&.{"./sbxenv.yaml"}, null));
+    try expectEqualStrings("./sbxenv.yaml", resolveLocalSbxenvPath(&.{ "template.yaml", "./sbxenv.yaml" }, null));
+    try expectEqualStrings(
+        "./sbxenv.yaml",
+        resolveLocalSbxenvPath(&.{ "template.yaml", "./sbxenv.yaml", overlay }, overlay),
+    );
+    try expectEqualStrings("./sbxenv.yaml", resolveLocalSbxenvPath(&.{overlay}, overlay));
+    try expectEqualStrings("./sbxenv.yaml", resolveLocalSbxenvPath(&.{}, null));
 }
 
 test "FLD-REC-001.I6 E2 session routes recreation retry notice and records exit_with_code" {

@@ -95,6 +95,13 @@ const CompositeDialogProvider = struct {
         if (selected.vtable.notice) |func| func(selected.ctx, host, note);
     }
 
+    fn tick(ctx: ?*anyopaque, host: *tui.session.DialogHost) void {
+        const self: *CompositeDialogProvider = @ptrCast(@alignCast(ctx.?));
+        const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        const selected = self.select(kind);
+        if (selected.vtable.tick) |func| func(selected.ctx, host);
+    }
+
     const vtable = tui.session.DialogProvider.VTable{
         .open = open,
         .close = close,
@@ -105,6 +112,7 @@ const CompositeDialogProvider = struct {
         .layer = layer,
         .escapeSublayer = escapeSublayer,
         .notice = notice,
+        .tick = tick,
     };
 };
 

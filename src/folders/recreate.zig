@@ -182,7 +182,8 @@ fn runRemoveEnvironment(ctx: *const Context, state: *State, retrying: bool) bool
         // out of band); resume idempotently from step 4 without failing.
         return true;
     }
-    const name: ?[]const u8 = if (ctx.cli_name != null or ctx.sbxenv_name == null) ctx.sandbox_name else null;
+    const has_sbxenv_name = if (ctx.sbxenv_name) |value| value.len > 0 else false;
+    const name: ?[]const u8 = if (ctx.cli_name != null or !has_sbxenv_name) ctx.sandbox_name else null;
     const paths: []const []const u8 = if (ctx.env_paths.len > 0) ctx.env_paths else &[_][]const u8{ctx.local_path};
     switch (ctx.backend.removeEnvironmentNamed(ctx.allocator, paths, name)) {
         .ok => return true,
@@ -243,24 +244,37 @@ fn executeStep(ctx: *const Context, step: Step, state: *State, retrying: bool) b
     }
 }
 
-/// Run the recreation steps from the current state, resuming the failed step
-/// on retry. Returns true when step 6 completes.
+/// Execute exactly one recreation step from the current state, resuming the
+/// failed step on retry. Returns true when the step succeeds (including when
+/// already complete) and false when it fails.
+/// @implements(FLD-REC-001#7e773712)
+/// @implements(FLD-REC-001.I5#f6e28d80)
+/// @implements(FLD-REC-001.I6#38d831ed)
+/// @implements(FLD-REC-001.I7#d51cac22)
+pub fn runOneStep(ctx: *const Context, state: *State) bool {
+    const step = state.nextStep() orelse return true;
+    const retrying = state.failed_step != null;
+    if (!executeStep(ctx, step, state, retrying)) {
+        if (state.failed_step == null) state.failed_step = step;
+        return false;
+    }
+    state.last_completed_step = step;
+    state.failed_step = null;
+    state.clearError();
+    return true;
+}
+
+/// Run the remaining recreation steps from the current state, resuming the
+/// failed step on retry. Returns true when step 6 completes.
 /// @implements(FLD-REC-001#7e773712)
 /// @implements(FLD-REC-001.I5#f6e28d80)
 /// @implements(FLD-REC-001.I6#38d831ed)
 /// @implements(FLD-REC-001.I7#d51cac22)
 pub fn run(ctx: *const Context, state: *State) bool {
-    while (true) {
-        const step = state.nextStep() orelse return true;
-        const retrying = state.failed_step != null;
-        if (!executeStep(ctx, step, state, retrying)) {
-            if (state.failed_step == null) state.failed_step = step;
-            return false;
-        }
-        state.last_completed_step = step;
-        state.failed_step = null;
-        state.clearError();
+    while (!state.isComplete()) {
+        if (!runOneStep(ctx, state)) return false;
     }
+    return true;
 }
 
 fn mapStoreError(err: branch_store.Error) WriteError {
@@ -328,32 +342,39 @@ fn newStringScalarValue(allocator: std.mem.Allocator, text: []const u8) !yaml_co
     } };
 }
 
+/// Append a key/value pair to `map`, taking ownership of `value` on both
+/// success and failure. The pair is freed exactly once if allocation fails
+/// before `map.pairs.append` succeeds, then ownership transfers to `map`.
+fn appendPair(
+    allocator: std.mem.Allocator,
+    map: *yaml_codec.Mapping,
+    key_text: []const u8,
+    value: yaml_codec.Value,
+) error{OutOfMemory}!void {
+    var owned_value = value;
+    errdefer owned_value.deinit(allocator);
+    var key = newPlainScalarValue(allocator, key_text) catch return error.OutOfMemory;
+    errdefer key.deinit(allocator);
+    map.pairs.append(allocator, .{ .key = key, .value = owned_value }) catch return error.OutOfMemory;
+}
+
 fn buildMountItem(allocator: std.mem.Allocator, mount: yaml_codec.Mount) !yaml_codec.Value {
     var item = try newMappingValue(allocator);
     errdefer item.deinit(allocator);
     const map = &item.mapping;
 
-    var path_value = try newStringScalarValue(allocator, mount.path);
-    errdefer path_value.deinit(allocator);
-    var path_key = try newPlainScalarValue(allocator, "path");
-    errdefer path_key.deinit(allocator);
-    map.pairs.append(allocator, .{ .key = path_key, .value = path_value }) catch return error.OutOfMemory;
+    const path_value = newStringScalarValue(allocator, mount.path) catch return error.OutOfMemory;
+    try appendPair(allocator, map, "path", path_value);
 
     if (mount.target) |target| {
         if (target.len > 0) {
-            var target_value = try newStringScalarValue(allocator, target);
-            errdefer target_value.deinit(allocator);
-            var target_key = try newPlainScalarValue(allocator, "target");
-            errdefer target_key.deinit(allocator);
-            map.pairs.append(allocator, .{ .key = target_key, .value = target_value }) catch return error.OutOfMemory;
+            const target_value = newStringScalarValue(allocator, target) catch return error.OutOfMemory;
+            try appendPair(allocator, map, "target", target_value);
         }
     }
     if (mount.read_only) {
-        var ro_value = try newPlainScalarValue(allocator, "true");
-        errdefer ro_value.deinit(allocator);
-        var ro_key = try newPlainScalarValue(allocator, "readOnly");
-        errdefer ro_key.deinit(allocator);
-        map.pairs.append(allocator, .{ .key = ro_key, .value = ro_value }) catch return error.OutOfMemory;
+        const ro_value = newPlainScalarValue(allocator, "true") catch return error.OutOfMemory;
+        try appendPair(allocator, map, "readOnly", ro_value);
     }
     return item;
 }
@@ -535,6 +556,125 @@ test "FLD-REC-001.I6 writeLocalMounts preserves unrelated fields, template heade
     defer allocator.free(emptied);
     try expect(std.mem.indexOf(u8, emptied, "additionalWorkspaces") == null);
     try expect(std.mem.indexOf(u8, emptied, "kits:") != null);
+}
+
+test "FLD-REC-001.I5 runOneStep advances exactly one recreation step per call" {
+    // @test(FLD-REC-001.I5#f6e28d80)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    var state = State.init(allocator);
+    defer state.deinit();
+    const ctx = Context{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .backend = fake.asBackend(),
+        .worker = undefined,
+        .sandbox_name = "demo",
+        .env_paths = &.{"./sbxenv.yaml"},
+        .sbxenv_name = "demo",
+    };
+    try expect(runOneStep(&ctx, &state));
+    try expectEqual(Step.step_1_close_vm, state.last_completed_step.?);
+    try expectEqual(Step.step_2_detach_agent, state.nextStep().?);
+    try expect(!state.isComplete());
+    try expect(runOneStep(&ctx, &state));
+    try expectEqual(Step.step_2_detach_agent, state.last_completed_step.?);
+    try expect(runOneStep(&ctx, &state));
+    try expectEqual(Step.step_3_remove_environment, state.last_completed_step.?);
+    try expectEqual(Step.step_4_write_local, state.nextStep().?);
+    try expectEqual(@as(usize, 1), fake.environment_removals);
+}
+
+test "FLD-REC-001.I7 empty sbxenv_name is treated exactly like null for sbx env rm --name" {
+    // @test(FLD-REC-001.I7#d51cac22)
+    const allocator = std.testing.allocator;
+    const Case = struct {
+        cli_name: ?[]const u8,
+        sbxenv_name: ?[]const u8,
+        expected_name: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .cli_name = null, .sbxenv_name = "", .expected_name = "resolved-name" },
+        .{ .cli_name = null, .sbxenv_name = null, .expected_name = "resolved-name" },
+        .{ .cli_name = null, .sbxenv_name = "yaml-name", .expected_name = "" },
+        .{ .cli_name = "cli-name", .sbxenv_name = "yaml-name", .expected_name = "resolved-name" },
+        .{ .cli_name = "cli-name", .sbxenv_name = "", .expected_name = "resolved-name" },
+    };
+    for (cases) |case| {
+        var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+        var state = State.init(allocator);
+        defer state.deinit();
+        const ctx = Context{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .backend = fake.asBackend(),
+            .worker = undefined,
+            .sandbox_name = "resolved-name",
+            .env_paths = &.{"./sbxenv.yaml"},
+            .cli_name = case.cli_name,
+            .sbxenv_name = case.sbxenv_name,
+        };
+        try expect(runRemoveEnvironment(&ctx, &state, false));
+        try expectEqualStrings(case.expected_name, fake.lastEnvironmentName());
+    }
+}
+
+test "FLD-REC-001.I6 writeLocalMounts is OOM-safe with multiple mounts under checkAllAllocationFailures" {
+    // @test(FLD-REC-001.I6#38d831ed)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const dir_path = try testAbsPath(&tmp, allocator, "data");
+    defer allocator.free(dir_path);
+    const ro_path = try testAbsPath(&tmp, allocator, "shared");
+    defer allocator.free(ro_path);
+    try tmp.dir.createDirPath(std.testing.io, "data");
+    try tmp.dir.createDirPath(std.testing.io, "shared");
+    const mounts = [_]terminal.cli.WorkspaceMount{
+        .{ .path = dir_path, .target = "/workspace/data" },
+        .{ .path = ro_path, .read_only = true },
+    };
+    const Runner = struct {
+        const original =
+            \\# perithek-template: team.yaml
+            \\schemaVersion: 1
+            \\name: demo
+            \\agent: claude
+            \\workspace: .
+            \\sandboxOptions:
+            \\  writableEnvFiles: true
+            \\
+        ;
+
+        fn run(
+            alloc: std.mem.Allocator,
+            io: std.Io,
+            dir: std.Io.Dir,
+            local: []const u8,
+            workspace_mounts: []const terminal.cli.WorkspaceMount,
+        ) !void {
+            try dir.writeFile(io, .{ .sub_path = "sbxenv.yaml", .data = original });
+            writeLocalMounts(io, alloc, local, workspace_mounts, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.TestUnexpectedResult,
+            };
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{
+        std.testing.io,
+        tmp.dir,
+        local_path,
+        &mounts,
+    });
+    try writeLocalMounts(std.testing.io, allocator, local_path, &mounts, .{});
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, local_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(written);
+    try expect(std.mem.startsWith(u8, written, "# perithek-template: team.yaml\n"));
+    try expect(std.mem.indexOf(u8, written, "target: /workspace/data") != null);
+    try expect(std.mem.indexOf(u8, written, "readOnly: true") != null);
+    try expect(std.mem.indexOf(u8, written, "writableEnvFiles: false") != null);
 }
 
 test "FLD-REC-001.E2 writeLocalMounts surfaces injected atomic write faults" {
