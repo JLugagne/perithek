@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:7732cef01a5266fa51992c5de0c7523de4ce9b9b8dfa297c09a6d875d53b5f60
+code_hash: sha256:592cc5138990aba835a4f4a5c86df2e39acbcf6d22cb7b83f0da7cd2396bfcef
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -43,11 +43,11 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/sandbox/events.zig` — dedicated-thread `EventWorker` (`SBX-IN-001`), 64 KiB `LineFramer`, `sbx v0.54.1` `known_event_types`, per-stream `sync_completed` reset, and reconnect/resync loop.
 - `terminal` (`src/terminal/mod.zig`, links libc, imports `ghostty-vt` and `vaxis`):
   - `src/terminal/pty.zig` — `PtyHandle` POSIX PTY spawn/resize/reap/terminate, fake handles, output queue, and reply buffer.
-  - `src/terminal/manager.zig` — `Manager` agent/VM PTY lifecycle, `agentHasOutput`, `Spawner`/`HostTerminal`/`Hooks`, recreation helpers (`closeVmForRecreation`, `detachAndReapAgentForRecreation`, `relaunchAgentForRecreation`, `shutdownForExit`), and `buildRecreationAgentArgv`.
-  - `src/terminal/vt.zig`, `src/terminal/viewport.zig` & `src/terminal/splash.zig` — `VtState` (`ghostty-vt`), `Viewport` with floating VM (`FloatingVmRect`, `translateVmMouse`, `drawFloatingVmFrame`), and `SplashRenderer` startup logo view.
+  - `src/terminal/manager.zig` — `Manager` agent/VM PTY lifecycle, `agentHasOutput`/`vmHasOutput`, `Spawner`/`HostTerminal`/`Hooks`, recreation helpers (`closeVmForRecreation`, `detachAndReapAgentForRecreation`, `relaunchAgentForRecreation`, `shutdownForExit`), and `buildRecreationAgentArgv`.
+  - `src/terminal/vt.zig`, `src/terminal/viewport.zig` & `src/terminal/splash.zig` — `VtState` (`ghostty-vt`), `Viewport` with floating VM (`FloatingVmRect`, `translateVmMouse`, `drawFloatingVmFrame`/`drawFloatingVmFrameWithSplash`), and `SplashRenderer` (`draw`/`drawVm`).
   - `src/terminal/shell_init.zig`, `src/terminal/cli.zig` & `src/terminal/upgrade.zig` — `bash`/`zsh`/`fish` wrappers (`TRM-CLI-002`), `perithek run`/`upgrade` (`TRM-CLI-001`, `TRM-CLI-003`), bare-agent `-a` hint, SGR mouse (`?1000h`/`?1006h`) in `TerminalSession`, `0o600` overlay YAML, `EnvStore`/`TemplatePicker`/`SessionRunner`/`Fetcher`/`PureHttpFetcher`, `SignalGuard`, `runFromInitWithHooks`, and `runCli`.
 - `tui` (`src/tui/mod.zig`, imports `vaxis`):
-  - `src/tui/tokens.zig`, `src/tui/focus.zig` & `src/tui/menu.zig` — 24-bit `Rgb` tokens, `FocusMachine` (`agent`/`vm`/`menu`/`dialog`), `MenuModel`, and `computeChromeLayout`.
+  - `src/tui/tokens.zig`, `src/tui/focus.zig` & `src/tui/menu.zig` — 24-bit `Rgb` tokens, `FocusMachine` (`agent`/`vm`/`menu`/`dialog`), `which-key`-style `MenuModel` (`init`/`deinit`, `Context`/`setContext`, `menuRows`, grapheme `Cell`), and `computeChromeLayout`.
   - `src/tui/router.zig` — bounded streaming `Router` (`TUI-IN-001`), `TerminalPort`/`OverlaySink` (incl. `hostHitTest` click-to-approvals dispatch), `encodeKey`/`matchChord`, and 64 KiB partial-sequence cap.
   - `src/tui/status_bar.zig`, `src/tui/toast.zig` & `src/tui/osc2.zig` — `StatusBarRenderer` (`ColSpan`/`Hitboxes`, `hitTestApprovalsOrUnread`, green `✓ 0` counters), bounded 3-card `ToastStack` (TTL, hitboxes), and lazy `Osc2Controller` (`TUI-OSC-001`).
   - `src/tui/session.zig` — live session loop, `ExitTail`, `resolveLocalSbxenvPath`, `DialogHost`, `DialogProvider` (`notice`/`tick`), `OverlayState` (`toast_stack`, `bar_renderer`, `hostHitTest`, `recreation_base_generation`), and `runner()`/`runnerWithProvider()`.
@@ -58,9 +58,9 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/folders/recreate.zig` — 6-step hot recreation state machine (`Step`, `Context`, `State`, `runOneStep`, `run`, `writeLocalMounts`, `FLD-REC-001`).
   - `src/folders/folders_dialog.zig` — `FoldersDialog` (`root`/`add_form`/`confirm_recreate`/`recreating`/`recovery_error`), `FoldersDialogRenderer`, and `SessionFoldersDialog` (`[f]`, `FLD-IN-001`).
 - `network` (`src/network/mod.zig`, imports `vaxis`):
-  - `src/network/approvals.zig` & `src/network/notifications.zig` — `ApprovalStore`/`ApprovalItem` (`NET-APR-001`) and deduplicating `NotificationFeed` (`NET-NTF-001`).
-  - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer`, `RuleScope`, `ruleBelongsToSandbox`/`ruleMatchesHost`/`isImplicitFallbackDeny`, outer-deny shadowing, and rule actions (`NET-POL-001`).
-  - `src/network/network_dialog.zig` — tabbed `NetworkDialog` (`connections`/`rules`/`approvals`, `success()` feedback), `NetworkDialogRenderer` (`BadgeMatch`), and `SessionDialogs` (`[a]`/`[n]`).
+  - `src/network/approvals.zig` & `src/network/notifications.zig` — `ApprovalStore`/`ApprovalItem` (`NET-APR-001`, multi-select checklist, `approveBatch`/`dismissBatch`/`BatchOutcome`, `success()` feedback) and deduplicating `NotificationFeed` (`NET-NTF-001`).
+  - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer` (`Key.space`), `RuleScope`, `ruleBelongsToSandbox`/`ruleMatchesHost`/`isImplicitFallbackDeny`, outer-deny shadowing, and rule actions (`NET-POL-001`).
+  - `src/network/network_dialog.zig` — tabbed `NetworkDialog` (`connections`/`rules`/`approvals`, `Key.space` multi-select host checklist, `success()` feedback), `NetworkDialogRenderer` (`BadgeMatch`), and `SessionDialogs` (`[a]`/`[n]`).
 - `secrets` (`src/secrets/mod.zig`, imports `vaxis`):
   - `src/secrets/manager.zig` — `Manager` sandbox-scoped static/command secret CRUD, refresh/command safety checks, and local `sbxenv.yaml` persistence (`CRT-MGT-001`).
   - `src/secrets/dialog.zig` — `SecretsDialog` (`root`/`add_form`/`confirm_delete`/`confirm_overwrite`, zeroing `AddForm`), `SecretsDialogRenderer`, and `SessionSecretsDialog` (`[s]`, `CRT-IN-001`).

@@ -810,11 +810,17 @@ test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals,
 
     var frame = try router.menu_model.render(allocator, 110);
     defer frame.deinit(allocator);
-    var row_buf: [160]u8 = undefined;
-    const approvals_row = std.mem.trimEnd(u8, frame.rowText(1, &row_buf), " ");
-    try expect(std.mem.indexOf(u8, approvals_row, "[a] Approvals & Notifs [apr:2 unread:2]") != null);
-    const network_row = std.mem.trimEnd(u8, frame.rowText(2, &row_buf), " ");
-    try expect(std.mem.indexOf(u8, network_row, "[n] Network [blocked:5]") != null);
+    var row_buf: [512]u8 = undefined;
+    const header_row = frame.rowText(0, &row_buf);
+    try expect(std.mem.indexOf(u8, header_row, "Perithek") != null);
+    try expect(std.mem.indexOf(u8, header_row, "---") == null);
+    const approvals_row = frame.rowText(2, &row_buf);
+    try expect(std.mem.indexOf(u8, approvals_row, "a  \u{2192}  Approvals & Notifs") != null);
+    try expect(std.mem.indexOf(u8, approvals_row, "2 apr") != null);
+    try expect(std.mem.indexOf(u8, approvals_row, "2 unread") != null);
+    const network_row = frame.rowText(3, &row_buf);
+    try expect(std.mem.indexOf(u8, network_row, "n  \u{2192}  Network Policy") != null);
+    try expect(std.mem.indexOf(u8, network_row, "5 blocked") != null);
 
     var status_row = try tui.status_bar.renderRow(allocator, &bar, 110);
     defer status_row.deinit(allocator);
