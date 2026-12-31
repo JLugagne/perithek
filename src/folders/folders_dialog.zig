@@ -1065,20 +1065,24 @@ pub const FoldersDialog = struct {
         switch (key) {
             .enter => try self.beginRecreation(host),
             .escape => self.cancelPendingConfirm(),
-            .up => if (self.selected > 0) {
-                self.selected -= 1;
+            .up => {
+                if (self.selected > 0) self.selected -= 1;
+                self.clearError();
             },
-            .down => if (self.selected + 1 < self.totalRows()) {
-                self.selected += 1;
+            .down => {
+                if (self.selected + 1 < self.totalRows()) self.selected += 1;
+                self.clearError();
             },
             .char => |ch| switch (ch) {
                 'y', 'Y' => try self.beginRecreation(host),
                 'n', 'N' => self.cancelPendingConfirm(),
-                'k' => if (self.selected > 0) {
-                    self.selected -= 1;
+                'k' => {
+                    if (self.selected > 0) self.selected -= 1;
+                    self.clearError();
                 },
-                'j' => if (self.selected + 1 < self.totalRows()) {
-                    self.selected += 1;
+                'j' => {
+                    if (self.selected + 1 < self.totalRows()) self.selected += 1;
+                    self.clearError();
                 },
                 // Stage additional local mount changes through the same
                 // confirmation modal before committing once.
@@ -2414,7 +2418,7 @@ test "FLD-REC-001.I1 Folders dialog displays primary/inherited/local mounts and 
 
     var renderer = FoldersDialogRenderer.init(allocator);
     defer renderer.deinit();
-    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 140, .x_pixel = 0, .y_pixel = 0 });
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 180, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(allocator);
     try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
     const text = try screenText(allocator, &screen);
@@ -3995,37 +3999,38 @@ test "FLD-REC-001.I4 cancel staged multi-folder confirmation via Esc and n clamp
     try dialog.refresh();
     try std.testing.expectEqual(@as(usize, 3), dialog.totalRows());
 
-    // Stage removal of dir-b and addition of dir-c, then move selection onto the new staged row.
-    dialog.selected = 2;
-    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
-    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
-    try std.testing.expectEqual(@as(usize, 1), dialog.pending_mounts.?.len);
-    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    // Stage addition of dir-c (growing totalRows 3 -> 4) and edit dir-a target (still RO), then move selection onto row 3 (OOB for original list).
     try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
     try dialog.handlePaste(dir_c, .host_user_key);
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
     try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
-    try std.testing.expectEqual(@as(usize, 2), dialog.pending_mounts.?.len);
+    try std.testing.expectEqual(@as(usize, 3), dialog.pending_mounts.?.len);
+    try std.testing.expectEqual(@as(usize, 4), dialog.totalRows());
+    dialog.selected = 1;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try dialog.handlePaste("/workspace/a", .host_user_key);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
     try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
-    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected);
     try dialog.handleKey(.escape, .host_user_key, &rig.host);
     try std.testing.expectEqual(Layer.root, dialog.layer);
     try std.testing.expect(dialog.pending_mounts == null);
-    try std.testing.expect(dialog.selected < dialog.totalRows());
+    try std.testing.expectEqual(@as(usize, 3), dialog.totalRows());
     try std.testing.expectEqual(@as(usize, 2), dialog.selected);
 
-    // Repeat staging through 'n' cancel.
-    dialog.selected = 2;
-    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    // Repeat net-addition staging and cancel with 'n' while selected == 3.
     try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
     try dialog.handlePaste(dir_c, .host_user_key);
     try dialog.handleKey(.enter, .host_user_key, &rig.host);
     try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
-    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected);
     try dialog.handleKey(.{ .char = 'n' }, .host_user_key, &rig.host);
     try std.testing.expectEqual(Layer.root, dialog.layer);
     try std.testing.expect(dialog.pending_mounts == null);
-    try std.testing.expect(dialog.selected < dialog.totalRows());
+    try std.testing.expectEqual(@as(usize, 3), dialog.totalRows());
     try std.testing.expectEqual(@as(usize, 2), dialog.selected);
 
     try std.testing.expectEqual(@as(usize, 0), rig.fake.environment_removals);
@@ -4140,7 +4145,7 @@ test "FLD-REC-001.I1 TUI-NAV-001.I7 confirm_recreate renders staged mounts, sele
     try dialog.refresh();
     var renderer = FoldersDialogRenderer.init(allocator);
     defer renderer.deinit();
-    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 180, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(allocator);
 
     dialog.selected = 2;
@@ -4198,7 +4203,7 @@ test "FLD-REC-001.I1 TUI-NAV-001.I7 FoldersDialog rendered scroll window advance
     try dialog.refresh();
     var renderer = FoldersDialogRenderer.init(allocator);
     defer renderer.deinit();
-    var screen = try vaxis.Screen.init(allocator, .{ .rows = 8, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 8, .cols = 180, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(allocator);
 
     try dialog.handleKey(.down, .host_user_key, &rig.host);
@@ -4228,6 +4233,31 @@ test "FLD-REC-001.I1 TUI-NAV-001.I7 FoldersDialog rendered scroll window advance
         defer allocator.free(back);
         try std.testing.expect(std.mem.indexOf(u8, back, "Workspace: .") != null);
         try std.testing.expect(std.mem.indexOf(u8, back, "mount-2") == null);
+    }
+
+    // Enter confirm_recreate and verify PageDown/PageUp advance the staged mount scroll window.
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    var confirm_screen = try vaxis.Screen.init(allocator, .{ .rows = 12, .cols = 180, .x_pixel = 0, .y_pixel = 0 });
+    defer confirm_screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&confirm_screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 3), dialog.visible_rows); // page size = 2
+    try dialog.handleKey(.page_down, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&confirm_screen), &dialog);
+    {
+        const after = try screenText(allocator, &confirm_screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "Workspace: .") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "mount-2") != null);
+    }
+    try dialog.handleKey(.page_up, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&confirm_screen), &dialog);
+    {
+        const back = try screenText(allocator, &confirm_screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "Workspace: .") != null);
     }
 }
 
