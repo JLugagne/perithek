@@ -14,3 +14,5 @@ terms:
     definition: The count of new blocked-connection events or diagnostic notifications that the host-user has not viewed yet.
   - term: toast card
     definition: A compact non-blocking notification box rendered in the bottom-right corner above the status bar without focus steal.
+  - term: color theme
+    definition: A named palette of foreground, background surface elevation, and border tokens applied across all perithek panels, status bar, menu, and modal dialogs.

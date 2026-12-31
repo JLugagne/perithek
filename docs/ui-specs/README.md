@@ -5,4 +5,5 @@ It is separate from `docs/specs/` (the normative `tropis` referential) so visual
 
 ## Documents
 - [layout-and-tokens.md](layout-and-tokens.md): alternate screen geometry (`W x (H - 1)`), status bar, narrow truncation, truecolor tokens, `OSC 2` title, `BEL`, and focus state machine.
-- [dialogs-and-flows.md](dialogs-and-flows.md): startup template picker, `Alt+H` host action menu, modal dialogs (`a`, `n`, `s`, `f`), secret command mode, folder `read only (:ro)` checkbox, destructive confirmation, and hot recreation.
+- [dialogs-and-flows.md](dialogs-and-flows.md): startup template picker, `Alt+H` host action menu, modal dialogs (`a`, `n`, `s`, `f`, `e`, `k`), secret command mode, folder `read only (:ro)` checkbox, destructive confirmation, and hot recreation.
+- [sbxenv-editor.md](sbxenv-editor.md): side-by-side WYSIWYG `sbxenv.yaml` + `.perithek.yaml` editor (left live YAML file preview, right structured form across 4 sections), declarative `.perithek.yaml` network policies, and `[k]` Skills store modal dialog.

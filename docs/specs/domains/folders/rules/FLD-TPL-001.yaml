@@ -2,9 +2,9 @@ id: FLD-TPL-001
 domain: folders
 title: Template discovery, startup selection dialog, and deep-merge override
 status: validated
-rev: 4
-validated_hash: a3066c1d
-glossary_hash: 2803bfa5
+rev: 5
+validated_hash: 36e0f73f
+glossary_hash: 4dfb00d1
 statement: |
   When perithek starts in a project directory with no local sbxenv file, perithek must display a startup template selection dialog.
   The dialog must support override mode (for templates directory files) and copy mode (for templates, ~/.sbxenv.yaml, or minimal blank).
@@ -12,6 +12,7 @@ terms:
   - local sbxenv file
   - sbxenv template
   - template header
+  - perithek sidecar file
   - atomic write
 invariants:
   - id: FLD-TPL-001.I1
@@ -19,15 +20,15 @@ invariants:
   - id: FLD-TPL-001.I2
     text: Discovery lists regular *.yaml and *.yml files (and symlinks to regular files) in the templates directory whose filenames pass FLD-TPL-001.I8. Results sort by name, followed by ~/.sbxenv.yaml (when present) and minimal blank.
   - id: FLD-TPL-001.I3
-    text: In the startup dialog, Up/Down or j/k moves selection, Tab toggles override or copy mode, a edits or cycles the agent name when the CLI omitted --agent and the highlighted source omits agent, Enter confirms, and Esc cancels.
+    text: In the startup dialog, Up/Down or j/k moves selection, Tab toggles override or copy mode, a edits or cycles the agent name when the CLI omitted --agent and the highlighted source omits agent, e opens the WYSIWYG sbxenv editor (FLD-EDT-001) pre-populated from the highlighted source, Enter confirms and launches directly, and Esc cancels.
   - id: FLD-TPL-001.I4
     text: Override mode applies only to an sbxenv template from the templates directory; ~/.sbxenv.yaml and minimal blank use standalone copy or creation mode.
   - id: FLD-TPL-001.I5
-    text: 'In override mode, perithek writes local sbxenv.yaml via an atomic write with "# perithek-template: <filename>", schemaVersion "1", resolved agent, and workspace ".". It sets name from --name or derived <agent>-<workdir_basename> (SBX-NAM-001), never from template name. It sets writableEnvFiles false and includes validated CLI additionalWorkspaces mappings (FLD-STR-001.I2).'
+    text: 'In override mode, perithek writes local sbxenv.yaml via an atomic write with schemaVersion "1", resolved agent, workspace ".", name from --name or derived <agent>-<workdir_basename> (SBX-NAM-001, never from template name), writableEnvFiles false, and validated CLI additionalWorkspaces mappings (FLD-STR-001.I2), and persists "template: <filename>" in the perithek sidecar file (.perithek.yaml) via an atomic write.'
   - id: FLD-TPL-001.I6
-    text: When a template header is present, every sbx env command receives "<templates_dir>/<filename>" followed by "./sbxenv.yaml" in order.
+    text: When a template link is present in ./.perithek.yaml (or in a legacy template header when ./.perithek.yaml omits template), every sbx env command receives "<templates_dir>/<filename>" followed by "./sbxenv.yaml" in order.
   - id: FLD-TPL-001.I7
-    text: In copy or blank mode, perithek writes standalone ./sbxenv.yaml atomically without a template header. It sets schemaVersion "1", resolved agent, workspace ".", and writableEnvFiles false, and sets name from --name or derived <agent>-<workdir_basename> (SBX-NAM-001). It merges validated CLI additionalWorkspaces mappings (FLD-STR-001.I2) and preserves other sections from the copied source.
+    text: In copy or blank mode, perithek writes standalone ./sbxenv.yaml atomically with no template link in ./.perithek.yaml and no template header. It sets schemaVersion "1", resolved agent, workspace ".", and writableEnvFiles false, and sets name from --name or derived <agent>-<workdir_basename> (SBX-NAM-001). It merges validated CLI additionalWorkspaces mappings (FLD-STR-001.I2) and preserves other sections from the copied source.
   - id: FLD-TPL-001.I8
     text: Every template header filename must be a bare filename with zero separators, zero ".." segments, zero control characters, and zero initial hyphen.
   - id: FLD-TPL-001.I9
@@ -36,7 +37,7 @@ scenarios:
   - id: FLD-TPL-001.S1
     given: Project directory /work/api has no local sbxenv file and the templates directory contains zig.yaml.
     when: The host-user starts perithek run --agent claude, selects zig.yaml in override mode, and presses Enter.
-    then: 'Perithek writes ./sbxenv.yaml with "# perithek-template: zig.yaml" atomically and runs sbx env run <templates_dir>/zig.yaml ./sbxenv.yaml.'
+    then: Perithek writes ./sbxenv.yaml and ./.perithek.yaml (with template "zig.yaml") atomically and runs sbx env run <templates_dir>/zig.yaml ./sbxenv.yaml.
   - id: FLD-TPL-001.S2
     given: Project directory /work/api has no local sbxenv file and ~/.sbxenv.yaml exists.
     when: The host-user starts perithek run, selects ~/.sbxenv.yaml (and sets an agent name if omitted), and presses Enter.

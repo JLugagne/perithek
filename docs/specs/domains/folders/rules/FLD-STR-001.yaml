@@ -2,9 +2,9 @@ id: FLD-STR-001
 domain: folders
 title: Local sbxenv file persistence with atomic host writes
 status: validated
-rev: 2
-validated_hash: d281651c
-glossary_hash: 71dddf01
+rev: 4
+validated_hash: 5de09ca8
+glossary_hash: 9d8feb3c
 statement: |
   Perithek must persist project sandbox settings (schemaVersion, name, agent, workspace, additionalWorkspaces, and command secret declarations) in the local sbxenv file.
   Every update must use an atomic write on the host, preserve unrelated user fields, and keep the file read-only inside the sandbox.
@@ -12,23 +12,26 @@ terms:
   - workspace mount
   - local sbxenv file
   - template header
+  - perithek sidecar file
   - atomic write
   - sandbox recreation
 invariants:
   - id: FLD-STR-001.I1
     text: By default, the local sbxenv file path is ./sbxenv.yaml in the project directory.
   - id: FLD-STR-001.I2
-    text: Perithek parses both mapping entries and string shorthand in additionalWorkspaces from present files or templates. Each local additional workspace mount serializes as a YAML mapping with required key "path", optional key "target", and optional boolean key "readOnly". Ground-truth sbxenv.yaml fixtures verify this format.
+    text: Perithek supports multiple workspace folders by parse of both mapping entries and string shorthand in additionalWorkspaces from present files or templates. Each local additional workspace mount serializes in order as a YAML mapping with required key "path", optional key "target", and optional boolean key "readOnly". Ground-truth sbxenv.yaml fixtures verify this format.
   - id: FLD-STR-001.I3
     text: Each command secret serializes under "secrets.<service>" with key "command" and optional key "refresh", and clears any mutually exclusive source key such as "ref". Static secret values never enter sbxenv.yaml.
   - id: FLD-STR-001.I4
     text: Every atomic write writes full YAML to a temporary file in the same directory, calls fsync, and renames it onto ./sbxenv.yaml.
   - id: FLD-STR-001.I5
-    text: Updates preserve any template header and any file-declared "name" (never overwritten by a temporary CLI --name override). Updates also preserve object-form "workspace" declarations (such as workspace.clone) and all other user sections (such as kits, env, ports, mcp, args, entrypoint, cmd, and sandboxOptions).
+    text: Updates preserve any legacy template header and any file-declared "name" (never overwritten by a temporary CLI --name override). Perithek-specific metadata (such as declarative network policies and new template links) persists in the perithek sidecar file (.perithek.yaml) rather than comment headers in sbxenv.yaml. Updates also preserve object-form "workspace" declarations (such as workspace.clone) and all other user sections (such as kits, env, ports, mcp, args, entrypoint, cmd, lifecycle, mounts, bindings, registries, and sandboxOptions).
   - id: FLD-STR-001.I6
     text: Perithek always keeps sandboxOptions.writableEnvFiles set to false so the sandbox agent cannot tamper with host configuration.
   - id: FLD-STR-001.I7
     text: Host mount paths pass SEC-INP-001.I5 validation and a realpath existence check on add, and the canonical realpath-resolved path also passes SEC-INP-001.I5 before persistence. Container target paths pass SEC-INP-001.I6 validation.
+  - id: FLD-STR-001.I8
+    text: Structured sbxenv.yaml serialization matches sbx v0.54.1 schema strictly. Ports serialize as YAML mappings ({ sandbox, host?, hostIP?, protocol? }), mcp.servers serializes as a YAML sequence ({ name, command?, args?, url? }), kits serialize as string or { source, args? } entries, and sandboxOptions accepts only valid keys (cpus, memory, skills, profile, pullPolicy, template, fuse, gpu, display, writableEnvFiles).
 scenarios:
   - id: FLD-STR-001.S1
     given: Project directory /work/repo has a local sbxenv file with workspace "." and a kits section.

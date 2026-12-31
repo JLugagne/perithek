@@ -2,8 +2,8 @@ id: NET-POL-001
 domain: network
 title: Network connection log and sandbox-scoped host policy management
 status: validated
-rev: 3
-validated_hash: 31a2c0a4
+rev: 4
+validated_hash: 274ac75d
 glossary_hash: 598bbe11
 statement: |
   The Network modal dialog must display the connection log from sbx policy log <sandbox> --json alongside each active sandbox network rule and open approval request.
@@ -28,7 +28,9 @@ invariants:
   - id: NET-POL-001.I7
     text: Entry into the Network dialog and every policy mutation refresh active rules via sbx policy ls <sandbox> --no-input --json alongside connection logs and approvals.
   - id: NET-POL-001.I8
-    text: In the Network dialog, Tab cycles tabs (Connections, Active Rules, Approvals), f cycles connection filters (All, Blocked, Allowed), and j/k or Up/Down selects rows. In Connections, Space toggles a checklist mark ([x] or [ ]) on the selected host and Shift+A toggles marks across all filtered connections. Key a allows the checked hosts (or the selected host when none are checked), b denies the checked hosts (or the selected host), and m opens manual allow or deny entry. When a batch allow or deny encounters a conflict, perithek prompts for confirmation for the conflicting host and never removes opposite rules without explicit confirmation. Key r confirms removal of a sandbox-scoped local network rule and refuses global, org, kit, or non-network rules. On confirmation, perithek validates rule_id (SEC-INP-001.I7) and runs sbx policy rm network --no-input --force --sandbox <sandbox> --id <rule_id>.
+    text: In the Network dialog, Tab cycles tabs (Connections, Active Rules, Approvals), f cycles connection filters (All, Blocked, Allowed), j/k or Up/Down selects rows, and PageUp/PageDown jumps by one visible page. In Connections, Space toggles a checklist mark ([x] or [ ]) on the selected host and Shift+A toggles marks across all filtered connections. Key a allows the checked hosts (or the selected host when none are checked), b denies the checked hosts (or the selected host), and m opens manual allow or deny entry. When a batch allow or deny encounters a conflict, perithek prompts for confirmation for the conflicting host and never removes opposite rules without explicit confirmation. Key r confirms removal of a sandbox-scoped local network rule and refuses global, org, kit, or non-network rules. On confirmation, perithek validates rule_id (SEC-INP-001.I7) and runs sbx policy rm network --no-input --force --sandbox <sandbox> --id <rule_id>.
+  - id: NET-POL-001.I9
+    text: In the Connections tab, when active policy allows a host, perithek renders the host URL and the [ALLOWED] badge in the theme success green color. When that allowed host also has historical blocked attempts in the connection log, perithek renders the historical blocked count in parentheses in the theme danger red color ("(blocked x<N>)") between the green host URL and the green [ALLOWED] badge. When active policy denies or blocks a host, perithek renders the host URL, block count, and [DENIED] badge in the theme danger red color.
 scenarios:
   - id: NET-POL-001.S1
     given: The Network dialog shows blocked host registry.npmjs.org in the connection log for sandbox claude-demo.
@@ -46,6 +48,10 @@ scenarios:
     given: The Network dialog Connections tab lists blocked hosts alpha.example.com, beta.example.com, and gamma.example.com for sandbox claude-demo.
     when: The host-user checks alpha.example.com and gamma.example.com with Space and presses a.
     then: Perithek invokes sbx policy allow network --no-input --sandbox claude-demo separately for alpha.example.com and gamma.example.com, clears the checklist marks, refreshes the policy view, and displays a batch summary.
+  - id: NET-POL-001.S5
+    given: Host api.github.com:443 has two historical blocked log entries and an active sandbox allow rule in sbx policy ls.
+    when: Perithek renders the Connections tab in the Network dialog.
+    then: Perithek renders "api.github.com:443" in green, "(blocked x2)" in red, and "[ALLOWED]" in green on the same row.
 errors:
   - id: NET-POL-001.E1
     when: The host-user enters a hostname with an initial hyphen or invalid characters.

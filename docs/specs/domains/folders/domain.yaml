@@ -1,9 +1,10 @@
 domain: folders
 prefix: FLD
 title: Workspace folders and hot sandbox recreation
-description: Host persistence of project sandbox configuration and workspace mounts in the local sbxenv.yaml file, destructive confirmation, and hot sandbox recreation with PTY replacement.
+description: Host persistence of project sandbox configuration, declarative policy headers, WYSIWYG sbxenv editor, workspace mounts, and hot sandbox recreation with PTY replacement.
 depends_on:
   - sandbox
   - terminal
   - config
   - security
+  - skills

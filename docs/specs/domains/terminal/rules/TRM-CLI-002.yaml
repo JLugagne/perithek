@@ -2,8 +2,8 @@ id: TRM-CLI-002
 domain: terminal
 title: Shell init wrappers and tab completion generation
 status: validated
-rev: 4
-validated_hash: b4faebe8
+rev: 5
+validated_hash: ac070693
 glossary_hash: 7e1ca714
 statement: |
   Perithek must provide the subcommands perithek init <shell> and perithek completion <shell> for bash, zsh, and fish.
@@ -21,7 +21,7 @@ invariants:
   - id: TRM-CLI-002.I3
     text: Perithek init <shell> supports the --no-wrappers flag to omit agent shell wrapper functions and emit tab completion only.
   - id: TRM-CLI-002.I4
-    text: Perithek completion <shell> emits shell tab completion for perithek subcommands, flags, and directory paths without agent shell wrapper functions.
+    text: Perithek completion <shell> emits shell tab completion for perithek subcommands (run, edit, init, completion, upgrade), flags, and directory or file paths without agent shell wrapper functions.
   - id: TRM-CLI-002.I5
     text: Both subcommands run without a TTY, invoke zero sbx commands, and never read local sbxenv.yaml. Completion and init --no-wrappers touch zero disk files; init with wrappers interpolates only strictly validated shell-safe agent identifiers from CFG-HST-001.I6 into static wrapper templates.
 scenarios:

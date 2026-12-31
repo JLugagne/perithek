@@ -1,0 +1,17 @@
+id: TRM-IN-004
+kind: cli
+operation: "perithek edit [path]"
+actor: host-user
+rules:
+  - TRM-CLI-004
+  - SEC-INP-001
+  - SEC-DSP-001
+  - SEC-AUT-001
+authorization:
+  - SEC-AUT-001
+errors:
+  - TRM-CLI-004.E1
+  - TRM-CLI-004.E2
+  - TRM-CLI-004.E3
+  - SEC-INP-001.E1
+  - SEC-DSP-001.E1

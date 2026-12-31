@@ -1,0 +1,62 @@
+id: SKL-MGT-001
+domain: skills
+title: Shared agent skills store management and modal dialog
+status: validated
+rev: 2
+validated_hash: 76c1f38a
+glossary_hash: b0506cb2
+statement: |
+  Perithek must provide an on-demand Skills modal dialog to inspect and manage the shared sbx skills store.
+  Every skill mutation must pass through SbxBackend with strict input validation and explicit host-user authorization.
+terms:
+  - agent skill
+  - skills store
+  - skills mode
+invariants:
+  - id: SKL-MGT-001.I1
+    text: Perithek lists installed skills via sbx skills ls --no-input --json and parses the JSON store path and skills string array (treating null skills as empty) against ground-truth fixtures.
+  - id: SKL-MGT-001.I2
+    text: The Skills dialog displays the active skills mode from merged sbxenv.yaml (off, readonly, or readwrite), the skills store path, and each installed agent skill in sorted order with a read-only SKILL.md metadata preview when readable.
+  - id: SKL-MGT-001.I3
+    text: In the Skills dialog, j/k or Up/Down selects a skill, a opens the Add from Git form (repository URL or GitHub owner/repo shorthand, optional comma-separated skill names, and overwrite checkbox), i previews and imports local agent skills, u updates the selected skill (U updates all repository skills), d prompts deletion of the selected skill, and r refreshes the list.
+  - id: SKL-MGT-001.I4
+    text: Skill add executes sbx skills add --no-input [--force] [--skill <name>...] <repository>. Skill import previews via sbx skills import --no-input --dry-run before explicit confirmation and executes sbx skills import --no-input [--force]. Skill update executes sbx skills update --no-input [<skill>]. Skill removal requires explicit confirmation and executes sbx skills rm --no-input --force <skill>.
+  - id: SKL-MGT-001.I5
+    text: Every skill name must be 1 to 64 printable ASCII bytes with zero initial hyphen, zero whitespace, zero path separators, zero ".." segments, and zero control characters. Every repository reference must be a non-empty HTTPS Git URL, SSH Git URL, or GitHub owner/repo shorthand with zero initial hyphen, zero whitespace, and zero control characters.
+  - id: SKL-MGT-001.I6
+    text: Network-bound skill actions (add, import, update, and rm) execute asynchronously with a non-blocking loader inside a live session so active PTYs stay responsive.
+  - id: SKL-MGT-001.I7
+    text: Perithek rejects every skill mutation from a non-host origin (SEC-AUT-001) and sanitizes all store paths, skill names, SKILL.md preview text, and sbx diagnostics (SEC-DSP-001).
+  - id: SKL-MGT-001.I8
+    text: The Skills dialog displays a notice when a skill add or import completes while a sandbox is active, because sbx links new store entries into a sandbox on its next start.
+scenarios:
+  - id: SKL-MGT-001.S1
+    given: The host-user opens the Skills dialog from Alt+H (k) or from the WYSIWYG sbxenv editor.
+    when: SbxBackend returns store "/home/user/.local/state/sandboxes/sandboxes/agent-skills" and skills ["frontend-design", "pdf"].
+    then: Perithek displays the store path, both skills in sorted order, and the active sandboxOptions.skills mode.
+  - id: SKL-MGT-001.S2
+    given: The host-user opens the Add form in the Skills dialog, enters "anthropics/skills" and skill filter "pdf", and presses Enter.
+    when: Validation succeeds and SbxBackend executes sbx skills add --no-input --skill pdf anthropics/skills.
+    then: Perithek refreshes the skills list, shows a green success banner, and notes that new skills link into active sandboxes on next start.
+  - id: SKL-MGT-001.S3
+    given: The host-user selects "pdf" in the Skills dialog and presses d, then confirms with y.
+    when: SbxBackend executes sbx skills rm --no-input --force pdf.
+    then: Perithek removes "pdf" from the list and shows a sanitized success message.
+errors:
+  - id: SKL-MGT-001.E1
+    when: The host-user submits an invalid repository reference, an invalid skill name, or an argument with an initial hyphen.
+    response: Perithek rejects the input inline with a sanitized validation error and performs zero backend calls.
+  - id: SKL-MGT-001.E2
+    when: Any sbx skills command fails, times out, or returns malformed JSON.
+    response: Perithek displays a sanitized inline error in the Skills dialog and preserves the last valid skills list without a crash or leak.
+links:
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: relates_to
+    target: TUI-NAV-001

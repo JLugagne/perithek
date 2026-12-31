@@ -7,7 +7,9 @@ terms:
   - term: sbxenv template
     definition: A reusable YAML file inside the configured templates directory that supplies shared sandbox defaults for a project.
   - term: template header
-    definition: 'The YAML comment line "# perithek-template: <filename>" at the top of a local sbxenv file that links it to one sbxenv template for multi-file deep-merge.'
+    definition: 'The legacy YAML comment line "# perithek-template: <filename>" at the top of a local sbxenv file, supported for backward-compatible reads alongside the template field in the perithek sidecar file.'
+  - term: perithek sidecar file
+    definition: The project-local .perithek.yaml file next to sbxenv.yaml on the host that stores perithek-specific project settings such as template inheritance and declarative network allow and deny policies.
   - term: atomic write
     definition: A file update that writes to a temporary file in the same directory, calls fsync, and renames it onto the target path.
   - term: sandbox recreation

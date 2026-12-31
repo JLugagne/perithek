@@ -8,9 +8,9 @@ Displayed only when no `./sbxenv.yaml` exists in the project directory at launch
   - `Minimal blank` (standalone creation only).
 - **Right pane**: read-only YAML preview of the highlighted item.
 - **Modes**:
-  - **Override (inherit — default for templates directory files)**: writes `./sbxenv.yaml` atomically with `# perithek-template: <filename>`, `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`, never from template `name`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`; passes `<templates_dir>/<filename> ./sbxenv.yaml` to every `sbx env` command (native deep-merge, skips `~/.sbxenv.yaml`).
-  - **Copy (standalone)**: copies the template (or `~/.sbxenv.yaml`) into `./sbxenv.yaml` with `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`, omitting `# perithek-template:`.
-- **Keys**: `Up`/`Down` or `j`/`k` navigate, `Tab` toggles override/copy (when applicable), `a` edits or cycles the agent name (any valid identifier such as `claude`, `opencode`, `vibe`, `pi`) when `perithek run` omitted `-a`/`--agent` and the highlighted source omits `agent:`, `Enter` writes `./sbxenv.yaml` and launches, `Esc` exits cleanly with code `0` and zero disk writes.
+  - **Override (inherit — default for templates directory files)**: writes clean `./sbxenv.yaml` atomically (`schemaVersion: "1"`, `name` from `--name` or derived `<agent>-<workdir_basename>`, `agent`, `workspace: .`, `sandboxOptions.writableEnvFiles: false`) and stores `template: "<filename>"` in `./.perithek.yaml` (while keeping read-only compatibility for legacy `# perithek-template:` headers); passes `<templates_dir>/<filename> ./sbxenv.yaml` to every `sbx env` command (native deep-merge, skips `~/.sbxenv.yaml`).
+  - **Copy (standalone)**: copies the template (or `~/.sbxenv.yaml`) directly into `./sbxenv.yaml` with `schemaVersion: "1"`, `name` (from `--name` or derived `<agent>-<workdir_basename>`), `agent`, `workspace: .`, and `sandboxOptions.writableEnvFiles: false`, omitting `template` from `./.perithek.yaml`.
+- **Keys**: `Up`/`Down` or `j`/`k` navigate, `Tab` toggles override/copy (when applicable), `a` edits or cycles the agent name (any valid identifier such as `claude`, `opencode`, `vibe`, `pi`) when `perithek run` omitted `-a`/`--agent` and the highlighted source omits `agent:`, `e` opens the highlighted template in the WYSIWYG `sbxenv.yaml` editor (`sbxenv-editor.md`) before launch, `Enter` writes `./sbxenv.yaml` and launches, `Esc` exits cleanly with code `0` and zero disk writes.
 
 ## 1. Host Action Menu (`TUI-NAV-001`)
 Compact bottom dock above the status bar opened by the configured `host shortcut` (default `Alt+H`):
@@ -18,7 +18,12 @@ Compact bottom dock above the status bar opened by the configured `host shortcut
 - `[n] Network` (blocked host count badge)
 - `[s] Secrets` (sandbox secret count badge)
 - `[f] Folders (sbxenv.yaml)` (workspace mount count badge)
+- `[e] Edit sbxenv.yaml` (opens side-by-side WYSIWYG editor; see `sbxenv-editor.md`)
+- `[k] Skills Store` (installed skills count badge; see `sbxenv-editor.md`)
+- `[t] Theme` (active color theme badge, live preview & atomic save; `TUI-THM-001`)
 - `[Esc] Close`
+
+**Universal fast scrolling (`TUI-NAV-001.I7`)**: every scrollable modal dialog (`a`, `n`, `s`, `f`, `e`, `k`, `t`, and Startup Template Picker) handles `PageUp` and `PageDown` to jump selection and scroll offset by one visible page (`max(1, visible_rows - 1)`).
 
 ## 2. Notifications and Approvals Dialog (`a`, `NET-NTF-001`, `NET-APR-001`)
 - `Tab` switches focus between the pinned approvals list (top) and the notification feed (bottom).
@@ -30,7 +35,10 @@ Compact bottom dock above the status bar opened by the configured `host shortcut
 
 ## 3. Network Dialog (`n`, `NET-POL-001`)
 - Tabbed rounded-border modal displaying `Connections` (`sbx policy log <sandbox> --no-input --json` with live `[ALLOWED]`/`[DENIED]` badges and multi-select `[x]`/`[ ]` checklist markers), `Active Rules` (`sbx policy ls <sandbox> --no-input --json`, labeled by scope `sandbox` / `global` / `org` / `kit` with a warning if a `global`, `org`, or `kit` deny rule shadows a sandbox allow), and `Approvals` (open approval requests with multi-select `[x]`/`[ ]` checklist markers).
-- **Keys**: `Tab` cycles tabs (`Connections` / `Active Rules` / `Approvals`), `f` cycles connection filters (`All` / `Blocked` / `Allowed`), `j`/`k` or `Up`/`Down` select rows. In `Connections`, `Space` toggles `[x]`/`[ ]` on the selected host, `Shift+A` (`A`) toggles all filtered connections, `a` allows all checked hosts (or selected host, one validated `sbx policy allow` call per host), `b` denies all checked hosts (or selected host), and `m` opens manual host allow/deny entry. In `Active Rules`, `r` prompts to confirm removal of a selected sandbox-scoped local network rule (refusing removal of `global`/`org`/`kit` or non-network rules). In `Approvals`, `Space` toggles `[x]`/`[ ]`, `Shift+A` (`A`) toggles all, `Left`/`Right` cycle offered grant options, `y`/`Enter` approves checked (or selected), and `x` dismisses checked (or selected) (`NET-APR-001`).
+- **Connections row coloring (`NET-POL-001.I9`)**:
+  - When live policy **allows** a host: render the **host URL in green** and **`[ALLOWED]` in green**; if the host had historical blocked attempts, render **`(blocked x<N>)` in red parentheses** between the green host URL and green `[ALLOWED]` badge (e.g. `[ ] api.github.com:443 (blocked x2) [ALLOWED]`).
+  - When live policy **denies/blocks** a host: render host URL, block count, and `[DENIED]` in red.
+- **Keys**: `Tab` cycles tabs (`Connections` / `Active Rules` / `Approvals`), `f` cycles connection filters (`All` / `Blocked` / `Allowed`), `j`/`k` or `Up`/`Down` select rows, `PageUp`/`PageDown` jumps one visible page. In `Connections`, `Space` toggles `[x]`/`[ ]` on the selected host, `Shift+A` (`A`) toggles all filtered connections, `a` allows all checked hosts (or selected host, one validated `sbx policy allow` call per host), `b` denies all checked hosts (or selected host), and `m` opens manual host allow/deny entry. In `Active Rules`, `r` prompts to confirm removal of a selected sandbox-scoped local network rule (refusing removal of `global`/`org`/`kit` or non-network rules). In `Approvals`, `Space` toggles `[x]`/`[ ]`, `Shift+A` (`A`) toggles all, `Left`/`Right` cycle offered grant options, `y`/`Enter` approves checked (or selected), and `x` dismisses checked (or selected) (`NET-APR-001`).
 - Actions (strictly `--sandbox <sandbox>`, zero automatic grants):
   - Allow host: `sbx policy allow network --no-input --sandbox <sandbox> <host>`.
   - Deny host: `sbx policy deny network --no-input --sandbox <sandbox> <host>`.
@@ -47,8 +55,8 @@ Compact bottom dock above the status bar opened by the configured `host shortcut
 - **Delete**: requires explicit confirmation, runs `sbx secret rm --no-input <service> --sandbox <sandbox> --force`, removes any related entry from `./sbxenv.yaml`, and warns if an inherited template still declares that secret.
 
 ## 5. Folders Dialog and Hot Recreation (`f`, `FLD-STR-001`, `FLD-REC-001`)
-- Displays `workspace` (primary, non-removable and non-toggleable; supports both string and object form such as `workspace.clone`) and `additionalWorkspaces` (parses both mapping form and string shorthand; serializes local entries as YAML mappings `{ path, target?, readOnly? }`; inherited template mounts display as inherited and cannot be removed or toggled from local `./sbxenv.yaml` alone) with `RW` / `RO (:ro)` badges.
-- **Keys**: `j`/`k` or `Up`/`Down` select mount rows, `a` opens the Add form (`Tab` switches fields, `Space` toggles `:ro`, `Enter` submits, `Esc` cancels), `r` toggles `RO`/`RW` on the selected extra local mount, `d` removes the selected extra local mount. Rejects duplicate mounts, primary/inherited mutations, and writable (`RW`) mounts enclosing a declared command secret executable (`FLD-REC-001.E1`).
+- Supports **multiple workspace folders**: displays `workspace` (primary, non-removable and non-toggleable; supports both string and object form such as `workspace.clone`) and unlimited `additionalWorkspaces` (parses both mapping form and string shorthand; serializes local entries in order as YAML mappings `{ path, target?, readOnly? }`; inherited template mounts display as inherited and cannot be removed, edited, or toggled from local `./sbxenv.yaml` alone) with `RW` / `RO (:ro)` badges.
+- **Keys**: `j`/`k`, `Up`/`Down`, and `PageUp`/`PageDown` navigate mount rows, `a` opens the Add form (`Tab` switches fields, `Space` toggles `:ro`, `Enter` submits, `Esc` cancels), `e` edits the selected local extra mount (path, target, `:ro`) in place, `r` toggles `RO`/`RW` on the selected extra local mount, `d` removes the selected extra local mount. Multiple staged local folder changes can commit through a single recreation confirmation. Rejects duplicate mounts, primary/inherited mutations, and writable (`RW`) mounts enclosing a declared command secret executable (`FLD-REC-001.E1`).
 - **Add form**:
   - `Host path` input (validated via `SEC-INP-001.I5` + `realpath` check; persists canonical `realpath`).
   - **`read only (:ro)` checkbox** (checked by default; no dropdown).

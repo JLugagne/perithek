@@ -1,0 +1,8 @@
+domain: skills
+prefix: SKL
+title: Shared agent skills store management
+description: On-demand modal dialog and backend operations to list, add, import, update, and remove shared agent skills managed by sbx skills.
+depends_on:
+  - sandbox
+  - security
+  - tui

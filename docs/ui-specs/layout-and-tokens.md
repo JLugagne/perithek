@@ -46,10 +46,12 @@ For a host terminal of width `W` and height `H` (`H >= 2`, `TRM-RND-001`):
 ## 3. Status Bar Anatomy (Row `H - 1`, `TUI-BAR-001`)
 
 ### Standard Width (`W >= 80`)
-Shortcut hints display the configured `host shortcut` and `guest shortcut` dynamically (defaults `Alt+H` and `Alt+G`). When `sandboxd` is unreachable (`SBX-EVT-001.E2`), an `OFFLINE` badge renders in `#f87171` before the approval/unread counters.
+Shortcut hints display the configured `host shortcut` and `guest shortcut` dynamically (defaults `Alt+H` and `Alt+G`). When `sandboxd` is unreachable (`SBX-EVT-001.E2`), an `OFFLINE` badge renders in danger red before the approval/unread counters.
+When terminal width allows and a live VM telemetry sample is available (`TUI-BAR-001.I6`), perithek displays compact VM CPU & memory usage (`CPU 18% · MEM 1.2/8.0G`, tinted warning at >= 80% and danger at >= 95%); if the terminal is not wide enough, CPU/MEM hides automatically without crowding counters or wrapping:
 ```text
-[ AGENT ] claude-perithek │ claude │ tpl:zig.yaml        ▲ 2 apr │ ✕ 5 unread │ Alt+H menu · Alt+G vm
+[ AGENT ] claude-perithek │ claude │ tpl:zig.yaml   CPU 18% · MEM 1.2/8.0G │ ▲ 2 apr │ ✕ 5 unread │ Alt+H menu · Alt+G vm
 ```
+Responsive drop order as width shrinks: (1) shortcut hints, (2) VM CPU/MEM metrics, (3) template label, (4) agent name, (5) sandbox name ellipsis truncation — always preserving focus badge, `OFFLINE` indicator, and approval/unread counters.
 In `VM` focus mode (when `open_approvals == 0` / `unread_count == 0`, zero counters render in `#4ade80` with `✓` instead of red `✕` / amber `▲`):
 ```text
 [  VM   ] claude-perithek │ claude │ tpl:zig.yaml        ✓ 0 apr │ ✓ 0 unread │ Alt+H menu · Alt+G agent
@@ -61,18 +63,41 @@ Priority order (`TUI-BAR-001.E1`): keep focus badge, offline indicator (`OFFLINE
 [ AGENT ] claude-peri…                                                 ▲ 2 apr │ ✕ 5
 ```
 
-## 4. Truecolor Palette Tokens (24-bit RGB)
+## 4. Color Themes, System Light/Dark Mode & Panel Elevation (`TUI-THM-001`)
 
-| Element | Foreground / Accent | Background | Usage |
+Perithek renders every panel through an active `Theme` palette (`src/tui/tokens.zig`) rather than fixed dark-only RGB constants.
+- **Default (`"theme": "auto"` in `config.json`)**: follows the host terminal / system light or dark appearance via terminal **Mode 2031** (`libvaxis` `color_scheme` event), **OSC 11** background luminance query, or `COLORFGBG` fallback (defaulting deterministically to `"dark"` if none reply). Live OS light↔dark switches update the palette immediately.
+- **Built-in presets**: `"auto"`, `"dark"`, `"light"`, `"catppuccin-mocha"`, `"catppuccin-latte"`, `"tokyo-night"`, `"gruvbox-dark"`, `"gruvbox-light"`, `"nord"`, `"high-contrast-dark"`, `"high-contrast-light"`.
+- **Distinct Surface Elevation & Panel Borders** (prevents panels from blending into each other):
+  - `surface_base`: floating VM backdrop / lowest layer
+  - `surface_panel`: modal dialog interior (distinct luminance step from `surface_base` and `surface_bar`)
+  - `surface_elevated`: host action menu dock & toast cards (distinct luminance step above `surface_panel`)
+  - `surface_bar`: status bar row `H - 1`
+  - `surface_selection`: active highlighted list row (clearly visible selection bar across full row width)
+  - High-contrast distinct borders: `border_vm` (purple/violet), `border_menu` (amber/gold), `border_dialog` (cyan/teal), `border_danger` (red), `border_subtle` (clearly visible divider inside split views & tabs).
+- **Interactive `[t]` Theme Picker (`Alt+H -> t`)**: live-previews themes as the host-user navigates (`j`/`k`/`Up`/`Down`/`PageUp`/`PageDown`), persists `"theme"` atomically to `config.json` on `Enter`, and reverts on `Esc` with zero disk writes.
+
+### Reference Dark & Light Base Palettes
+
+| Semantic Token | Built-in `dark` | Built-in `light` | Usage |
 |---|---|---|---|
-| `AGENT` badge | `#08121f` (bold) | `#38bdf8` | Active focus on agent PTY (`sbx env run`) |
-| `VM` badge | `#19082b` (bold) | `#c084fc` | Active focus on lazy VM console PTY (`sbx env exec -it`) |
-| `MENU` badge / border | `#1f1603` / `#facc15` | `#facc15` / `#191d2b` | Compact bottom host action menu |
-| `DIALOG` badge / border | `#062127` / `#22d3ee` | `#22d3ee` / `#151925` | Standard modal dialogs (`a`, `n`, `s`, `f`) |
-| Approvals / warning | `#fbbf24` | `rgba(251, 191, 36, 0.16)` | Open approvals counter, pinned cards, `BEL` indicator |
-| Blocked / destructive / offline | `#f87171` | `rgba(248, 113, 113, 0.20)` | Unread counter, blocked rows, offline indicator, destructive confirmation |
-| Success / allowed / RW | `#4ade80` | `rgba(74, 222, 128, 0.18)` | Allowed hosts, persisted command secrets, confirmations |
-| Bar base / secondary | `#e4e8f5` / `#8892b0` | `#1a1f2e` | Status segments and metadata |
+| `surface_base` | `#0f1320` | `#eef2f6` | Floating VM interior backdrop |
+| `surface_panel` | `#182033` | `#ffffff` | Modal dialogs (`a`, `n`, `s`, `f`, `e`, `k`, `t`) |
+| `surface_elevated` | `#222c44` | `#e2e8f0` | Host action menu dock & toast cards |
+| `surface_bar` | `#111827` | `#cbd5e1` | Bottom status bar (row `H - 1`) |
+| `surface_selection` | `#2b3b5e` | `#dbeafe` | Active highlighted row background |
+| `border_vm` | `#c084fc` | `#7c3aed` | Floating VM panel border |
+| `border_menu` | `#facc15` | `#b45309` | Host action menu border & title |
+| `border_dialog` | `#38bdf8` | `#0284c7` | Standard modal dialog border |
+| `border_subtle` | `#475569` | `#94a3b8` | Inner split dividers & inactive tabs |
+| `text_primary` / `text_secondary` | `#f1f5f9` / `#94a3b8` | `#0f172a` / `#475569` | Primary labels & metadata |
+| `success` / `success_bg` | `#4ade80` / `#14532d` | `#15803d` / `#dcfce7` | Allowed hosts, RW badges, confirmations |
+| `danger` / `danger_bg` | `#f87171` / `#4c1d24` | `#b91c1c` / `#fee2e2` | Blocked hosts, `(blocked xN)`, destructive confirms |
+| `warning` / `warning_bg` | `#fbbf24` / `#453214` | `#b45309` / `#fef3c7` | Open approvals, dirty markers, cautions |
+| `AGENT` badge (`fg` / `bg`) | `#08121f` / `#38bdf8` | `#ffffff` / `#0284c7` | Active focus on agent PTY |
+| `VM` badge (`fg` / `bg`) | `#19082b` / `#c084fc` | `#ffffff` / `#7c3aed` | Active focus on lazy VM console PTY |
+| `MENU` badge (`fg` / `bg`) | `#1f1603` / `#facc15` | `#ffffff` / `#b45309` | Active focus on host action menu |
+| `DIALOG` badge (`fg` / `bg`) | `#062127` / `#22d3ee` | `#ffffff` / `#0e7490` | Active focus on modal dialogs |
 
 ## 5. Window Title (`OSC 2`) and Optional `BEL` (`TUI-OSC-001`)
 - **Total count**: `total = open_approvals + unread_count`.

@@ -1,0 +1,85 @@
+id: FLD-EDT-001
+domain: folders
+title: Side-by-side WYSIWYG sbxenv editor
+status: validated
+rev: 2
+validated_hash: 4a95fb7d
+glossary_hash: 111d0ae8
+statement: |
+  Perithek must provide an interactive side-by-side WYSIWYG TUI editor for local sbxenv.yaml and the perithek sidecar file (.perithek.yaml).
+  The editor must load existing files or initialize from a template when absent, display the live generated YAML preview on the left pane and structured section controls on the right pane, and persist valid atomic updates.
+terms:
+  - local sbxenv file
+  - sbxenv template
+  - template header
+  - perithek sidecar file
+  - workspace mount
+  - atomic write
+  - sandbox recreation
+  - recreation confirmation
+invariants:
+  - id: FLD-EDT-001.I1
+    text: When the target sbxenv file exists, the editor loads its structured YAML fields, each workspace mount, any perithek sidecar file (.perithek.yaml), and any legacy template header directly. When the target sbxenv file is absent, the editor starts in template initialization mode (templates directory in override or copy mode, ~/.sbxenv.yaml in copy mode, or minimal blank) and populates the editor state from the selected source.
+  - id: FLD-EDT-001.I2
+    text: 'The editor renders a side-by-side split layout on terminals with at least 80 columns: the left pane displays the live generated YAML file preview styled as an opened file buffer (filename header, template badge, dirty marker, line numbers, and a clean toggle or section for ./.perithek.yaml when non-empty) that updates on every field change, and the right pane displays the structured WYSIWYG section form. Narrow terminals (< 80 columns) allow Ctrl+P toggle between form and YAML preview.'
+  - id: FLD-EDT-001.I3
+    text: 'The WYSIWYG form organizes fields into four sections selectable by Tab/Shift+Tab or keys 1 to 4 (with PageUp/PageDown fast scrolling in lists and the YAML preview): (1) Identity and Workspaces (name, agent, template override/copy mode stored in ./.perithek.yaml, workspace path and clone toggle, and multiple additionalWorkspaces folders with add, in-place edit of host path/target/:ro, RO/RW toggle, and remove), (2) Resources and Options (sandboxOptions cpus, memory, skills mode off/readonly/readwrite with k shortcut to Skills dialog, profile, pullPolicy, template image, fuse toggle, and locked read-only writableEnvFiles: false), (3) Network Policies (sandboxOptions.profile, declarative ./.perithek.yaml allow/deny host list, and live rule import), and (4) Environment and Runtime (env key-value pairs, ports mappings, kits, command/ref secrets, and mcp.servers entries).'
+  - id: FLD-EDT-001.I4
+    text: Every field mutation validates inputs before it commits to the draft model (SBX-NAM-001 for name, SEC-INP-001 for agent, paths, hosts, service names, and env keys, positive integer or 0 for cpus, binary memory syntax for memory, valid port range 1 to 65535 and tcp/udp for ports, and CRT-MGT-001 executable containment checks for command secrets and writable mounts).
+  - id: FLD-EDT-001.I5
+    text: The editor always locks sandboxOptions.writableEnvFiles to false, keeps ./sbxenv.yaml free of perithek comment headers, never writes static secret values into YAML, displays a host-execution security notice for command secrets and command-backed MCP servers, and preserves all untouched YAML sections (such as lifecycle, args, entrypoint, cmd, mounts, bindings, registries, gpu, and display) byte-safely on save.
+  - id: FLD-EDT-001.I6
+    text: When a project links an sbxenv template via ./.perithek.yaml (or a legacy template header), the editor displays inherited template values as read-only reference badges beside local overrides and allows switch between override mode and standalone copy mode.
+  - id: FLD-EDT-001.I7
+    text: Save (Ctrl+S) writes ./sbxenv.yaml and ./.perithek.yaml via an atomic write (tmp, fsync, and rename). If edits exist when the host-user presses Esc, perithek prompts to save, discard, or cancel so unsaved work is never lost silently.
+  - id: FLD-EDT-001.I8
+    text: When the host-user opens the editor inside a live session from Alt+H (e) and saves changes to sandbox-creation fields (name, agent, template link, workspace, additionalWorkspaces, sandboxOptions, env, ports, kits, secrets, or mcp), perithek opens the recreation confirmation modal and executes hot sandbox recreation (FLD-REC-001). When only ./.perithek.yaml policies change, perithek saves ./.perithek.yaml atomically and offers live policy sync (FLD-POL-001.I6) without sandbox recreation.
+  - id: FLD-EDT-001.I9
+    text: Perithek enforces explicit host-user origin authorization (SEC-AUT-001) on every key event and sanitizes all loaded file content, template previews, profile names, and error messages (SEC-DSP-001).
+scenarios:
+  - id: FLD-EDT-001.S1
+    given: Project directory /work/app has no local sbxenv file and the templates directory contains go.yaml.
+    when: The host-user opens the WYSIWYG editor, picks go.yaml in copy mode, sets name to "api-dev", sets sandboxOptions.skills to "readonly", adds allow policy "proxy.golang.org", and presses Ctrl+S.
+    then: The left pane shows live YAML previews as each field changes, and Ctrl+S writes a clean standalone ./sbxenv.yaml (writableEnvFiles false) and ./.perithek.yaml (policies.allow ["proxy.golang.org"]) atomically.
+  - id: FLD-EDT-001.S2
+    given: Project directory /work/app already has ./sbxenv.yaml with a lifecycle section and kits ["go"].
+    when: The host-user opens the WYSIWYG editor, changes sandboxOptions.memory to "8g", adds port sandbox 8080 host 8080 protocol tcp, and presses Ctrl+S.
+    then: Perithek loads the file directly without the template picker, updates memory and ports atomically in ./sbxenv.yaml, and preserves the lifecycle and kits sections intact.
+  - id: FLD-EDT-001.S3
+    given: A live session is active and the host-user opens the WYSIWYG editor via Alt+H then e.
+    when: The host-user adds an environment variable FOO=bar and saves with Ctrl+S, then confirms recreation.
+    then: Perithek runs the destructive confirmation and 6-step hot recreation sequence (FLD-REC-001) and returns focus to AGENT.
+  - id: FLD-EDT-001.S4
+    given: A live session is active and the host-user opens the WYSIWYG editor via Alt+H then e.
+    when: The host-user adds only allow policy "api.openai.com" and saves with Ctrl+S.
+    then: Perithek writes ./.perithek.yaml atomically, leaves ./sbxenv.yaml unchanged, and prompts to apply the new sandbox policy live without sandbox recreation.
+errors:
+  - id: FLD-EDT-001.E1
+    when: The host-user enters an invalid field value (such as invalid sandbox name, bad memory unit, port outside 1..65535, invalid host, or writable mount over a command secret executable).
+    response: Perithek highlights the field with a sanitized inline validation error and blocks save until the error is fixed or reverted.
+  - id: FLD-EDT-001.E2
+    when: Existing ./sbxenv.yaml or ./.perithek.yaml contains malformed YAML or the atomic save fails on disk.
+    response: Perithek displays a sanitized diagnostic error, leaves existing files intact, and writes zero partial files.
+links:
+  - type: depends_on
+    target: FLD-STR-001
+  - type: depends_on
+    target: FLD-TPL-001
+  - type: depends_on
+    target: FLD-POL-001
+  - type: depends_on
+    target: FLD-REC-001
+  - type: depends_on
+    target: SKL-MGT-001
+  - type: depends_on
+    target: SBX-NAM-001
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: relates_to
+    target: TRM-CLI-004

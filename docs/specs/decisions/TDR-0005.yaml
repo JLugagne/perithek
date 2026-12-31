@@ -1,0 +1,42 @@
+id: TDR-0005
+kind: tdr
+title: WYSIWYG sbxenv editor, .perithek.yaml sidecar config, themes, and sbx skills store
+status: proposed
+date: "2026-12-31"
+rev: 1
+context: |
+  Project configuration in local sbxenv.yaml covers identity, workspaces, resource limits, skills mode, governance profile, environment variables, ports, kits, command secrets, and MCP servers.
+  Docker sbx v0.54.1 strictly rejects unknown YAML keys in sbxenv.yaml, and storing perithek-specific metadata (such as declarative network policies and template links) in YAML comment headers bloats sbxenv.yaml.
+  Host-users also need interactive management of the shared sbx skills store, clear panel separation with light/dark themes, and fast page scrolling across dialogs.
+decision: |
+  Store all perithek-specific project settings in a dedicated sidecar file ./.perithek.yaml next to ./sbxenv.yaml (schemaVersion "1", optional template filename, and declarative policies.allow / policies.deny host lists), written atomically on the host.
+  Keep ./sbxenv.yaml clean and strictly valid for sbx env plan and sbx env run while retaining read-only backward compatibility for legacy "# perithek-template:" headers in existing sbxenv.yaml files.
+  Provide a native libvaxis side-by-side WYSIWYG editor for ./sbxenv.yaml and ./.perithek.yaml accessible from perithek edit [path], from the startup template dialog, and from the Alt+H host action menu ([e]).
+  Display the live generated YAML file preview on the left pane (showing sbxenv.yaml and ./.perithek.yaml with filename headers, line numbers, and dirty indicator) and the structured section editor on the right pane.
+  Apply declared .perithek.yaml policies via explicit sbx policy allow/deny network --no-input --sandbox <name> <host> calls on sandbox creation or host-user confirmation.
+  Add a dedicated skills domain module (src/skills/, below folders in the compile-time DAG) to manage the shared sbx skills store (ls, add, import, update, rm) through SbxBackend and expose the [k] Skills modal dialog both from Alt+H and from the WYSIWYG editor.
+  Replace hardcoded dark-only RGB constants with a full Theme palette system supporting automatic terminal/system light/dark detection (libvaxis Mode 2031 color_scheme events, OSC 11 background query, and COLORFGBG fallback), 10 curated dark and light themes, distinct surface elevation and high-contrast panel borders, and an interactive [t] Theme modal persisted atomically in config.json.
+  Follow verified sbx v0.54.1 YAML schemas strictly: ports serialize as mappings ({ sandbox, host?, hostIP?, protocol? }), mcp.servers serializes as a sequence ({ name, command?, args?, url? }), kits accept string or { source, args? } entries, and sandboxOptions.writableEnvFiles stays locked to false.
+consequences: |
+  Local sbxenv.yaml stays clean, minimal, and 100% compliant with sbx env plan and sbx env run without comment-header bloat.
+  Perithek project settings live in structured, parseable YAML inside ./.perithek.yaml (and optional sibling <template>.perithek.yaml in templates_dir), while legacy "# perithek-template:" headers continue to work seamlessly.
+  The skills module stays acyclic below folders so both main.zig and the WYSIWYG editor reuse one skills dialog and manager without import cycles.
+  All network policy mutations, theme writes, and skill repository installs require explicit host-user authorization and strict SEC-INP-001 validation.
+alternatives:
+  - option: Store declarative network policies and perithek metadata in "# perithek-policy:" comment headers inside sbxenv.yaml.
+    reason: Rejected because comment headers bloat sbxenv.yaml and are harder to read and maintain than structured YAML in ./.perithek.yaml.
+  - option: Add custom network or policies keys directly inside sbxenv.yaml.
+    reason: Rejected because sbx v0.54.1 rejects unknown top-level and sandboxOptions YAML keys with a parse error.
+  - option: Serve a local HTTP web UI for sbxenv.yaml editing.
+    reason: Rejected because perithek is a zero-daemon native Zig TUI wrapper with no HTTP listener.
+links:
+  - type: implements
+    target: FLD-EDT-001
+  - type: implements
+    target: FLD-POL-001
+  - type: implements
+    target: SKL-MGT-001
+  - type: implements
+    target: TRM-CLI-004
+  - type: implements
+    target: TUI-THM-001

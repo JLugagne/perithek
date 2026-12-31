@@ -1,0 +1,58 @@
+id: TUI-THM-001
+domain: tui
+title: Color themes, system light-dark detection, and panel contrast
+status: validated
+rev: 2
+validated_hash: d68d8ce6
+glossary_hash: b830253e
+statement: |
+  Perithek must render all panels, borders, status bar, host action menu, toast cards, and modal dialogs through an active color theme with clear visual separation between background surfaces.
+  Perithek must default to "auto" mode that follows the host terminal or system light/dark color scheme and must let the host-user select and persist a color theme interactively.
+terms:
+  - color theme
+  - host action menu
+  - modal dialog
+  - status bar
+  - toast card
+invariants:
+  - id: TUI-THM-001.I1
+    text: Built-in color theme identifiers are "auto", "dark", "light", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox-dark", "gruvbox-light", "nord", "high-contrast-dark", and "high-contrast-light".
+  - id: TUI-THM-001.I2
+    text: When configured color theme is "auto", perithek detects light or dark appearance from terminal color-scheme reports (Mode 2031 / libvaxis color_scheme event), OSC 11 background luminance query, or COLORFGBG environment fallback, and resolves to the built-in "light" or "dark" palette. When the terminal emits a live light/dark scheme update event, perithek switches the resolved palette immediately without restart.
+  - id: TUI-THM-001.I3
+    text: Every color theme defines distinct surface background tokens (surface_base, surface_panel, surface_elevated, surface_bar, surface_selection) and high-contrast border tokens (border_vm, border_menu, border_dialog, border_danger, border_subtle) so the agent viewport, floating VM panel, host action menu, status bar, each toast card, and every modal dialog stay visually separated in both light and dark modes.
+  - id: TUI-THM-001.I4
+    text: Every theme provides high-contrast semantic colors (success, danger, warning, accent, text_primary, text_secondary) calibrated for its light or dark surface so text, badges, and borders remain legible in both daylight light mode and dark mode.
+  - id: TUI-THM-001.I5
+    text: In the Theme modal dialog opened from Alt+H (t), j/k, Up/Down, and PageUp/PageDown highlight themes and live-preview the highlighted color theme across the interface. Enter applies the selected color theme and persists "theme" to the host config file via an atomic write while all other config keys stay intact. Esc closes the modal and restores the previous color theme with zero disk writes.
+  - id: TUI-THM-001.I6
+    text: Perithek enforces explicit host-user origin authorization (SEC-AUT-001) on every Theme modal key event and sanitizes all error messages (SEC-DSP-001).
+scenarios:
+  - id: TUI-THM-001.S1
+    given: Host config sets theme to "auto" (or omits theme) and the host terminal reports a light color scheme via Mode 2031 or OSC 11.
+    when: Perithek renders the status bar, floating VM window, host action menu, and modal dialogs.
+    then: Perithek resolves the built-in "light" color theme with distinct light surfaces and high-contrast dark text and panel borders.
+  - id: TUI-THM-001.S2
+    given: A live session runs with theme "dark".
+    when: The host-user presses Alt+H then t, selects "catppuccin-latte", and presses Enter.
+    then: 'Perithek applies "catppuccin-latte" immediately across all panels and writes "theme": "catppuccin-latte" atomically to config.json while other host config keys stay intact.'
+  - id: TUI-THM-001.S3
+    given: The Theme modal dialog is open and the host-user highlights "gruvbox-light" to preview it.
+    when: The host-user presses Esc.
+    then: Perithek restores the previous color theme, writes zero files, and returns focus to the previous PTY.
+errors:
+  - id: TUI-THM-001.E1
+    when: The terminal does not respond to Mode 2031 or OSC 11 queries and COLORFGBG is absent or malformed in "auto" mode.
+    response: Perithek falls back deterministically to the built-in "dark" color theme without delay or error.
+  - id: TUI-THM-001.E2
+    when: Atomic write of the host config file fails after Enter in the Theme modal dialog.
+    response: Perithek keeps the previous config file intact, displays a sanitized inline error in the Theme modal, and preserves the active session.
+links:
+  - type: depends_on
+    target: CFG-HST-001
+  - type: depends_on
+    target: TUI-NAV-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: depends_on
+    target: SEC-DSP-001

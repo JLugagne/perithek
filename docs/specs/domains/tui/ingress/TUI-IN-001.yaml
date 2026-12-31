@@ -8,6 +8,7 @@ rules:
   - TUI-BAR-001
   - TUI-NTF-001
   - TUI-OSC-001
+  - TUI-THM-001
   - TRM-PTY-002
   - TRM-RND-001
   - SEC-DSP-001
@@ -20,6 +21,8 @@ errors:
   - TUI-BAR-001.E1
   - TUI-NTF-001.E1
   - TUI-OSC-001.E1
+  - TUI-THM-001.E1
+  - TUI-THM-001.E2
   - TRM-PTY-002.E1
   - TRM-RND-001.E1
   - SEC-DSP-001.E1

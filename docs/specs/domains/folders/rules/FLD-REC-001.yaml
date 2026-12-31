@@ -2,9 +2,9 @@ id: FLD-REC-001
 domain: folders
 title: Destructive confirmation and hot sandbox recreation
 status: validated
-rev: 2
-validated_hash: 7e773712
-glossary_hash: fefa3ce5
+rev: 3
+validated_hash: d70ea160
+glossary_hash: 8526129d
 statement: |
   The Folders modal dialog must let the host-user add a workspace mount, remove an extra workspace mount, or toggle its read-only flag.
   Every mount change must show a recreation confirmation dialog and, on confirmation, recreate the sandbox without an exit of perithek.
@@ -17,7 +17,7 @@ terms:
   - recreation confirmation
 invariants:
   - id: FLD-REC-001.I1
-    text: The Folders dialog supports mount addition (read-only checkbox checked by default), extra local mount removal, and extra local read-only toggle. Keys j/k or Up/Down select mounts, a opens the Add form (Tab switches fields, Space toggles read-only), r toggles RO/RW, and d removes. Workspace mounts declared only in an inherited sbxenv template display as inherited; the host-user cannot remove or toggle them from local ./sbxenv.yaml alone.
+    text: The Folders dialog supports multiple workspace folders with mount addition (read-only checkbox checked by default), in-place edit of local mount path, target, and read-only flag, extra local mount removal, and extra local read-only toggle. Keys j/k, Up/Down, and PageUp/PageDown navigate mounts, a opens the Add form (Tab switches fields, Space toggles read-only), e edits the selected local extra mount in place, r toggles RO/RW, and d removes. Multiple staged local mount edits can commit through one recreation confirmation. Workspace mounts declared only in an inherited sbxenv template display as inherited; the host-user cannot remove, edit, or toggle them from local ./sbxenv.yaml alone.
   - id: FLD-REC-001.I2
     text: The recreation confirmation dialog warns that sandbox recreation discards ephemeral container state, any active VM console PTY, and the current agent session.
   - id: FLD-REC-001.I3

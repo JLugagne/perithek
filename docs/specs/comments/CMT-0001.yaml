@@ -1,0 +1,6 @@
+id: CMT-0001
+target: FLD-POL-001
+author: human
+at: "2026-12-31T19:32:21Z"
+text: instead of having everythin in headers, please setup perithek configs into a new file like .perithek.yaml, I'm afraid the sbxenv will be too bloated
+status: resolved

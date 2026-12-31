@@ -1,0 +1,55 @@
+id: TRM-CLI-004
+domain: terminal
+title: Standalone sbxenv editor subcommand
+status: validated
+rev: 2
+validated_hash: eefef4ce
+glossary_hash: 4f53cda1
+statement: |
+  Perithek must provide the subcommand perithek edit [path] to open the WYSIWYG sbxenv editor directly from the command line.
+  When the target file exists, perithek must load it into the editor; when absent, perithek must start from template selection before editing.
+invariants:
+  - id: TRM-CLI-004.I1
+    text: CLI grammar is "perithek edit [path]". When path is omitted, the target file is "./sbxenv.yaml". When path names an existing directory, the target file is "<path>/sbxenv.yaml". When path names a file path, perithek uses that file path after SEC-INP-001.I5 validation.
+  - id: TRM-CLI-004.I2
+    text: Perithek edit requires an interactive POSIX TTY on standard input and standard output, enters alternate screen, and restores terminal mode on normal or signal exit (SIGINT, SIGTERM, SIGHUP).
+  - id: TRM-CLI-004.I3
+    text: When the target file exists, perithek edit opens the WYSIWYG editor (FLD-EDT-001) with that file loaded. When the target file is absent, perithek edit starts with template selection (FLD-TPL-001) and enters the WYSIWYG editor pre-populated from the chosen template or blank base.
+  - id: TRM-CLI-004.I4
+    text: In standalone perithek edit mode, Ctrl+S saves the file atomically and stays in the editor (or exits with code 0 via Ctrl+Q / Esc after save). Ctrl+R saves the file and launches a live perithek run session on the target directory without a second process.
+  - id: TRM-CLI-004.I5
+    text: Perithek edit starts zero sandboxes unless the host-user explicitly triggers Save and Run (Ctrl+R). Exiting without save writes zero files and returns exit code 0.
+scenarios:
+  - id: TRM-CLI-004.S1
+    given: Project directory /work/demo contains ./sbxenv.yaml.
+    when: The host-user runs perithek edit in a POSIX terminal, updates cpus to 4, presses Ctrl+S, and exits with Esc.
+    then: Perithek writes ./sbxenv.yaml atomically, restores the terminal, starts zero sandboxes, and exits with code 0.
+  - id: TRM-CLI-004.S2
+    given: Project directory /work/fresh has no ./sbxenv.yaml.
+    when: The host-user runs perithek edit, selects a template, customizes the name in the WYSIWYG editor, and presses Ctrl+R.
+    then: Perithek writes ./sbxenv.yaml atomically and launches the sandbox session directly.
+errors:
+  - id: TRM-CLI-004.E1
+    when: Standard input or standard output is not a TTY.
+    response: Perithek prints a clear diagnostic to standard error, writes zero escape sequences or files, and exits non-zero.
+  - id: TRM-CLI-004.E2
+    when: The host-user passes an unknown flag, more than one positional path, or a path that fails SEC-INP-001.I5 validation.
+    response: Perithek prints valid usage to standard error and exits with exit code 2.
+  - id: TRM-CLI-004.E3
+    when: The target file exists but contains malformed YAML or is unreadable.
+    response: Perithek prints a diagnostic error to standard error, leaves the file untouched, and exits non-zero.
+links:
+  - type: depends_on
+    target: TRM-CLI-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: relates_to
+    target: FLD-EDT-001
+  - type: relates_to
+    target: FLD-TPL-001
+  - type: relates_to
+    target: FLD-STR-001

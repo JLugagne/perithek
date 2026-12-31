@@ -12,3 +12,5 @@ terms:
     definition: The shell executable that perithek invokes inside the sandbox for the VM console. Its default is bash with fallback to /bin/sh.
   - term: templates directory
     definition: The host directory scanned for reusable sbxenv YAML templates. Its default is $XDG_CONFIG_HOME/perithek/templates/ or $HOME/.config/perithek/templates/.
+  - term: color theme
+    definition: The configured theme identifier in host config ("auto", "dark", "light", or a built-in palette name) that controls perithek panel and text colors.

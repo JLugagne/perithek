@@ -5,7 +5,10 @@ actor: host-user
 rules:
   - FLD-TPL-001
   - FLD-STR-001
+  - FLD-POL-001
+  - FLD-EDT-001
   - FLD-REC-001
+  - SKL-MGT-001
   - TRM-PTY-001
   - TRM-PTY-002
   - SBX-BCK-001
@@ -20,8 +23,14 @@ errors:
   - FLD-TPL-001.E2
   - FLD-STR-001.E1
   - FLD-STR-001.E2
+  - FLD-POL-001.E1
+  - FLD-POL-001.E2
+  - FLD-EDT-001.E1
+  - FLD-EDT-001.E2
   - FLD-REC-001.E1
   - FLD-REC-001.E2
+  - SKL-MGT-001.E1
+  - SKL-MGT-001.E2
   - TRM-PTY-001.E2
   - SBX-BCK-001.E1
   - SBX-BCK-001.E2

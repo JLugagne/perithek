@@ -1,0 +1,7 @@
+{
+  "store": "/tmp/sbx-skills-cap/sandboxes/sandboxes/agent-skills",
+  "skills": [
+    "frontend-design",
+    "pdf"
+  ]
+}

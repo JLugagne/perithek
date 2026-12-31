@@ -2,8 +2,8 @@ id: SBX-BCK-001
 domain: sandbox
 title: SbxBackend abstraction, direct execution, and ground-truth fixtures
 status: validated
-rev: 2
-validated_hash: d783404f
+rev: 4
+validated_hash: 321f4611
 glossary_hash: a7330e25
 statement: |
   Every interaction with sbx must pass through the SbxBackend vtable interface.
@@ -21,15 +21,17 @@ invariants:
   - id: SBX-BCK-001.I3
     text: Non-interactive subcommands always pass --no-input and pass every argument as a separate argv entry.
   - id: SBX-BCK-001.I4
-    text: Non-interactive subcommands are sbx ls --json, sbx env rm --force, sbx events --json, sbx policy commands, and sbx secret commands.
+    text: Non-interactive subcommands are sbx ls --json, sbx env rm --force, sbx events --json, sbx policy commands, sbx secret commands, sbx skills commands, and direct-argv sbx exec --no-input <sandbox> head -n 3 /proc/stat /proc/meminfo for VM resource telemetry.
   - id: SBX-BCK-001.I5
     text: Interactive PTY subcommands omit --no-input and are strictly sbx env run (without --force so sbx preserves host-command approval prompts) and sbx env exec -it.
   - id: SBX-BCK-001.I6
-    text: Policy commands are sbx policy log <sandbox> --json, policy ls <sandbox> --json, policy allow network, policy deny network, and policy rm network --force.
+    text: Policy commands are sbx policy log <sandbox> --json, policy ls <sandbox> --json, policy profile ls --json, policy allow network, policy deny network, and policy rm network --force.
   - id: SBX-BCK-001.I7
     text: Approval and secret commands are sbx policy approval ls --json, respond, and sbx secret ls --json, set (with --force on confirmed overwrite), rm --force.
   - id: SBX-BCK-001.I8
-    text: Every sbx JSON parser, CLI invocation contract, and sbxenv.yaml round-trip serializer has at least one unit test driven by a ground-truth fixture. This coverage spans sbx secret set --no-input with piped stdin.
+    text: Every sbx JSON parser, VM proc-stats parser, CLI invocation contract, and sbxenv.yaml round-trip serializer has at least one unit test driven by a ground-truth fixture. This coverage spans sbx secret set --no-input with piped stdin, sbx skills ls --no-input --json, and /proc/stat + /proc/meminfo output.
+  - id: SBX-BCK-001.I9
+    text: Skills commands are sbx skills ls --no-input --json, sbx skills add --no-input [--force] [--skill <name>...] <repo>, sbx skills import --no-input [--dry-run] [--force], sbx skills update --no-input [<skill>...], and sbx skills rm --no-input --force <skill>.
 scenarios:
   - id: SBX-BCK-001.S1
     given: A unit test configures the fake SbxBackend with recorded fixture responses.

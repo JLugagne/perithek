@@ -2,8 +2,8 @@ id: TUI-BAR-001
 domain: tui
 title: Bottom status bar layout, focus badge, and live counters
 status: validated
-rev: 3
-validated_hash: 5dabd38e
+rev: 4
+validated_hash: e555c415
 glossary_hash: 43c2a0db
 statement: |
   Perithek must display a single-row status bar at the bottom of the terminal at all times.
@@ -24,6 +24,8 @@ invariants:
     text: Every string drawn in the status bar passes through SEC-DSP-001 sanitization and truncates cleanly to width W without line wrap.
   - id: TUI-BAR-001.I5
     text: The status bar records exact rendered column hitboxes for the open approval counter and the unread counter on row H - 1. A host-user left mouse click inside either hitbox from AGENT, VM, or MENU focus mode opens the Notifications and Approvals modal dialog directly, never during active sandbox recreation or an open modal dialog, and forwards zero mouse bytes to either PTY.
+  - id: TUI-BAR-001.I6
+    text: The status bar displays periodic non-blocking VM CPU percentage and memory usage (used/total) sampled via SbxBackend (/proc/stat delta and /proc/meminfo) with zero shell wrappers and zero guest installation. When terminal width W cannot fit the VM metrics cleanly alongside higher-priority segments, or when the daemon is offline or no valid sample exists yet, perithek hides the VM metrics cleanly without wrap or counter truncation.
 scenarios:
   - id: TUI-BAR-001.S1
     given: Sandbox claude-demo runs claude with focus on AGENT, 2 open approvals, and 5 unread blocked alerts.
@@ -37,10 +39,14 @@ scenarios:
     given: Focus mode is AGENT or VM and the status bar renders approval and unread counters on row H - 1.
     when: The host-user clicks inside the approval or unread hitbox with the left mouse button.
     then: Perithek opens the Notifications and Approvals modal dialog, sets focus mode to DIALOG, and forwards zero mouse bytes to the PTY.
+  - id: TUI-BAR-001.S4
+    given: Sandbox claude-demo reports 18% CPU and 1.2G/8.0G memory usage from VM telemetry.
+    when: Perithek renders the status bar on a wide terminal (140 columns) and then resizes to a narrow terminal (78 columns).
+    then: The 140-column bar displays the CPU and memory metrics, and the 78-column bar hides the CPU and memory metrics cleanly while focus badge, sandbox name, and counters stay intact.
 errors:
   - id: TUI-BAR-001.E1
     when: Terminal width W is less than 80 columns.
-    response: Perithek keeps the focus badge, offline indicator (if offline), approval count, and unread counter visible. It hides secondary segments (agent, template, shortcut hints) and truncates the sandbox name with an ellipsis.
+    response: Perithek keeps the focus badge, offline indicator (if offline), approval count, and unread counter visible. It hides secondary segments (VM CPU/memory metrics, agent, template, shortcut hints) and truncates the sandbox name with an ellipsis.
 links:
   - type: depends_on
     target: SEC-DSP-001

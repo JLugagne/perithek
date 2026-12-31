@@ -1,0 +1,9 @@
+==> /proc/stat <==
+cpu  2667 0 890 1083547 49 0 191 390 0 0
+cpu0 260 0 81 135536 0 0 122 51 0 0
+cpu1 200 0 145 135531 7 0 32 50 0 0
+
+==> /proc/meminfo <==
+MemTotal:       15964600 kB
+MemFree:        14998572 kB
+MemAvailable:   15351496 kB

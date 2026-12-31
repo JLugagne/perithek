@@ -1,0 +1,63 @@
+id: FLD-POL-001
+domain: folders
+title: Perithek sidecar file (.perithek.yaml) and declarative network policies
+status: validated
+rev: 3
+validated_hash: fac02430
+glossary_hash: 512737ed
+statement: |
+  Perithek must persist perithek-specific project metadata (optional template link and declarative network allow and deny host lists) in a dedicated perithek sidecar file (.perithek.yaml) next to sbxenv.yaml via an atomic write.
+  Perithek must keep the local sbxenv file clean and valid for sbx env and apply declared policies strictly in sandbox scope via SbxBackend.
+terms:
+  - local sbxenv file
+  - sbxenv template
+  - perithek sidecar file
+  - template header
+  - atomic write
+  - sandbox recreation
+invariants:
+  - id: FLD-POL-001.I1
+    text: The perithek sidecar file path is "<dirname(sbxenv_path)>/.perithek.yaml" (default "./.perithek.yaml"). Its schema accepts strictly schemaVersion ("1"), optional template (bare filename validated by FLD-TPL-001.I8), and optional policies mapping with allow and deny host string sequences. Unknown YAML keys are rejected.
+  - id: FLD-POL-001.I2
+    text: Every host in policies.allow and policies.deny must pass SEC-INP-001.I3 validation. Perithek rejects duplicate entries and opposite allow/deny entries for the same normalized host in one file.
+  - id: FLD-POL-001.I3
+    text: When a project links an sbxenv template (via .perithek.yaml template or a legacy template header when .perithek.yaml omits template), perithek reads any optional sibling "<templates_dir>/<stem>.perithek.yaml" first and merges local ./.perithek.yaml policies second; a local rule for the same normalized host overrides the inherited decision.
+  - id: FLD-POL-001.I4
+    text: Perithek never writes custom "network", "policies", or "# perithek-policy:" lines into local sbxenv.yaml, so every generated sbxenv.yaml stays minimal and valid for sbx env plan and sbx env run. When ./.perithek.yaml has zero active fields (no template and empty policies), perithek omits creating it (or removes a stale empty sidecar only on explicit save).
+  - id: FLD-POL-001.I5
+    text: Applying declarative policies invokes sbx policy allow network --no-input --sandbox <sandbox> <host> or sbx policy deny network --no-input --sandbox <sandbox> <host> individually for each effective rule that is absent from live sandbox rules.
+  - id: FLD-POL-001.I6
+    text: Perithek applies declarative policies from ./.perithek.yaml automatically after fresh sandbox creation or hot recreation. When only ./.perithek.yaml policies change inside a live session, perithek saves ./.perithek.yaml via an atomic write and offers explicit host-user confirmation to synchronize live sandbox rules without sandbox recreation.
+  - id: FLD-POL-001.I7
+    text: The WYSIWYG editor can import active sandbox-scoped network allow and deny rules from sbx policy ls <sandbox> --no-input --json into ./.perithek.yaml policies without duplicates or non-sandbox rules.
+  - id: FLD-POL-001.I8
+    text: Perithek always mounts ./.perithek.yaml read-only if it resides inside the workspace or guards against guest modification, and validates every entry strictly on read before any backend invocation.
+scenarios:
+  - id: FLD-POL-001.S1
+    given: Project directory /work/api has ./sbxenv.yaml and ./.perithek.yaml with policies.allow ["api.github.com"] and policies.deny ["telemetry.example.com"].
+    when: Perithek creates a fresh sandbox named claude-api from that project.
+    then: Perithek keeps ./sbxenv.yaml clean and valid for sbx env run and invokes sbx policy allow network --no-input --sandbox claude-api api.github.com and sbx policy deny network --no-input --sandbox claude-api telemetry.example.com.
+  - id: FLD-POL-001.S2
+    given: An active sandbox claude-api already has sandbox-scoped network allow rule "registry.npmjs.org" in sbx policy ls.
+    when: The host-user triggers policy import in the WYSIWYG editor Network Policies section and saves.
+    then: Perithek writes "registry.npmjs.org" under policies.allow in ./.perithek.yaml via an atomic write and leaves ./sbxenv.yaml untouched.
+errors:
+  - id: FLD-POL-001.E1
+    when: ./.perithek.yaml contains malformed YAML, unknown keys, an invalid template filename, an invalid host or flag-like token, or conflicting allow and deny entries for the same host.
+    response: Perithek rejects the invalid sidecar file with a sanitized diagnostic error and performs zero sbx policy mutations.
+  - id: FLD-POL-001.E2
+    when: One or more sbx policy calls fail while perithek synchronizes declared rules against the daemon.
+    response: Perithek reports a sanitized summary of applied and failed rules without data loss in ./.perithek.yaml.
+links:
+  - type: depends_on
+    target: FLD-STR-001
+  - type: depends_on
+    target: SBX-BCK-001
+  - type: depends_on
+    target: SEC-INP-001
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: relates_to
+    target: NET-POL-001

@@ -1,0 +1,8 @@
+domain: skills
+terms:
+  - term: agent skill
+    definition: A named skill directory in the shared sbx skills store linked into sandbox agent skill directories at container start.
+  - term: skills store
+    definition: The host directory managed by sbx skills that holds shared agent skills across sandboxes.
+  - term: skills mode
+    definition: The sandboxOptions.skills value in sbxenv.yaml (off, readonly, or readwrite) that controls how a sandbox mounts the skills store.
