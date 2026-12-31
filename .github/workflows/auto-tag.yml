@@ -1,0 +1,85 @@
+name: Auto-Tag Dependency & Security Releases
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-tag-main
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Compute and push patch tag for dependency/CVE updates
+    runs-on: ubuntu-latest
+    outputs:
+      created: ${{ steps.bump.outputs.created }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Checkout with full tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if commit is a dependency or CVE update and create next patch tag
+        id: bump
+        run: |
+          MSG="$(git log -1 --pretty=%s)"
+          AUTHOR="$(git log -1 --pretty=%an)"
+          echo "Commit: $MSG (author: $AUTHOR)"
+
+          SHOULD_TAG=false
+          case "$MSG" in
+            "chore(deps)"*|"fix(deps)"*|"fix(security)"*|"build(deps)"*|"Bump "*)
+              SHOULD_TAG=true
+              ;;
+          esac
+          if [ "$AUTHOR" = "dependabot[bot]" ]; then
+            SHOULD_TAG=true
+          fi
+
+          if [ "$SHOULD_TAG" != "true" ]; then
+            echo "Not a dependency/CVE commit; skipping auto-tag."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Avoid double-tagging HEAD if already tagged
+          if git tag --points-at HEAD | grep -q '^v'; then
+            echo "HEAD already has a release tag; skipping."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LATEST="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+          if [ -z "$LATEST" ]; then
+            NEXT_TAG="v0.1.0"
+          else
+            VER="${LATEST#v}"
+            MAJOR="$(echo "$VER" | cut -d. -f1)"
+            MINOR="$(echo "$VER" | cut -d. -f2)"
+            PATCH="$(echo "$VER" | cut -d. -f3)"
+            NEXT_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG ($MSG)"
+          git push origin "$NEXT_TAG"
+
+          echo "Created and pushed tag: $NEXT_TAG"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Trigger Release workflow for auto-tag
+    needs: tag
+    if: needs.tag.outputs.created == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    permissions:
+      contents: write

@@ -1,0 +1,57 @@
+name: Dependency Auto-Merge
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependabot:
+    name: Auto-merge Dependabot PRs
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Label CVE / security updates
+        if: steps.metadata.outputs.alert-state != ''
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create security --color d73a4a --description "Security / CVE fix" --force || true
+          gh pr edit "$PR_URL" --add-label "security"
+
+      - name: Approve and enable auto-merge (immediate CVEs & weekly patch/minor)
+        if: >
+          steps.metadata.outputs.alert-state != '' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr review --approve "$PR_URL"
+          gh pr merge --auto --squash "$PR_URL"
+
+  zig-deps:
+    name: Auto-merge Zig dependency PRs
+    if: >
+      github.actor == 'github-actions[bot]' &&
+      contains(github.event.pull_request.labels.*.name, 'zig-deps')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Approve and enable auto-merge
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr review --approve "$PR_URL"
+          gh pr merge --auto --squash "$PR_URL"

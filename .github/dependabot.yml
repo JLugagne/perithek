@@ -1,0 +1,43 @@
+# Dependabot configuration for perithek
+# - Weekly maintenance updates run every Monday at 06:00 UTC.
+# - Immediate CVE fixes are handled automatically by GitHub Dependabot Security Updates
+#   (enable under Settings -> Code security -> Dependabot security updates) and auto-merged
+#   + auto-tagged by .github/workflows/dependabot-automerge.yml and auto-tag.yml.
+# - Zig build.zig.zon dependencies (ghostty, libvaxis, libyaml) are checked separately by
+#   .github/workflows/zig-deps-update.yml because Dependabot has no native Zig ecosystem yet.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "docker"
+    directory: "/docker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(deps)"
