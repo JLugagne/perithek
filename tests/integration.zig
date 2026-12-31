@@ -408,8 +408,6 @@ test "integration E2E TRM-IN-001 TRM-IN-002 config consumers, dynamic wrappers, 
     });
     var pty = try HostPty.open();
     defer pty.deinit();
-    const err_path = try std.fmt.allocPrint(allocator, "{s}/run.err", .{root});
-    defer allocator.free(err_path);
     var err_file = try tmp.dir.createFile(io, "run.err", .{});
     var capture = LaunchCapture{};
     const argv = [_][]const u8{ "perithek", "run", "-a", "vibe", "--name", "custom-vibe", "./extra", "--", "--resume" };
@@ -1363,8 +1361,8 @@ fn feedBytes(router: *tui.router.Router, bytes: []const u8) !void {
     _ = try router.feedHostBytes(bytes);
 }
 
-fn hasTempFile(dir: std.Io.Dir) !bool {
-    var d = try dir.openDir(io, ".", .{ .iterate = true });
+fn hasTempFile(dir: std.Io.Dir, sub_path: []const u8) !bool {
+    var d = try dir.openDir(io, sub_path, .{ .iterate = true });
     defer d.close(io);
     var it = d.iterate();
     while (try it.next(io)) |entry| {
@@ -1608,7 +1606,7 @@ test "integration E2E CRT-IN-001 FLD-IN-001 secrets containment and hot recreati
     try expect(std.mem.indexOf(u8, after_command, command_line) != null);
     try expect(std.mem.indexOf(u8, after_command, "refresh: 30m") != null);
     try expect(std.mem.indexOf(u8, after_command, "ref:") == null);
-    try expect(!try hasTempFile(tmp.dir));
+    try expect(!try hasTempFile(tmp.dir, "workspace"));
 
     // Command secret inside writable primary workspace is rejected (CRT-MGT-001.E2).
     const bad_command = try std.fmt.allocPrint(allocator, "{s} arg", .{local_tool_path});
@@ -1767,7 +1765,7 @@ test "integration E2E CRT-IN-001 FLD-IN-001 secrets containment and hot recreati
     const template_after = try readFile(allocator, template_path);
     defer allocator.free(template_after);
     try expectEqualStrings(template_yaml, template_after);
-    try expect(!try hasTempFile(tmp.dir));
+    try expect(!try hasTempFile(tmp.dir, "workspace"));
 
     var store = folders.store.Store{};
     var snapshot = try store.readMerged(io, allocator, local_path, templates_dir);
