@@ -1608,6 +1608,68 @@ test "NET-APR-001.I3 batch skips checked approval with no offered option without
     try std.testing.expect(std.mem.indexOf(u8, store.notice().?, "no dismiss option offered") != null);
 }
 
+test "NET-APR-001.I6 batch skips invalid approval and option ids alongside valid approval" {
+    // @test(NET-APR-001.I6#76784fe6)
+    // @test(NET-APR-001.I3#c1d58a35)
+    const allocator = std.testing.allocator;
+
+    const bad_approval_json =
+        "[{\"id\":\"apr-ok\",\"title\":\"Valid\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"ok-allow\",\"label\":\"Allow\"},{\"id\":\"ok-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"--evil\",\"title\":\"Bad id\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"evil-allow\",\"label\":\"Allow\"}]}]";
+    var fake_a = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = bad_approval_json });
+    var store_a = try ApprovalStore.init(allocator, "s");
+    defer store_a.deinit();
+    try store_a.loadFromBackend(fake_a.asBackend());
+    try store_a.toggleCheckAll();
+    try std.testing.expectEqual(@as(usize, 2), store_a.checkedCount());
+
+    const outcome_a = try store_a.approveBatch(fake_a.asBackend(), .host_user_key);
+    try std.testing.expectEqual(@as(usize, 2), outcome_a.attempted);
+    try std.testing.expectEqual(@as(usize, 1), outcome_a.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), outcome_a.failed);
+    try std.testing.expectEqual(@as(usize, 1), fake_a.approval_responses);
+    try std.testing.expectEqualStrings("apr-ok", fake_a.lastApprovalId());
+    try std.testing.expectEqualStrings("ok-allow", fake_a.lastOptionId());
+    try std.testing.expectEqual(@as(usize, 1), store_a.count());
+    try std.testing.expectEqualStrings("--evil", store_a.itemAt(0).?.id());
+    try std.testing.expect(!store_a.isChecked("apr-ok"));
+    try std.testing.expect(store_a.isChecked("--evil"));
+    try std.testing.expectEqual(@as(usize, 1), store_a.checkedCount());
+    try std.testing.expectEqualStrings("\u{2713} Approved 1/2", store_a.success().?);
+    const err_a = store_a.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, err_a, "Approved 1/2 (1 failed)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_a, "invalid approval identifier") != null);
+    try expectSafe(err_a);
+
+    const bad_option_json =
+        "[{\"id\":\"apr-ok\",\"title\":\"Valid\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"ok-allow\",\"label\":\"Allow\"},{\"id\":\"ok-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-badopt\",\"title\":\"Bad option\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"--evil\",\"label\":\"Allow\"}]}]";
+    var fake_b = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = bad_option_json });
+    var store_b = try ApprovalStore.init(allocator, "s");
+    defer store_b.deinit();
+    try store_b.loadFromBackend(fake_b.asBackend());
+    try store_b.toggleCheckAll();
+    try std.testing.expectEqual(@as(usize, 2), store_b.checkedCount());
+
+    const outcome_b = try store_b.approveBatch(fake_b.asBackend(), .host_user_key);
+    try std.testing.expectEqual(@as(usize, 2), outcome_b.attempted);
+    try std.testing.expectEqual(@as(usize, 1), outcome_b.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), outcome_b.failed);
+    try std.testing.expectEqual(@as(usize, 1), fake_b.approval_responses);
+    try std.testing.expectEqualStrings("apr-ok", fake_b.lastApprovalId());
+    try std.testing.expectEqualStrings("ok-allow", fake_b.lastOptionId());
+    try std.testing.expectEqual(@as(usize, 1), store_b.count());
+    try std.testing.expectEqualStrings("apr-badopt", store_b.itemAt(0).?.id());
+    try std.testing.expect(!store_b.isChecked("apr-ok"));
+    try std.testing.expect(store_b.isChecked("apr-badopt"));
+    try std.testing.expectEqual(@as(usize, 1), store_b.checkedCount());
+    try std.testing.expectEqualStrings("\u{2713} Approved 1/2", store_b.success().?);
+    const err_b = store_b.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, err_b, "Approved 1/2 (1 failed)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_b, "invalid option identifier") != null);
+    try expectSafe(err_b);
+}
+
 test "NET-APR-001.I3 checklist and batch operations pass checkAllAllocationFailures" {
     // @test(NET-APR-001.I3#c1d58a35)
     const Impl = struct {

@@ -473,10 +473,10 @@ pub const NotifsDialogRenderer = struct {
             const status_row: u16 = win.height - 3;
             if (dialog.approvals.inlineError()) |text| {
                 _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.danger_color, bg, true);
-            } else if (dialog.approvals.success()) |text| {
-                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.success_color, bg, true);
             } else if (dialog.approvals.notice()) |text| {
                 _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.warning_color, bg, false);
+            } else if (dialog.approvals.success()) |text| {
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.success_color, bg, true);
             }
         }
         if (has_footer) {
@@ -905,6 +905,10 @@ test "NET-APR-001.I3 NET-NTF-001.I5 non-host origins rejected at handleKey top w
         .{ .char = 'd' },
         .{ .char = 'D' },
         .{ .char = 'a' },
+        .space,
+        .{ .char = ' ' },
+        .{ .char = 'A' },
+        .enter,
     };
 
     for (origins) |origin| {
@@ -1281,4 +1285,52 @@ test "NET-APR-001.I3 dialog checklist flow passes checkAllAllocationFailures" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "NET-APR-001.I3 renderer prioritizes notice over success for partial-skip dismiss" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-ok\",\"title\":\"Valid\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"ok-allow\",\"label\":\"Allow\"},{\"id\":\"ok-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-skip\",\"title\":\"Grant only\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"skip-allow\",\"label\":\"Allow\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx, .{});
+    try dialog.handleKey(.{ .char = 'x' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_responses);
+    try std.testing.expect(dialog.approvals.success() != null);
+    try std.testing.expect(dialog.approvals.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.approvals.notice().?, "no dismiss option offered") != null);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NotifsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+
+    const status_row: u16 = screen.height - 3;
+    var status_text: [2048]u8 = undefined;
+    var used: usize = 0;
+    var warning_line = false;
+    var success_line = false;
+    for (0..screen.width) |col_usize| {
+        const cell = screen.readCell(@intCast(col_usize), status_row).?;
+        const grapheme = cell.char.grapheme;
+        try expectCellSafe(grapheme);
+        if (used + grapheme.len <= status_text.len) {
+            @memcpy(status_text[used .. used + grapheme.len], grapheme);
+            used += grapheme.len;
+        }
+        if (cell.style.fg.eql(tui.tokens.warning_color.toVaxis())) warning_line = true;
+        if (cell.style.fg.eql(tui.tokens.success_color.toVaxis())) success_line = true;
+    }
+    const line = status_text[0..used];
+    try std.testing.expect(std.mem.indexOf(u8, line, "skipped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "no dismiss option offered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\u{2713}") == null);
+    try std.testing.expect(warning_line);
+    try std.testing.expect(!success_line);
 }

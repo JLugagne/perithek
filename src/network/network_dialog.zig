@@ -899,6 +899,7 @@ pub const NetworkDialog = struct {
                 if (result) |_| {
                     self.clearPending();
                     self.layer = .root;
+                    _ = self.removeCheckedHost(host_copy);
                     try self.safeRefresh(backend);
                     try self.setDecisionSuccess(decision, host_copy);
                 } else |err| {
@@ -1037,9 +1038,33 @@ pub const NetworkDialog = struct {
             };
             defer self.allocator.free(opposite);
             if (opposite.len > 0) {
-                try self.openConflictConfirm(host, decision, opposite, false, null);
-                conflict_prompted = true;
-                break;
+                if (succeeded > 0) {
+                    // Host 1 already mutated sandbox policy; refresh rules/logs
+                    // before prompting so a cancelled conflict never leaves stale views
+                    // and so pending_opposite points into the refreshed `self.rules`.
+                    try self.safeRefresh(backend);
+                    const fresh_opposite = policy.findOppositeSandboxRules(
+                        self.allocator,
+                        self.rules,
+                        self.sandbox_name,
+                        host,
+                        decision,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.BackendFailed,
+                    };
+                    defer self.allocator.free(fresh_opposite);
+                    if (fresh_opposite.len > 0) {
+                        try self.openConflictConfirm(host, decision, fresh_opposite, false, null);
+                        conflict_prompted = true;
+                        break;
+                    }
+                    // Refreshed snapshot no longer lists an opposite rule; try host now.
+                } else {
+                    try self.openConflictConfirm(host, decision, opposite, false, null);
+                    conflict_prompted = true;
+                    break;
+                }
             }
 
             var backend_message: ?[]u8 = null;
@@ -1055,6 +1080,7 @@ pub const NetworkDialog = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ExplicitHostUserActionRequired => return error.ExplicitHostUserActionRequired,
                 error.Conflict => {
+                    if (succeeded > 0) try self.safeRefresh(backend);
                     var refreshed_any = false;
                     switch (backend.listPolicies(self.allocator, self.sandbox_name)) {
                         .ok => |items| {
@@ -1635,12 +1661,12 @@ pub const NetworkDialogRenderer = struct {
             if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
                 _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
-            } else if (dialog.success()) |text| {
-                const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.success_color, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
                 _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
+            } else if (dialog.success()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.success_color, bg, true);
             }
         }
         if (has_footer) {
@@ -2662,7 +2688,19 @@ test "NET-POL-001.I6 I8 NetworkDialog rejects non-host origins at handleKey top 
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
     const sx = fake.asBackend();
     const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
-    const keys = [_]Key{ .tab, .{ .char = 'f' }, .{ .char = 'a' }, .{ .char = 'b' }, .{ .char = 'm' }, .{ .char = 'r' }, .enter, .escape };
+    const keys = [_]Key{
+        .tab,
+        .{ .char = 'f' },
+        .{ .char = 'a' },
+        .{ .char = 'b' },
+        .{ .char = 'm' },
+        .{ .char = 'r' },
+        .space,
+        .{ .char = ' ' },
+        .{ .char = 'A' },
+        .enter,
+        .escape,
+    };
     for (origins) |origin| {
         var dialog = try NetworkDialog.init(allocator, "claude-demo");
         defer dialog.deinit();
@@ -3117,6 +3155,9 @@ const ConflictBackend = struct {
     remove_failure_stderr: ?[]const u8 = null,
     fail_allow_host: ?[]const u8 = null,
     fail_deny_host: ?[]const u8 = null,
+    conflict_host: ?[]const u8 = null,
+    allow_updates_policy_ls: ?[]const u8 = null,
+    allow_updates_policy_log: ?[]const u8 = null,
     allow_hosts: [8][80]u8 = @splat(@splat(0)),
     allow_host_lens: [8]usize = @splat(0),
     allow_host_count: usize = 0,
@@ -3187,13 +3228,21 @@ const ConflictBackend = struct {
                 return .{ .err = .{ .kind = .non_zero_exit, .stderr = stderr } };
             }
         }
-        if (self.conflicts_left > 0) {
+        if (self.conflicts_left > 0 and (self.conflict_host == null or std.mem.eql(u8, host, self.conflict_host.?))) {
             self.conflicts_left -= 1;
             self.use_late = true;
             const stderr = allocator.dupe(u8, "\x1b]2;hijack\x07 conflict: opposite sandbox rule exists") catch return .{ .err = .{ .kind = .io_failed } };
             return .{ .err = .{ .kind = .non_zero_exit, .stderr = stderr } };
         }
-        return self.fake.asBackend().allowNetwork(allocator, sandbox_name, host);
+        const out = self.fake.asBackend().allowNetwork(allocator, sandbox_name, host);
+        switch (out) {
+            .ok => {
+                if (self.allow_updates_policy_ls) |json| self.fake.fixtures.policy_ls_json = json;
+                if (self.allow_updates_policy_log) |json| self.fake.fixtures.policy_log_json = json;
+            },
+            .err => {},
+        }
+        return out;
     }
     fn denyNetwork(ctx: *anyopaque, allocator: std.mem.Allocator, sandbox_name: []const u8, host: []const u8) sandbox.backend.Outcome(void) {
         const self: *ConflictBackend = @ptrCast(@alignCast(ctx));
@@ -4563,4 +4612,379 @@ test "NET-POL-001.S4 I8 batch connection and approval flows pass checkAllAllocat
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+const batch_opposite_initial_ls =
+    "{\"rules\":[{\"id\":\"beta-deny-old\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"beta.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}]}";
+const batch_opposite_refreshed_ls =
+    "{\"rules\":[" ++
+    "{\"id\":\"alpha-allow\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"alpha.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}," ++
+    "{\"id\":\"beta-deny-fresh\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"beta.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}]}";
+const batch_opposite_refreshed_log =
+    "{\"updated_at\":null,\"allowed\":[{\"host\":\"alpha.example.com\",\"count\":1}],\"blocked\":[" ++
+    "{\"host\":\"beta.example.com\",\"count\":2,\"reason\":\"denied\"}," ++
+    "{\"host\":\"gamma.example.com\",\"count\":1,\"reason\":\"denied\"}," ++
+    "{\"host\":\"fresh.example.com\",\"count\":1,\"reason\":\"denied\"}]}";
+
+fn expectConnectionHost(connections: []const sandbox.backend.NetworkLogEntry, host: []const u8, count: u64) !void {
+    for (connections) |entry| {
+        if (std.mem.eql(u8, entry.host, host)) {
+            try std.testing.expectEqual(count, entry.count);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expectRuleId(rules: []const sandbox.backend.PolicyRule, id: []const u8) !void {
+    for (rules) |rule| {
+        if (rule.id) |rule_id| {
+            if (std.mem.eql(u8, rule_id, id)) return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "NET-POL-001.I7 I8 E2 batch allow refreshes policy and logs before conflict prompt and cancel keeps refreshed state" {
+    // @test(NET-POL-001.I7#f2e474de)
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.E2#7acc63a5)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = three_blocked_log_json,
+        .policy_ls_json = batch_opposite_initial_ls,
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{
+        .fake = &fake,
+        .conflicts_left = 0,
+        .allow_updates_policy_ls = batch_opposite_refreshed_ls,
+        .allow_updates_policy_log = batch_opposite_refreshed_log,
+    };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.checkedHostCount());
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), policy_backend.allow_attempts);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try std.testing.expect(!dialog.isHostChecked("alpha.example.com"));
+    try std.testing.expect(dialog.isHostChecked("beta.example.com"));
+    try std.testing.expect(dialog.isHostChecked("gamma.example.com"));
+    try std.testing.expectEqual(@as(usize, 1), dialog.pending_opposite.items.len);
+    try std.testing.expectEqualStrings("beta-deny-fresh", dialog.pending_opposite.items[0].id.?);
+    try expectRuleId(dialog.rules, "alpha-allow");
+    try expectRuleId(dialog.rules, "beta-deny-fresh");
+    try expectConnectionHost(dialog.connections, "fresh.example.com", 1);
+    try expectConnectionHost(dialog.connections, "beta.example.com", 2);
+
+    try dialog.handleKey(.escape, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), policy_backend.allow_host_count);
+    try std.testing.expect(dialog.isHostChecked("beta.example.com"));
+    try std.testing.expect(dialog.isHostChecked("gamma.example.com"));
+    try std.testing.expectEqual(@as(usize, 0), dialog.pending_opposite.items.len);
+    try expectRuleId(dialog.rules, "alpha-allow");
+    try expectRuleId(dialog.rules, "beta-deny-fresh");
+    try expectConnectionHost(dialog.connections, "fresh.example.com", 1);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+}
+
+test "NET-POL-001.I7 I8 E2 batch allow conflict confirm removes refreshed opposite rule by id, allows and unchecks host" {
+    // @test(NET-POL-001.I7#f2e474de)
+    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.E2#7acc63a5)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = three_blocked_log_json,
+        .policy_ls_json = batch_opposite_initial_ls,
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{
+        .fake = &fake,
+        .conflicts_left = 0,
+        .allow_updates_policy_ls = batch_opposite_refreshed_ls,
+        .allow_updates_policy_log = batch_opposite_refreshed_log,
+    };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), dialog.pending_opposite.items.len);
+    try std.testing.expectEqualStrings("beta-deny-fresh", dialog.pending_opposite.items[0].id.?);
+    try std.testing.expect(!dialog.isHostChecked("alpha.example.com"));
+    try std.testing.expect(dialog.isHostChecked("beta.example.com"));
+    try std.testing.expect(dialog.isHostChecked("gamma.example.com"));
+    const list_calls_before = fake.policy_list_calls;
+    const log_loads_before = fake.network_log_loads;
+    const approval_lists_before = fake.approval_list_calls;
+
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(!policy_backend.removed_was_resource);
+    try std.testing.expectEqualStrings(
+        "beta-deny-fresh",
+        policy_backend.removed_resource[0..policy_backend.removed_resource_len],
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 2), fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 2), policy_backend.allow_attempts);
+    try std.testing.expect(!dialog.isHostChecked("beta.example.com"));
+    try std.testing.expect(dialog.isHostChecked("gamma.example.com"));
+    try std.testing.expect(!dialog.isHostChecked("alpha.example.com"));
+    try std.testing.expectEqualStrings("\u{2713} Allowed beta.example.com", dialog.success().?);
+    try std.testing.expect(fake.policy_list_calls > list_calls_before);
+    try std.testing.expect(fake.network_log_loads > log_loads_before);
+    try std.testing.expect(fake.approval_list_calls > approval_lists_before);
+}
+
+test "NET-POL-001.I7 E2 batch allow refreshes on late conflict and confirm removes opposite rule, allows, unchecks" {
+    // @test(NET-POL-001.I7#f2e474de)
+    // @test(NET-POL-001.E2#7acc63a5)
+    const allocator = std.testing.allocator;
+    const initial_log =
+        "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
+        "{\"host\":\"alpha.example.com\",\"count\":1},{\"host\":\"beta.example.com\",\"count\":1}]}";
+    const refreshed_log =
+        "{\"updated_at\":null,\"allowed\":[{\"host\":\"alpha.example.com\",\"count\":1}],\"blocked\":[" ++
+        "{\"host\":\"beta.example.com\",\"count\":2},{\"host\":\"fresh.example.com\",\"count\":1}]}";
+    const late_ls =
+        "{\"rules\":[{\"id\":\"rule-late\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"beta.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}]}";
+    var early_fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = initial_log,
+        .approvals_json = "[]",
+        .events_json = "",
+    });
+    var late_fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = late_ls,
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+        .approvals_json = "[]",
+        .events_json = "",
+    });
+    var policy_backend = ConflictBackend{
+        .fake = &early_fake,
+        .conflicts_left = 1,
+        .late_fake = &late_fake,
+        .conflict_host = "beta.example.com",
+        .allow_updates_policy_log = refreshed_log,
+    };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), dialog.checkedHostCount());
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm, dialog.layer);
+    try std.testing.expect(dialog.pending_conflict_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.pending_conflict_message.?, "conflict") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, dialog.pending_conflict_message.?, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.pending_conflict_message.?, "hijack") == null);
+    try std.testing.expectEqual(@as(usize, 0), early_fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 0), late_fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 1), dialog.pending_opposite.items.len);
+    try std.testing.expectEqualStrings("rule-late", dialog.pending_opposite.items[0].id.?);
+    try std.testing.expect(!dialog.isHostChecked("alpha.example.com"));
+    try std.testing.expect(dialog.isHostChecked("beta.example.com"));
+    try expectRuleId(dialog.rules, "rule-late");
+    try expectConnectionHost(dialog.connections, "fresh.example.com", 1);
+    try expectConnectionHost(dialog.connections, "beta.example.com", 2);
+
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(!policy_backend.removed_was_resource);
+    try std.testing.expectEqualStrings(
+        "rule-late",
+        policy_backend.removed_resource[0..policy_backend.removed_resource_len],
+    );
+    try std.testing.expectEqual(@as(usize, 1), early_fake.rule_removals);
+    try std.testing.expectEqual(@as(usize, 2), early_fake.allow_calls);
+    try std.testing.expectEqual(@as(usize, 3), policy_backend.allow_attempts);
+    try std.testing.expectEqual(@as(usize, 0), dialog.checkedHostCount());
+    try std.testing.expect(!dialog.isHostChecked("beta.example.com"));
+    try std.testing.expectEqualStrings("\u{2713} Allowed beta.example.com", dialog.success().?);
+    try std.testing.expect(dialog.inlineError() == null);
+}
+
+test "NET-POL-001.I3 I8 batch allow rejects invalid flag-injection host alongside valid host" {
+    // @test(NET-POL-001.I3#6b8b9d92)
+    // @test(NET-POL-001.I8#dd84c5e2)
+    const allocator = std.testing.allocator;
+    const log_json =
+        "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
+        "{\"host\":\"alpha.example.com\",\"count\":1},{\"host\":\"-evil.example.com\",\"count\":1}]}";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = "[]",
+    });
+    var policy_backend = ConflictBackend{ .fake = &fake, .conflicts_left = 0 };
+    const sx = policy_backend.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 2), dialog.checkedHostCount());
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), policy_backend.allow_attempts);
+    try std.testing.expectEqual(@as(usize, 1), policy_backend.allow_host_count);
+    try std.testing.expectEqual(@as(usize, 1), fake.allow_calls);
+    try std.testing.expectEqualStrings(
+        "alpha.example.com",
+        ConflictBackend.recordedHost(&policy_backend.allow_hosts, &policy_backend.allow_host_lens, policy_backend.allow_host_count, 0),
+    );
+    try std.testing.expect(!dialog.isHostChecked("alpha.example.com"));
+    try std.testing.expect(dialog.isHostChecked("-evil.example.com"));
+    try std.testing.expectEqual(@as(usize, 1), dialog.checkedHostCount());
+    try std.testing.expectEqualStrings("\u{2713} Allowed 1/2", dialog.success().?);
+    const err_text = dialog.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "Allowed 1/2 (1 failed)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "invalid hostname: initial hyphen") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, err_text, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "hijack") == null);
+}
+
+test "NET-APR-001.I3 NetworkDialog renderer prioritizes notice over success for partial-skip approve" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-ok\",\"title\":\"Valid\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"ok-allow\",\"label\":\"Allow\"},{\"id\":\"ok-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-skip\",\"title\":\"Dismiss only\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"skip-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = json,
+    });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try dialog.handleKey(.{ .char = 'A' }, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), fake.approval_responses);
+    try std.testing.expect(dialog.approvals.success() != null);
+    try std.testing.expect(dialog.approvals.notice() != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.notice().?, "no grant option offered") != null);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+
+    const status_row: u16 = screen.height - 3;
+    const line = try screenRowText(allocator, &screen, status_row);
+    defer allocator.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, "skipped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "no grant option offered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\u{2713}") == null);
+    try std.testing.expectEqual(tui.tokens.warning_color.toVaxis(), screen.readCell(2, status_row).?.style.fg);
+}
+
+test "NET-APR-001.I3 NET-POL-001.I8 SessionDialogs vaxis Key space and Shift+A toggle both checklists" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(NET-POL-001.I8#dd84c5e2)
+    const allocator = std.testing.allocator;
+    const log_json =
+        "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
+        "{\"host\":\"alpha.example.com\",\"count\":1},{\"host\":\"beta.example.com\",\"count\":1}]}";
+    const apr_json =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = apr_json,
+        .events_json = "",
+    });
+    const sx = fake.asBackend();
+    const worker = try sandbox.events.EventWorker.start(allocator, sx, .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer worker.deinit();
+    var waited: usize = 0;
+    while (waited < 3000 and !(worker.summary().initialized and worker.summary().resync_generation > 0)) : (waited += 5) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = sx,
+        .worker = worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+    var controller = SessionDialogs.init();
+    defer controller.deinit();
+    const provider = controller.provider();
+    const open_fn = provider.vtable.open.?;
+    const key_fn = provider.vtable.key.?;
+    const space = vaxis.Key{ .codepoint = vaxis.Key.space };
+    const shift_a = vaxis.Key{ .codepoint = 'a', .shifted_codepoint = 'A', .mods = .{ .shift = true } };
+
+    open_fn(provider.ctx, &host, .approvals);
+    try std.testing.expectEqual(@as(usize, 2), controller.notifs.?.approvals.count());
+    key_fn(provider.ctx, &host, .approvals, space);
+    try std.testing.expect(controller.notifs.?.approvals.isChecked("apr-1"));
+    try std.testing.expectEqual(@as(usize, 1), controller.notifs.?.approvals.checkedCount());
+    key_fn(provider.ctx, &host, .approvals, shift_a);
+    try std.testing.expectEqual(@as(usize, 2), controller.notifs.?.approvals.checkedCount());
+    key_fn(provider.ctx, &host, .approvals, shift_a);
+    try std.testing.expectEqual(@as(usize, 0), controller.notifs.?.approvals.checkedCount());
+
+    open_fn(provider.ctx, &host, .network);
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.connectionCount());
+    key_fn(provider.ctx, &host, .network, space);
+    try std.testing.expect(controller.network.?.isHostChecked("alpha.example.com"));
+    try std.testing.expectEqual(@as(usize, 1), controller.network.?.checkedHostCount());
+    key_fn(provider.ctx, &host, .network, shift_a);
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.checkedHostCount());
+    key_fn(provider.ctx, &host, .network, shift_a);
+    try std.testing.expectEqual(@as(usize, 0), controller.network.?.checkedHostCount());
+
+    key_fn(provider.ctx, &host, .network, .{ .codepoint = vaxis.Key.tab });
+    key_fn(provider.ctx, &host, .network, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqual(Section.approvals, controller.network.?.section);
+    key_fn(provider.ctx, &host, .network, space);
+    try std.testing.expect(controller.network.?.approvals.isChecked("apr-1"));
+    try std.testing.expectEqual(@as(usize, 1), controller.network.?.approvals.checkedCount());
+    key_fn(provider.ctx, &host, .network, shift_a);
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.approvals.checkedCount());
+    key_fn(provider.ctx, &host, .network, shift_a);
+    try std.testing.expectEqual(@as(usize, 0), controller.network.?.approvals.checkedCount());
 }
