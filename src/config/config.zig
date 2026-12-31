@@ -1218,6 +1218,12 @@ test "CFG-HST-001.I8 and E1 saveSettings rejects invalid updates and leaves malf
         error.ConfigWriteFailed,
         saveSettings(std.testing.io, allocator, dir_path, .{ .split_position = .bottom }),
     );
+    var base_dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true });
+    defer base_dir.close(std.testing.io);
+    var base_it = base_dir.iterate();
+    while (try base_it.next(std.testing.io)) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, entry.name, ".tmp.") == null);
+    }
 }
 
 test "CFG-HST-001.I8 OOM: saveSettings frees all allocations on failure" {
@@ -1676,6 +1682,18 @@ test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid conf
     try std.testing.expectError(
         error.DuplicateShortcut,
         parse(allocator, "{\"host_shortcut\":\"Alt+H\",\"guest_shortcut\":\"ALT+h\"}", env),
+    );
+    try std.testing.expectError(
+        error.InvalidSplitPosition,
+        parse(allocator, "{\"split_position\":\"center\"}", env),
+    );
+    try std.testing.expectError(
+        error.InvalidSplitSizePercent,
+        parse(allocator, "{\"split_size_percent\":19}", env),
+    );
+    try std.testing.expectError(
+        error.InvalidSplitSizePercent,
+        parse(allocator, "{\"split_size_percent\":71}", env),
     );
     try std.testing.expectError(
         error.InvalidVmShell,
