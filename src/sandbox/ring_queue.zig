@@ -533,6 +533,12 @@ test "SBX-EVT-001.I5 SharedQueue is thread-safe across concurrent producers and 
         threads[t] = try std.Thread.spawn(.{}, TrackingProducer.run, .{ &shared, t * total_per_producer, &producers_done, &overflow_count });
     }
 
+    // Wait deterministically until producers trigger at least one overflow (3000 > 256)
+    // before the consumer begins draining concurrently with remaining pushes.
+    while (overflow_count.load(.acquire) == 0 and producers_done.load(.acquire) < producer_count) {
+        std.Thread.yield() catch {};
+    }
+
     // Consumer on main thread until producers done and queue drained.
     var local_buf: [64]backend.Event = undefined;
     var duplicate_or_out_of_range = false;

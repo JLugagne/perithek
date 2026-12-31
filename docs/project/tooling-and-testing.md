@@ -10,7 +10,7 @@ watches:
   - ".githooks/**"
   - ".github/workflows/**"
 hash_mode: raw
-code_hash: sha256:feeccf3f7752ac6dd453ebf089027e8f9b18616288fa11b280ad1a035102812b
+code_hash: sha256:9791cd2d2cf576fe9d808105fa846855b22900fef16e21c5bbea58ae7a08eb81
 ---
 
 # Perithek — Tooling, Docker, Shared Cache, CI & Hooks
@@ -29,7 +29,7 @@ Build, test, lint, coverage, release, and hook checks share one persistent Zig c
 
 - Host cache root: `${PERITHEK_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/perithek}` (`zig-global/`, `zig-local/`, `kcov/`).
 - Every run (main repo and every `.worktrees/<S-NN>-<SL-NN>` worktree) mounts `$PWD` to canonical `/workspace` and mounts `zig-global` / `zig-local` to `/cache/zig-global` and `/cache/zig-local`.
-- `build.zig` defines isolated per-domain test steps (`test-testutil`, `test-security` .. `test-secrets`, `test-integration`) with `has_side_effects = false`, skipping unchanged compilation and test runs; `sandbox` declares `testdata/sbx/help/` and `testdata/sbx/json/`, `folders` declares `testdata/sbxenv/{minimal,full,malformed}.yaml`, and `network` declares `testdata/sbx/json/real_v054_{policy_ls,policy_log,approval_ls}.json` as `fixture_inputs`. Use `scripts/test.sh --fresh` (`-Dforce-test=true`) for uncached close-out runs.
+- `build.zig` defines isolated per-domain test steps (`test-testutil`, `test-security` .. `test-secrets`, `test-integration`) with `has_side_effects = false`, skipping unchanged compilation and test runs; `sandbox` declares `testdata/sbx/help/` and `testdata/sbx/json/` (incl. `real_v054_secret_ls.json`), `folders` declares `testdata/sbxenv/{minimal,full,malformed}.yaml`, `network` declares `testdata/sbx/json/real_v054_{policy_ls,policy_log,approval_ls}.json`, `secrets` declares `testdata/sbx/json/{real_v054_secret_ls,secret_ls}.json`, and `integration` imports `vaxis` with `testdata/sbx/json/{events,real_v054_policy_ls,real_v054_policy_log,real_v054_approval_ls,real_v054_secret_ls}.json` as `fixture_inputs`. Use `scripts/test.sh --fresh` (`-Dforce-test=true`) for uncached close-out runs.
 
 ## CI, Releases & One-Line Install
 
