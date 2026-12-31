@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:70bace313ac60ec6fced06bd49356731aebedc199342557195517d688579f82b
+code_hash: sha256:fab99a24c4b0e2286ca72552d56c1d97ce63a878ab949546904c78a90b9ffc04
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -22,8 +22,8 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
 | `terminal` | `src/terminal/mod.zig` | `security`, `config`, `sandbox` (+ `ghostty-vt`, `vaxis`, libc) | `TRM-PTY-001..002`, `TRM-RND-001`, `TRM-CLI-001..002` |
 | `tui` | `src/tui/mod.zig` | `security`, `config`, `sandbox`, `terminal` (+ `vaxis`) | `TUI-NAV-001..002`, `TUI-IN-001`, `TUI-BAR-001`, `TUI-OSC-001` |
 | `folders` | `src/folders/mod.zig` | `security`, `config`, `sandbox`, `terminal`, `tui` (+ `vaxis`, `libyaml`, libc) | `FLD-STR-001`, `FLD-TPL-001`, `FLD-REC-001` |
-| `network` | `src/network/mod.zig` | `security`, `config`, `sandbox`, `tui` | `NET-APR-001`, `NET-NTF-001`, `NET-POL-001` |
-| `secrets` | `src/secrets/mod.zig` | `security`, `sandbox`, `folders`, `tui` | `CRT-MGT-001` |
+| `network` | `src/network/mod.zig` | `security`, `config`, `sandbox`, `tui` (+ `vaxis`) | `NET-APR-001`, `NET-NTF-001`, `NET-POL-001` |
+| `secrets` | `src/secrets/mod.zig` | `security`, `sandbox`, `folders`, `tui` (+ `vaxis`) | `CRT-MGT-001` |
 
 ## Implemented Module Files
 
@@ -58,19 +58,25 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/tui/router.zig` — bounded streaming `Router` (`TUI-IN-001`), `TerminalPort`/`OverlaySink` seams, `encodeKey`/`matchChord`, and 64 KiB partial-sequence cap.
   - `src/tui/status_bar.zig` — UTF-8/wide-column `StatusBarState`, `renderRow`, and `StatusBarRenderer`.
   - `src/tui/osc2.zig` — lazy `Osc2Controller` window title, unread reset, and `BEL` gating (`TUI-OSC-001`).
-  - `src/tui/session.zig` — live interactive session loop, bounded `ExitTail` diagnostics, and `runner()` returning `terminal.cli.SessionRunner`.
+  - `src/tui/session.zig` — live interactive session loop, bounded `ExitTail` diagnostics, `DialogHost`/`DialogProvider` seam, `OverlayState`, `runner()`, and `runnerWithProvider()` returning `terminal.cli.SessionRunner`.
 - `folders` (`src/folders/mod.zig`, links libc, imports `vaxis` and `yaml_c`/`libyaml`):
   - `src/folders/yaml_codec.zig` — `libyaml` AST codec hardened against duplicate keys, multi-doc streams, and alias bombs; enforces `writableEnvFiles: false` and template header comments (`FLD-STR-001`).
   - `src/folders/store.zig` — atomic temp/fsync/rename host store with fault-injection `Hooks`, `canonicalizeRequestMounts`, and `envStore()` implementing `terminal.cli.EnvStore`.
   - `src/folders/templates.zig` — alphabetical template discovery (`templates_dir`, home default, minimal blank) and `materialize` (`override`/`copy`, `FLD-TPL-001`).
   - `src/folders/template_dialog.zig` — `vaxis` two-pane startup template selection dialog (`Dialog`) and `picker()` implementing `terminal.cli.TemplatePicker`.
+- `network` (`src/network/mod.zig`, imports `vaxis`):
+  - `src/network/approvals.zig` — `ApprovalStore`/`ApprovalItem`, grant/dismiss option helpers, backend and event-worker sync, and counter updates (`NET-APR-001`).
+  - `src/network/notifications.zig` — bounded `NotificationFeed` with blocked-host deduplication, diagnostic entries, and selection/ack (`NET-NTF-001`).
+  - `src/network/notifs_dialog.zig` — `NotifsDialog`, `AllowHostCallback`, and `vaxis` `NotifsDialogRenderer` for approvals and notification feed.
+  - `src/network/policy.zig` — `RuleScope` classification, outer-deny shadowing, allow/deny/remove host actions, and conflict resolution (`NET-POL-001`).
+  - `src/network/network_dialog.zig` — `NetworkDialog` (connections/rules/approvals, filter, sub-form/confirm layers), `vaxis` `NetworkDialogRenderer`, and `SessionDialogs` implementing `tui.session.DialogProvider`.
 
 ## Composition Root & Integration Tests
 
-- `src/main.zig` is the sole composition root wiring all 8 domain modules into `perithek`; `main(init: std.process.Init) u8` dispatches CLI (`TRM-IN-001`, `TRM-IN-002`) via `terminal.cli.runFromInitWithHooks` with `folders.store.envStore()`, `folders.template_dialog.picker()`, and `tui.session.runner()`.
+- `src/main.zig` is the sole composition root wiring all 8 domain modules into `perithek`; `main(init: std.process.Init) u8` dispatches CLI (`TRM-IN-001`, `TRM-IN-002`) via `terminal.cli.runFromInitWithHooks` with `folders.store.envStore()`, `folders.template_dialog.picker()`, and `tui.session.runnerWithProvider(&provider)` backed by `network.network_dialog.SessionDialogs` (`NET-IN-001`).
 - `build.zig` and `build.zig.zon` pin `ghostty` (`vt-1.1.0`, `ghostty-vt` + `uucode`), `vaxis` (`v0.6.0` sharing Ghostty's `uucode`), and `libyaml` (`0.2.5`, `TDR-0003`) compiled via `buildLibyaml` + `b.addTranslateC` (`yaml_c`, no C stubs) and attached to `folders`.
 - `tests/integration.zig` wires cross-domain integration tests across all 7 `tropis` ingress points.
-- `testdata/sbx/help/`, `testdata/sbx/json/` (including `sbx v0.54.1` `events.json`), and `testdata/sbxenv/` (`minimal.yaml`, `full.yaml`, `malformed.yaml`) back `ADR-0002`, `SBX-BCK-001`, `SBX-EVT-001`, and `FLD-STR-001`.
+- `testdata/sbx/help/`, `testdata/sbx/json/` (including `sbx v0.54.1` `events.json` and `real_v054_{policy_ls,policy_log,approval_ls}.json`), and `testdata/sbxenv/` (`minimal.yaml`, `full.yaml`, `malformed.yaml`) back `ADR-0002`, `SBX-BCK-001`, `SBX-EVT-001`, `FLD-STR-001`, and `NET-APR-001`.
 
 ## Shared Test Primitives (Test-Only)
 
