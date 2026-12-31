@@ -770,8 +770,8 @@ fn writeReplyFd(fd: c_int, bytes: []const u8) void {
     }
 }
 
-/// @implements(TRM-PTY-002#c00c4f5d)
-/// @implements(TRM-PTY-002.I6#c6d3c4be)
+/// @implements(TRM-PTY-002#d71eab37)
+/// @implements(TRM-PTY-002.I6#1d5fc6d7)
 fn readerLoop(handle: *PtyHandle) void {
     switch (handle.impl) {
         .posix => |*real| {

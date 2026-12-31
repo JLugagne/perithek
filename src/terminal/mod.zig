@@ -11,6 +11,17 @@ pub const manager = @import("manager.zig");
 pub const vt = @import("vt.zig");
 pub const viewport = @import("viewport.zig");
 pub const splash = @import("splash.zig");
+/// Cross-module split layout/renderer helpers (`TRM-RND-001`, `TRM-PTY-002`).
+pub const SplitPosition = viewport.SplitPosition;
+pub const SplitFocus = viewport.SplitFocus;
+pub const SplitLayout = viewport.SplitLayout;
+pub const PaneRect = viewport.PaneRect;
+pub const computeSplitLayout = viewport.computeSplitLayout;
+pub const hitTestSplit = viewport.hitTestSplit;
+pub const hitTestSplitLayout = viewport.hitTestSplitLayout;
+pub const translateSplitMouse = viewport.translateSplitMouse;
+pub const translateSplitAgentMouse = viewport.translateSplitAgentMouse;
+pub const SplitEvent = manager.SplitEvent;
 pub const shell_init = @import("shell_init.zig");
 pub const cli = @import("cli.zig");
 pub const upgrade = @import("upgrade.zig");

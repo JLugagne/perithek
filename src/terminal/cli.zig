@@ -4746,7 +4746,7 @@ test "TRM-CLI-001.I1 and CFG-HST-001.I7 non-wrapper dispatch bypasses config; in
 }
 
 test "CFG-HST-001.E1 malformed host config fails before terminal init for interactive launch" {
-    // @test(CFG-HST-001.E1#9eae27f6)
+    // @test(CFG-HST-001.E1#ea4f0369)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

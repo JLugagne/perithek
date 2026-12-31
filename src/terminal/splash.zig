@@ -221,7 +221,7 @@ pub const SplashRenderer = struct {
     /// Draw the centered startup splash screen into the viewport window
     /// (`rows 0 .. H - 2`), falling back to a compact text line when the
     /// viewport is smaller than 32 columns or 16 rows.
-    /// @implements(TRM-RND-001.I7#51c99666)
+    /// @implements(TRM-RND-001.I7#45d2e166)
     /// @implements(SEC-DSP-001.I1#537d2660)
     pub fn draw(
         self: *SplashRenderer,
@@ -230,6 +230,17 @@ pub const SplashRenderer = struct {
         sandbox_name: []const u8,
     ) Error!void {
         _ = self.arena.reset(.retain_capacity);
+        return self.drawNoReset(win, agent_name, sandbox_name);
+    }
+
+    /// Draw the agent splash without resetting the renderer arena so multiple
+    /// splash panes composed into one frame retain borrowed grapheme slices.
+    pub fn drawNoReset(
+        self: *SplashRenderer,
+        win: vaxis.Window,
+        agent_name: []const u8,
+        sandbox_name: []const u8,
+    ) Error!void {
         if (win.width == 0 or win.height == 0) return;
         prepareBackdrop(win);
 
@@ -255,7 +266,7 @@ pub const SplashRenderer = struct {
 
     /// Draw the centered lazy-VM splash screen into the floating VM inner
     /// window, clearing automatically on the first VM PTY output byte.
-    /// @implements(TRM-RND-001.I7#51c99666)
+    /// @implements(TRM-RND-001.I7#45d2e166)
     /// @implements(SEC-DSP-001.I1#537d2660)
     pub fn drawVm(
         self: *SplashRenderer,
@@ -263,6 +274,15 @@ pub const SplashRenderer = struct {
         sandbox_name: []const u8,
     ) Error!void {
         _ = self.arena.reset(.retain_capacity);
+        return self.drawVmNoReset(win, sandbox_name);
+    }
+
+    /// Draw the VM/split splash without resetting the renderer arena.
+    pub fn drawVmNoReset(
+        self: *SplashRenderer,
+        win: vaxis.Window,
+        sandbox_name: []const u8,
+    ) Error!void {
         if (win.width == 0 or win.height == 0) return;
         prepareBackdrop(win);
 
@@ -279,6 +299,27 @@ pub const SplashRenderer = struct {
         }
         const label = std.fmt.allocPrint(arena_alloc, "Starting VM shell in {s}...", .{clean_sandbox}) catch return error.OutOfMemory;
         try self.paintSplash(win, label, false);
+    }
+
+    /// Draw the startup splash for the docked split console pane.
+    /// @implements(TRM-RND-001.I7#45d2e166)
+    /// @implements(SEC-DSP-001.I1#537d2660)
+    pub fn drawSplit(
+        self: *SplashRenderer,
+        win: vaxis.Window,
+        sandbox_name: []const u8,
+    ) Error!void {
+        _ = self.arena.reset(.retain_capacity);
+        return self.drawSplitNoReset(win, sandbox_name);
+    }
+
+    /// Draw the split splash without resetting the renderer arena.
+    pub fn drawSplitNoReset(
+        self: *SplashRenderer,
+        win: vaxis.Window,
+        sandbox_name: []const u8,
+    ) Error!void {
+        return self.drawVmNoReset(win, sandbox_name);
     }
 };
 
@@ -334,7 +375,7 @@ fn screenTextBytes(screen: *const vaxis.Screen, buf: []u8) []const u8 {
 }
 
 test "TRM-RND-001.I7 splash rasterizes logo.svg colors into half-blocks with centered status label" {
-    // @test(TRM-RND-001.I7#51c99666)
+    // @test(TRM-RND-001.I7#45d2e166)
     const allocator = std.testing.allocator;
     var renderer = SplashRenderer.init(allocator);
     defer renderer.deinit();
@@ -389,7 +430,7 @@ test "TRM-RND-001.I7 splash rasterizes logo.svg colors into half-blocks with cen
 }
 
 test "TRM-RND-001.I7 compact splash fallback renders text only on small viewports" {
-    // @test(TRM-RND-001.I7#51c99666)
+    // @test(TRM-RND-001.I7#45d2e166)
     const allocator = std.testing.allocator;
     var renderer = SplashRenderer.init(allocator);
     defer renderer.deinit();
@@ -419,7 +460,7 @@ test "TRM-RND-001.I7 compact splash fallback renders text only on small viewport
 }
 
 test "TRM-RND-001.I7 SEC-DSP-001.I1 SEC-DSP-001.E1 splash sanitizes fields independently before formatting" {
-    // @test(TRM-RND-001.I7#51c99666)
+    // @test(TRM-RND-001.I7#45d2e166)
     // @test(SEC-DSP-001.I1#537d2660)
     // @test(SEC-DSP-001.E1#827c213d)
     const allocator = std.testing.allocator;
@@ -463,7 +504,7 @@ test "TRM-RND-001.I7 SEC-DSP-001.I1 SEC-DSP-001.E1 splash sanitizes fields indep
 }
 
 test "TRM-RND-001.I7 splash OOM paths free arena and allocations" {
-    // @test(TRM-RND-001.I7#51c99666)
+    // @test(TRM-RND-001.I7#45d2e166)
     const Impl = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var renderer = SplashRenderer.init(allocator);
@@ -485,7 +526,7 @@ test "TRM-RND-001.I7 splash OOM paths free arena and allocations" {
 }
 
 test "TRM-RND-001.I7 drawVm renders logo, sanitized VM status and compact fallback" {
-    // @test(TRM-RND-001.I7#51c99666)
+    // @test(TRM-RND-001.I7#45d2e166)
     // @test(SEC-DSP-001.I1#537d2660)
     const allocator = std.testing.allocator;
     var renderer = SplashRenderer.init(allocator);
@@ -550,4 +591,54 @@ test "TRM-RND-001.I7 drawVm renders logo, sanitized VM status and compact fallba
             try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "\u{2588}"));
         }
     }
+}
+
+test "TRM-RND-001.I7 drawSplit renders split splash with sanitized VM status and compact fallback" {
+    // @test(TRM-RND-001.I7#45d2e166)
+    // @test(SEC-DSP-001.I1#537d2660)
+    const allocator = std.testing.allocator;
+    var renderer = SplashRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{
+        .rows = 13,
+        .cols = 120,
+        .x_pixel = 0,
+        .y_pixel = 0,
+    });
+    defer screen.deinit(allocator);
+    screen.cursor_vis = true;
+    try renderer.drawSplit(testWindow(&screen), "demo\x1b]0;HIDDEN_SPLIT\x07\u{202E}");
+
+    const coral = vaxis.Color{ .rgb = .{ 0xFA, 0x5D, 0x34 } };
+    var saw_coral = false;
+    for (0..screen.height) |row| {
+        for (0..screen.width) |col| {
+            const cell = screen.readCell(@intCast(col), @intCast(row)).?;
+            if (std.mem.eql(u8, cell.char.grapheme, "\u{2580}") or
+                std.mem.eql(u8, cell.char.grapheme, "\u{2584}") or
+                std.mem.eql(u8, cell.char.grapheme, "\u{2588}"))
+            {
+                if (cell.style.fg.eql(coral) or cell.style.bg.eql(coral)) saw_coral = true;
+            }
+        }
+    }
+    // 120x13 is compact because rows < 16; must render fallback text only.
+    try std.testing.expect(!saw_coral);
+    try std.testing.expect(screenTextContains(&screen, "perithek \u{00B7} Starting VM..."));
+    try std.testing.expect(!screen.cursor_vis);
+    var buf: [4096]u8 = undefined;
+    const all = screenTextBytes(&screen, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, all, "HIDDEN_SPLIT") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, all, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, all, 0x07) == null);
+
+    var large = try vaxis.Screen.init(allocator, .{
+        .rows = 24,
+        .cols = 80,
+        .x_pixel = 0,
+        .y_pixel = 0,
+    });
+    defer large.deinit(allocator);
+    try renderer.drawSplit(testWindow(&large), "demo");
+    try std.testing.expect(screenTextContains(&large, "Starting VM shell in demo..."));
 }

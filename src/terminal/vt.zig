@@ -65,8 +65,8 @@ pub const MouseEvent = struct {
 };
 
 /// Headless libghostty-vt emulator dedicated to one PTY.
-/// @implements(TRM-RND-001#8cf23ba6)
-/// @implements(TRM-RND-001.I2#8271e72e)
+/// @implements(TRM-RND-001#e5595f0b)
+/// @implements(TRM-RND-001.I2#992eb584)
 /// @implements(TRM-RND-001.I4#d56173be)
 /// @implements(TRM-RND-001.I5#14897ac3)
 /// @implements(TRM-RND-001.I6#04709488)
@@ -144,7 +144,7 @@ pub const VtState = struct {
     }
 
     /// Feed a PTY output chunk into the persistent VT stream parser.
-    /// @implements(TRM-RND-001#8cf23ba6)
+    /// @implements(TRM-RND-001#e5595f0b)
     pub fn feed(self: *VtState, bytes: []const u8) Error!void {
         var reply_buf: [pending_reply_capacity]u8 = undefined;
         var reply_len: usize = 0;
