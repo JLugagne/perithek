@@ -164,6 +164,23 @@ pub const ToastStack = struct {
     }
 
     fn insertFront(self: *ToastStack, card: Card) void {
+        if (self.count == max_visible and card.kind != .approval) {
+            var victim: ?usize = null;
+            var i: usize = self.count;
+            while (i > 0) {
+                i -= 1;
+                if (self.cards[i].kind != .approval) {
+                    victim = i;
+                    break;
+                }
+            }
+            if (victim) |idx| {
+                self.removeAt(idx);
+            } else {
+                // All visible slots are persistent approvals: drop the transient card.
+                return;
+            }
+        }
         const keep = @min(self.count, max_visible - 1);
         var i: usize = keep;
         while (i > 0) : (i -= 1) {
@@ -578,6 +595,50 @@ test "TUI-NTF-001.I3 colors and TTLs: danger blocked/diagnostic 6s, warning appr
     stack.pushApproval("apr-2", "Second");
     stack.clearBlockedOnApprovalsOpen();
     try expectEqual(@as(usize, 0), stack.visibleCount());
+}
+
+test "TUI-NTF-001.I3 persistent approval cards survive transient blocked pressure at capacity" {
+    // @test(TUI-NTF-001.I3#350d358e)
+    const allocator = std.testing.allocator;
+    var stack = ToastStack.init(allocator);
+    defer stack.deinit();
+    stack.pushApproval("apr-keep", "Allow network access");
+    stack.pushBlocked("one.example.com", 1000);
+    stack.pushBlocked("two.example.com", 1001);
+    stack.pushBlocked("three.example.com", 1002);
+    try expectEqual(max_visible, stack.visibleCount());
+
+    var approval_seen = false;
+    var blocked_seen: usize = 0;
+    for (0..stack.visibleCount()) |idx| {
+        const card = stack.cardAt(idx).?;
+        if (card.kind == .approval and std.mem.eql(u8, card.id(), "apr-keep")) approval_seen = true;
+        if (card.kind == .blocked) blocked_seen += 1;
+    }
+    try expect(approval_seen);
+    try expectEqual(@as(usize, 2), blocked_seen);
+    // Oldest non-approval card was evicted, not the persistent approval.
+    for (0..stack.visibleCount()) |idx| {
+        const card = stack.cardAt(idx).?;
+        try expect(std.mem.indexOf(u8, card.host(), "one.example.com") == null);
+    }
+    stack.resolveApproval("apr-keep");
+    try expectEqual(@as(usize, 2), stack.visibleCount());
+    for (0..stack.visibleCount()) |idx| {
+        try expect(stack.cardAt(idx).?.kind == .blocked);
+    }
+
+    // When all slots are approvals, transient cards must not evict them.
+    var approval_only = ToastStack.init(allocator);
+    defer approval_only.deinit();
+    approval_only.pushApproval("a1", "First");
+    approval_only.pushApproval("a2", "Second");
+    approval_only.pushApproval("a3", "Third");
+    approval_only.pushBlocked("overflow.example.com", 2000);
+    try expectEqual(max_visible, approval_only.visibleCount());
+    for (0..approval_only.visibleCount()) |idx| {
+        try expect(approval_only.cardAt(idx).?.kind == .approval);
+    }
 }
 
 test "TUI-NTF-001.I4 SEC-DSP-001 sanitizes fields independently, truncates display columns and suppress rules" {

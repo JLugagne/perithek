@@ -544,7 +544,7 @@ pub const OverlayState = struct {
             },
             .recreation_started => {
                 self.recreation_base_generation = self.worker.summary().resync_generation;
-                if (self.toast_stack) |stack| stack.clearBlockedOnApprovalsOpen();
+                if (self.toast_stack) |stack| stack.clearAll();
                 self.osc2_ctl.resetForRecreation();
                 if (self.provider) |provider| {
                     if (provider.vtable.notice) |notice_fn| {
@@ -715,6 +715,20 @@ fn drawDialogPlaceholder(root_win: vaxis.Window, layout: menu.ChromeLayout, focu
 fn clampU32(value: anytype) u32 {
     if (value > std.math.maxInt(u32)) return std.math.maxInt(u32);
     return @intCast(value);
+}
+
+fn drawPausedNotice(win: vaxis.Window) void {
+    win.clear();
+    win.hideCursor();
+    if (win.width == 0 or win.height == 0) return;
+    const notice = terminal.viewport.notice_text;
+    const count = @min(@as(usize, win.width), notice.len);
+    for (0..count) |i| {
+        win.writeCell(@intCast(i), 0, .{
+            .char = .{ .grapheme = notice[i .. i + 1], .width = 1 },
+            .style = .{ .bold = true },
+        });
+    }
 }
 
 fn displayVt(mgr: *terminal.manager.Manager, router: *router_mod.Router) ?*terminal.vt.VtState {
@@ -914,9 +928,11 @@ fn runSessionLoop(
         .x_pixel = 0,
         .y_pixel = 0,
     }) catch return .{ .exit_code = 1 };
-    if (!mgr.agentHasOutput()) {
+    if (vp.layout.paused) {
+        drawPausedNotice(vx.window());
+    } else if (!mgr.agentHasOutput()) {
         const root_win = vx.window();
-        const vp_win = if (vp.layout.paused) root_win else root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
+        const vp_win = root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
         splash_renderer.draw(vp_win, request.plan.resolved_agent, request.plan.resolved_name.slice()) catch return .{ .exit_code = 1 };
     }
     vx.render(&frame_aw.writer) catch return .{ .exit_code = 1 };
@@ -1151,10 +1167,8 @@ fn runSessionLoop(
         const agent_has_output = mgr.agentHasOutput();
         const show_vm = (mode == .vm or ((mode == .menu or mode == .dialog) and router.returnTarget() == .vm)) and
             mgr.vmVt() != null;
-        if (!agent_has_output) {
-            splash_renderer.draw(vp_win, request.plan.resolved_agent, request.plan.resolved_name.slice()) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-            };
+        if (vp.layout.paused) {
+            drawPausedNotice(vp_win);
         } else if (show_vm) {
             vp.drawFloatingVmFrame(
                 vp_win,
@@ -1165,6 +1179,10 @@ fn runSessionLoop(
             ) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Failed,
+            };
+        } else if (!agent_has_output) {
+            splash_renderer.draw(vp_win, request.plan.resolved_agent, request.plan.resolved_name.slice()) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
             };
         } else if (displayVt(&mgr, &router)) |vt_state| {
             vp.drawIntoWindow(vp_win, vt_state) catch |err| return switch (err) {
@@ -2345,4 +2363,234 @@ test "FLD-REC-001.I6 E2 session routes recreation retry notice and records exit_
     try expectEqual(@as(?u8, 1), host.exit_with_code);
     try expectEqualStrings("template.yaml", host.env_paths[0]);
     try expectEqualStrings("./sbxenv.yaml", host.local_sbxenv_path);
+}
+
+test "TUI-NTF-001.I5 session OverlayState.hostHitTest hits visible toast card and status bar hitboxes only" {
+    // @test(TUI-NTF-001.I5#4c0ef8a2)
+    // @test(TUI-BAR-001.I5#7c76be02)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = "[]" });
+    var backend = NoticeTestBackend{ .inner = fake.asBackend(), .events = &.{} };
+    const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+        .sandbox_name = "my-box",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        backend.shutdown.store(true, .release);
+        worker.deinit();
+    }
+    var rec = RecordingOscWriter{};
+    var ctl = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "opencode",
+        .sandbox = "my-box",
+        .writer = rec.port(),
+    });
+    defer ctl.deinit();
+
+    var toasts = toast.ToastStack.init(allocator);
+    defer toasts.deinit();
+    var bar = status_bar.StatusBarRenderer.init(allocator);
+    defer bar.deinit();
+    var overlay = OverlayState{
+        .worker = worker,
+        .osc2_ctl = &ctl,
+        .toast_stack = &toasts,
+        .bar_renderer = &bar,
+    };
+    const sink = overlay.sink();
+    const host_hit = sink.vtable.hostHitTest.?;
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const win = vaxis.Window{
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = 80,
+        .height = 24,
+        .screen = &screen,
+    };
+
+    toasts.pushBlocked("toast.example.com", 1000);
+    try toasts.draw(win, 80, 24, false);
+    const rect = toasts.cardAt(0).?.hitbox orelse return error.TestUnexpectedResult;
+    try expect(host_hit(sink.ctx, rect.x + 1, rect.y + 1));
+    try expect(!host_hit(sink.ctx, rect.x + rect.width, rect.y));
+    try expect(!host_hit(sink.ctx, rect.x, rect.y -| 1));
+
+    // Hidden toast cards clear hitboxes.
+    try toasts.draw(win, 80, 24, true);
+    try expect(!host_hit(sink.ctx, rect.x + 1, rect.y + 1));
+
+    // Status bar approval and unread hitboxes are hit on the bottom row only.
+    var bar_state = status_bar.StatusBarState{
+        .focus = .agent,
+        .sandbox_name = "my-box",
+        .agent_name = "opencode",
+        .open_approvals = 2,
+        .unread_count = 5,
+    };
+    try bar.drawIntoWindow(win, &bar_state);
+    const apr_span = bar.hitboxes.apr orelse return error.TestUnexpectedResult;
+    const unread_span = bar.hitboxes.unread orelse return error.TestUnexpectedResult;
+    try expect(host_hit(sink.ctx, apr_span.start, bar.hitboxes.row));
+    try expect(host_hit(sink.ctx, apr_span.end - 1, bar.hitboxes.row));
+    try expect(host_hit(sink.ctx, unread_span.start, bar.hitboxes.row));
+    try expect(!host_hit(sink.ctx, 0, bar.hitboxes.row));
+    try expect(!host_hit(sink.ctx, apr_span.start, bar.hitboxes.row - 1));
+}
+
+test "TUI-NTF-001.I4 session OverlayState.handleNotice clears toasts on approvals open and recreation" {
+    // @test(TUI-NTF-001.I4#5f13f5b9)
+    // @test(TUI-NTF-001.I3#350d358e)
+    // @test(FLD-REC-001.I6#38d831ed)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = "[]" });
+    var backend = NoticeTestBackend{ .inner = fake.asBackend(), .events = &.{} };
+    const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+        .sandbox_name = "my-box",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        backend.shutdown.store(true, .release);
+        worker.deinit();
+    }
+    var rec = RecordingOscWriter{};
+    var ctl = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "opencode",
+        .sandbox = "my-box",
+        .writer = rec.port(),
+    });
+    defer ctl.deinit();
+
+    var toasts = toast.ToastStack.init(allocator);
+    defer toasts.deinit();
+    var overlay = OverlayState{
+        .worker = worker,
+        .osc2_ctl = &ctl,
+        .toast_stack = &toasts,
+    };
+
+    toasts.pushApproval("apr-1", "Allow network access");
+    toasts.pushBlocked("evil.example.com", 1000);
+    toasts.pushDiagnostic("daemon offline", 1000);
+    overlay.handleNotice(.{ .kind = .dialog_opened, .dialog_kind = .approvals });
+    try expect(ctl.dialog_open);
+    try expectEqual(@as(usize, 1), toasts.visibleCount());
+    try expect(toasts.cardAt(0).?.kind == .diagnostic);
+
+    toasts.pushApproval("apr-2", "Allow network access");
+    toasts.pushBlocked("evil2.example.com", 1100);
+    const gen_before = worker.summary().resync_generation;
+    overlay.handleNotice(.{ .kind = .recreation_started, .dialog_kind = .folders });
+    try expectEqual(gen_before, overlay.recreation_base_generation.?);
+    try expectEqual(@as(usize, 0), toasts.visibleCount());
+    overlay.handleNotice(.{ .kind = .dialog_closed, .dialog_kind = .approvals });
+    try expect(!ctl.dialog_open);
+}
+
+test "TUI-NTF-001.I2 session drainLiveEvents gates toast creation on startup completion and resolves approvals" {
+    // @test(TUI-NTF-001.I2#d0bd8dfa)
+    // @test(TUI-NTF-001.I3#350d358e)
+    const allocator = std.testing.allocator;
+    const event_lines = [_][]const u8{
+        "{\"id\":\"e1\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"dup.example.com\"}}",
+        "{\"id\":\"e2\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"dup.example.com\"}}",
+        "{\"id\":\"e3\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{\"host\":\"other.example.com\"}}",
+        "{\"id\":\"keep-apr\",\"type\":\"approval.resolved\",\"sandbox_name\":\"my-box\"}",
+    };
+    const CountingProvider = struct {
+        count: usize = 0,
+        fn event(ctx: ?*anyopaque, _: *DialogHost, _: *const sandbox.backend.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+        }
+        const vtable = DialogProvider.VTable{ .event = event };
+    };
+
+    // Disabled: events forward to provider but spawn no toasts and resolve no approvals.
+    {
+        var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = "[]" });
+        var backend = NoticeTestBackend{ .inner = fake.asBackend(), .events = event_lines[0..] };
+        backend.released.store(event_lines.len, .release);
+        const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+            .sandbox_name = "my-box",
+            .io = std.testing.io,
+            .stream_mode = .backend_vtable,
+            .initial_backoff_ms = 10,
+            .max_backoff_ms = 20,
+        });
+        defer {
+            backend.shutdown.store(true, .release);
+            worker.deinit();
+        }
+        var waited: usize = 0;
+        while (waited < 3000 and worker.summary().queue_len < event_lines.len) : (waited += 5) {
+            sleepMs(5);
+        }
+        try expect(worker.summary().queue_len >= event_lines.len);
+
+        var counting = CountingProvider{};
+        const provider = DialogProvider{ .ctx = &counting, .vtable = &CountingProvider.vtable };
+        var toasts = toast.ToastStack.init(allocator);
+        defer toasts.deinit();
+        toasts.pushApproval("keep-apr", "Allow network access");
+        var dummy_host: DialogHost = undefined;
+        const drained = drainLiveEvents(worker, &provider, &dummy_host, &toasts, 1000, false);
+        try expect(drained >= event_lines.len);
+        try expectEqual(drained, counting.count);
+        try expectEqual(@as(usize, 1), toasts.visibleCount());
+        try expect(toasts.cardAt(0).?.kind == .approval);
+    }
+
+    // Enabled: deduplicates blocked hosts and resolves approval cards on close events.
+    {
+        var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = "[]" });
+        var backend = NoticeTestBackend{ .inner = fake.asBackend(), .events = event_lines[0..] };
+        backend.released.store(event_lines.len, .release);
+        const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+            .sandbox_name = "my-box",
+            .io = std.testing.io,
+            .stream_mode = .backend_vtable,
+            .initial_backoff_ms = 10,
+            .max_backoff_ms = 20,
+        });
+        defer {
+            backend.shutdown.store(true, .release);
+            worker.deinit();
+        }
+        var waited: usize = 0;
+        while (waited < 3000 and worker.summary().queue_len < event_lines.len) : (waited += 5) {
+            sleepMs(5);
+        }
+        try expect(worker.summary().queue_len >= event_lines.len);
+
+        var counting = CountingProvider{};
+        const provider = DialogProvider{ .ctx = &counting, .vtable = &CountingProvider.vtable };
+        var toasts = toast.ToastStack.init(allocator);
+        defer toasts.deinit();
+        toasts.pushApproval("keep-apr", "Allow network access");
+        var dummy_host: DialogHost = undefined;
+        const drained = drainLiveEvents(worker, &provider, &dummy_host, &toasts, 1000, true);
+        try expect(drained >= event_lines.len);
+        try expectEqual(drained, counting.count);
+        try expectEqual(@as(usize, 2), toasts.visibleCount());
+        var dup_count: ?u32 = null;
+        var other_seen = false;
+        for (0..toasts.visibleCount()) |idx| {
+            const card = toasts.cardAt(idx).?;
+            try expect(card.kind == .blocked);
+            if (std.mem.eql(u8, card.host(), "dup.example.com")) dup_count = card.count;
+            if (std.mem.eql(u8, card.host(), "other.example.com")) other_seen = true;
+        }
+        try expectEqual(@as(?u32, 2), dup_count);
+        try expect(other_seen);
+    }
 }

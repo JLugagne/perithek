@@ -858,7 +858,17 @@ pub const Router = struct {
     pub fn handleMouse(self: *Router, event: PtyMouseEvent) Error!Outcome {
         switch (self.focus.mode) {
             .agent, .vm => {
-                if (try self.maybeOpenApprovalsFromHitbox(event)) return .dialog_opened;
+                const host_hit = if (self.overlay.vtable.hostHitTest) |hit_test|
+                    hit_test(self.overlay.ctx, event.col, event.row)
+                else
+                    false;
+                if (host_hit) {
+                    if (event.button == .left and event.action == .press) {
+                        try self.openDialogForHost(.approvals);
+                        return .dialog_opened;
+                    }
+                    return .mouse_ignored;
+                }
                 const target = focus.PtyTarget.fromFocus(self.focus.mode).?;
                 if (self.isTargetBlocked(target)) {
                     try self.pollLifecycleAndApply();
@@ -2020,20 +2030,35 @@ test "TUI-NAV-001.I4 I5 TUI-BAR-001.I5 S3 TUI-NTF-001.I5 S2 host mouse click ope
     try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
     try expectEqual(@as(usize, 0), ft.mouse_calls);
 
-    // Esc closes; non-left or release clicks do not open, from AGENT they follow normal routing.
+    // Esc closes; while host_hit is true, non-left/release/motion/wheel events
+    // are absorbed with zero calls to the PTY mouse port.
     _ = try r.handleKey(charByteKey(vaxis.Key.escape));
     try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .right, .action = .press }));
+    try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .release }));
+    try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .none, .action = .motion }));
+    try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .wheel_up, .action = .press }));
+    try expectEqual(@as(usize, 0), ft.mouse_calls);
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+
+    // Outside host hitboxes, the same events forward to the PTY normally.
+    fo.host_hit = false;
+    try expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .press }));
     try expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 70, .row = 23, .button = .right, .action = .press }));
     try expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .release }));
-    try expectEqual(@as(usize, 2), ft.mouse_calls);
-    try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expectEqual(@as(usize, 3), ft.mouse_calls);
     const pty_mouse_after_nonleft = ft.mouse_calls;
+    fo.host_hit = true;
 
-    // From VM mode the same status-bar hitbox opens approvals and returns to VM on close.
+    // From VM mode the same status-bar hitbox absorbs non-left and opens approvals on left press, returning to VM on close.
     _ = try r.handleKey(altChar('g'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
+    try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .right, .action = .press }));
+    try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .release }));
+    try expectEqual(pty_mouse_after_nonleft, ft.mouse_calls);
     try expectEqual(Outcome.dialog_opened, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .press }));
     try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
+    try expectEqual(pty_mouse_after_nonleft, ft.mouse_calls);
     _ = try r.handleKey(charByteKey(vaxis.Key.escape));
     try expectEqual(focus.Focus.vm, r.currentFocus());
 

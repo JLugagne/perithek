@@ -62,7 +62,8 @@ pub fn classifyScope(rule: *const sandbox.backend.PolicyRule) RuleScope {
     return .global;
 }
 
-fn ruleBelongsToSandbox(rule: *const sandbox.backend.PolicyRule, active_sandbox: []const u8) bool {
+/// True when a sandbox-scoped rule targets `active_sandbox` (or targets all sandboxes).
+pub fn ruleBelongsToSandbox(rule: *const sandbox.backend.PolicyRule, active_sandbox: []const u8) bool {
     const scope = rule.scope orelse return false;
     if (std.mem.startsWith(u8, scope, "sandbox:")) {
         return std.mem.eql(u8, scope["sandbox:".len..], active_sandbox);
@@ -208,14 +209,17 @@ fn resourceMatchesHost(resource: []const u8, host: []const u8) bool {
     return hostPatternMatches(pattern.host, target.host);
 }
 
-fn ruleMatchesHost(rule: *const sandbox.backend.PolicyRule, host: []const u8) bool {
+/// True when any resource pattern of `rule` matches `host` (host:port <-> bare host,
+/// `*.` / `**.` globs, and IPv6 bracket normalization).
+pub fn ruleMatchesHost(rule: *const sandbox.backend.PolicyRule, host: []const u8) bool {
     for (rule.resources) |resource| {
         if (resourceMatchesHost(resource, host)) return true;
     }
     return false;
 }
 
-fn isImplicitFallbackDeny(rule: *const sandbox.backend.PolicyRule) bool {
+/// True for sbx's implicit `default-deny-all` fallback rule.
+pub fn isImplicitFallbackDeny(rule: *const sandbox.backend.PolicyRule) bool {
     if (rule.id) |id| {
         if (std.mem.eql(u8, id, "default-deny-all")) return true;
     }

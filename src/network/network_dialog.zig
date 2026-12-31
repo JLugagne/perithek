@@ -952,40 +952,6 @@ pub const NetworkDialogRenderer = struct {
         return @intCast(@min(total, std.math.maxInt(u16)));
     }
 
-    fn globMatch(pattern: []const u8, text: []const u8) bool {
-        var p: usize = 0;
-        var t: usize = 0;
-        var star: ?usize = null;
-        var match_t: usize = 0;
-        while (t < text.len) {
-            if (p < pattern.len and (pattern[p] == '?' or std.ascii.eqlIgnoreCase(pattern[p .. p + 1], text[t .. t + 1]))) {
-                p += 1;
-                t += 1;
-            } else if (p < pattern.len and pattern[p] == '*') {
-                star = p;
-                p += 1;
-                match_t = t;
-            } else if (star) |s| {
-                p = s + 1;
-                match_t += 1;
-                t = match_t;
-            } else {
-                return false;
-            }
-        }
-        while (p < pattern.len and pattern[p] == '*') p += 1;
-        return p == pattern.len;
-    }
-
-    fn resourceMatchesHost(resource: []const u8, host: []const u8) bool {
-        const pattern = sandbox.resync.normalizeBaselineHost(resource);
-        const target = sandbox.resync.normalizeBaselineHost(host);
-        if (pattern.len == 0 or target.len == 0) return false;
-        if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, "**")) return true;
-        if (std.mem.indexOfAny(u8, pattern, "*?") != null) return globMatch(pattern, target);
-        return std.ascii.eqlIgnoreCase(pattern, target);
-    }
-
     const BadgeMatch = struct { is_allow: bool, id: ?[]const u8 };
 
     fn looksLikeUuid(id: []const u8) bool {
@@ -1003,14 +969,9 @@ pub const NetworkDialogRenderer = struct {
             if (rule.status) |status| {
                 if (!std.ascii.eqlIgnoreCase(status, "active")) continue;
             }
-            var matched = false;
-            for (rule.resources) |resource| {
-                if (resourceMatchesHost(resource, host)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) continue;
+            if (policy.isImplicitFallbackDeny(rule)) continue;
+            if (policy.classifyScope(rule) == .sandbox and !policy.ruleBelongsToSandbox(rule, dialog.sandbox_name)) continue;
+            if (!policy.ruleMatchesHost(rule, host)) continue;
             if (std.ascii.eqlIgnoreCase(rule.decision, "deny")) {
                 deny = true;
                 if (deny_id == null) deny_id = rule.id;
@@ -1114,7 +1075,7 @@ pub const NetworkDialogRenderer = struct {
         for (tabs, 0..) |tab, idx| {
             if (idx > 0) {
                 if (tab_col < win.width) {
-                    const written_gap = drawCleanText(win, tab_col, 2, "  ", win.width - tab_col, tui.tokens.text_secondary, bg, false);
+                    const written_gap = drawCleanText(win, tab_col, 2, "  ", inner_x + inner_w -| tab_col, tui.tokens.text_secondary, bg, false);
                     tab_col += @intCast(written_gap);
                 }
             }
@@ -1205,7 +1166,7 @@ pub const NetworkDialogRenderer = struct {
                                     }
                                 }
                             }
-                            const decision_txt = if (std.mem.eql(u8, rule.decision, "deny")) "DENY" else "ALLOW";
+                            const decision_txt = if (std.ascii.eqlIgnoreCase(rule.decision, "deny")) "DENY" else "ALLOW";
                             const line = std.fmt.allocPrint(
                                 arena,
                                 "{s}[{s}] {s}  {s}  {s}{s}",
@@ -1983,6 +1944,40 @@ fn gatherScreen(allocator: std.mem.Allocator, screen: *vaxis.Screen) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn screenRowText(allocator: std.mem.Allocator, screen: *vaxis.Screen, row: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var col: u16 = 0;
+    while (col < screen.width) : (col += 1) {
+        const cell = screen.readCell(col, row).?;
+        if (cell.char.grapheme.len > 0) try out.appendSlice(allocator, cell.char.grapheme);
+        if (cell.char.width == 2) col += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn screenRowHasStyledAscii(screen: *vaxis.Screen, row: u16, needle: []const u8, fg: tui.tokens.Rgb) bool {
+    if (needle.len == 0 or needle.len > screen.width) return false;
+    var start_col: u16 = 0;
+    while (start_col + needle.len <= screen.width) : (start_col += 1) {
+        var matched = true;
+        for (needle, 0..) |byte, i| {
+            const cell = screen.readCell(start_col + @as(u16, @intCast(i)), row) orelse {
+                matched = false;
+                break;
+            };
+            if (cell.char.width != 1 or cell.char.grapheme.len != 1 or cell.char.grapheme[0] != byte or
+                !cell.style.fg.eql(fg.toVaxis()))
+            {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
 fn expectCellSafe(grapheme: []const u8) !void {
     try std.testing.expect(std.unicode.utf8ValidateSlice(grapheme));
     try std.testing.expect(std.mem.indexOfScalar(u8, grapheme, 0x1b) == null);
@@ -2542,6 +2537,114 @@ test "NET-POL-001.S1 S2 renderer shows success feedback line and live [ALLOWED]/
     defer allocator.free(rules_text);
     try std.testing.expect(std.mem.indexOf(u8, rules_text, "[sandbox] ALLOW  network  api.example.com") != null);
     try std.testing.expect(std.mem.indexOf(u8, rules_text, "11111111-2222-3333-4444-555555555555") == null);
+}
+
+test "NET-POL-001.S1 S2 I4 badges skip default-deny-all and other-sandbox rules and match host:443" {
+    // @test(NET-POL-001.S1#b9ae69c5)
+    // @test(NET-POL-001.S2#92b4d3dc)
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    const allocator = std.testing.allocator;
+    const log_json = "{\"allowed\":[" ++
+        "{\"host\":\"api.example.com\",\"count\":2}," ++
+        "{\"host\":\"img.cdn.example.com\",\"count\":1}," ++
+        "{\"host\":\"foreign.example.com\",\"count\":1}]," ++
+        "\"blocked\":[" ++
+        "{\"host\":\"neutral.example.com\",\"count\":1}," ++
+        "{\"host\":\"evil.example.com\",\"count\":3}]}";
+    const ls_json = "{\"rules\":[" ++
+        "{\"id\":\"allow-api\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.example.com:443\",\"*.cdn.example.com:443\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}," ++
+        "{\"id\":\"deny-evil\",\"scope\":\"global\",\"applies_to\":\"all\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"evil.example.com\"],\"editable\":false,\"status\":\"active\"}," ++
+        "{\"id\":\"foreign-allow\",\"scope\":\"sandbox:other-sandbox\",\"applies_to\":\"sandbox:other-sandbox\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"foreign.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}," ++
+        "{\"id\":\"default-deny-all\",\"name\":\"default-deny-all\",\"policy_name\":\"default-deny-all\",\"scope\":\"global\",\"applies_to\":\"all\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"**\"],\"editable\":false,\"status\":\"active\",\"provenance\":{\"created_via\":\"default\"}}]}";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = ls_json,
+        .approvals_json = "[]",
+    });
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(fake.asBackend());
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 140, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+
+    var api_ok = false;
+    var cdn_ok = false;
+    var foreign_ok = false;
+    var neutral_ok = false;
+    var evil_ok = false;
+    for (0..screen.height) |row_usize| {
+        const row: u16 = @intCast(row_usize);
+        const line = try screenRowText(allocator, &screen, row);
+        defer allocator.free(line);
+        if (std.mem.indexOf(u8, line, "api.example.com") != null) {
+            api_ok = std.mem.indexOf(u8, line, "[ALLOWED]") != null and
+                std.mem.indexOf(u8, line, "[DENIED]") == null and
+                std.mem.indexOf(u8, line, "default-deny-all") == null and
+                screenRowHasStyledAscii(&screen, row, "[ALLOWED]", tui.tokens.success_color);
+        } else if (std.mem.indexOf(u8, line, "img.cdn.example.com") != null) {
+            cdn_ok = std.mem.indexOf(u8, line, "[ALLOWED]") != null and
+                std.mem.indexOf(u8, line, "[DENIED]") == null and
+                screenRowHasStyledAscii(&screen, row, "[ALLOWED]", tui.tokens.success_color);
+        } else if (std.mem.indexOf(u8, line, "foreign.example.com") != null) {
+            foreign_ok = std.mem.indexOf(u8, line, "[ALLOWED]") == null and
+                std.mem.indexOf(u8, line, "[DENIED]") == null;
+        } else if (std.mem.indexOf(u8, line, "neutral.example.com") != null) {
+            neutral_ok = std.mem.indexOf(u8, line, "[ALLOWED]") == null and
+                std.mem.indexOf(u8, line, "[DENIED]") == null and
+                std.mem.indexOf(u8, line, "default-deny-all") == null;
+        } else if (std.mem.indexOf(u8, line, "evil.example.com") != null) {
+            evil_ok = std.mem.indexOf(u8, line, "[DENIED]") != null and
+                std.mem.indexOf(u8, line, "[ALLOWED]") == null and
+                screenRowHasStyledAscii(&screen, row, "[DENIED]", tui.tokens.danger_color);
+        }
+    }
+    try std.testing.expect(api_ok);
+    try std.testing.expect(cdn_ok);
+    try std.testing.expect(foreign_ok);
+    try std.testing.expect(neutral_ok);
+    try std.testing.expect(evil_ok);
+
+    // Active Rules formats deny decisions case-insensitively.
+    for (dialog.rules) |*rule| {
+        if (rule.id) |id| {
+            if (std.mem.eql(u8, id, "deny-evil")) {
+                @memcpy(rule.decision[0..4], "DENY");
+            }
+        }
+    }
+    dialog.section = .rules;
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const rules_text = try gatherScreen(allocator, &screen);
+    defer allocator.free(rules_text);
+    try std.testing.expect(std.mem.indexOf(u8, rules_text, "[global] DENY  network  evil.example.com") != null);
+}
+
+test "NET-POL-001.I8 I4 narrow modal keeps right border intact on tab row" {
+    // @test(NET-POL-001.I8#b340ad02)
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = "{\"allowed\":[],\"blocked\":[{\"host\":\"api.example.com\",\"count\":1}]}",
+        .policy_ls_json = "{\"rules\":[{\"id\":\"r1\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.example.com\"],\"editable\":true,\"status\":\"active\"}]}",
+        .approvals_json = "[]",
+    });
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(fake.asBackend());
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 12, .cols = 40, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqualStrings("\u{2502}", screen.readCell(39, 2).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{2502}", screen.readCell(0, 2).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256E}", screen.readCell(39, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256F}", screen.readCell(39, 11).?.char.grapheme);
 }
 
 test "NET-POL-001.I8 Active Rules remove success feedback and Enter approves in Approvals tab" {

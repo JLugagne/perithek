@@ -130,6 +130,15 @@ pub const StatusBarRenderer = struct {
         const cells = allocator.alloc(Cell, win.width) catch return error.OutOfMemory;
         for (cells) |*cell| cell.* = .{};
         try fillRow(allocator, allocator, cells, state, &self.hitboxes);
+        const x_shift: u16 = @intCast(@max(@as(i32, win.x_off), 0));
+        if (x_shift != 0) {
+            if (self.hitboxes.apr) |span| {
+                self.hitboxes.apr = .{ .start = span.start +| x_shift, .end = span.end +| x_shift };
+            }
+            if (self.hitboxes.unread) |span| {
+                self.hitboxes.unread = .{ .start = span.start +| x_shift, .end = span.end +| x_shift };
+            }
+        }
         const child = win.child(.{
             .x_off = 0,
             .y_off = win.height - 1,
@@ -391,8 +400,16 @@ fn renderStandard(
 ) Error!void {
     try drawBadge(cells, arena, state.focus);
 
-    const unread_seg = Seg{ .text = unread, .fg = tokens.danger_color, .bold = true };
-    const apr_seg = Seg{ .text = apr, .fg = tokens.warning_color, .bold = true };
+    const unread_seg = Seg{
+        .text = unread,
+        .fg = if (state.unread_count == 0) tokens.success_color else tokens.danger_color,
+        .bold = true,
+    };
+    const apr_seg = Seg{
+        .text = apr,
+        .fg = if (state.open_approvals == 0) tokens.success_color else tokens.warning_color,
+        .bold = true,
+    };
     const offline_seg = Seg{ .text = "OFFLINE", .fg = tokens.danger_color, .bg = tokens.danger_bg, .bold = true };
     const hints_seg = Seg{ .text = hints, .fg = tokens.text_secondary };
 
@@ -464,8 +481,16 @@ fn renderNarrow(
 ) Error!void {
     try drawBadge(cells, arena, state.focus);
     const offline_seg = Seg{ .text = "OFFLINE", .fg = tokens.danger_color, .bg = tokens.danger_bg, .bold = true };
-    const apr_seg = Seg{ .text = apr, .fg = tokens.warning_color, .bold = true };
-    const unread_seg = Seg{ .text = unread_short, .fg = tokens.danger_color, .bold = true };
+    const apr_seg = Seg{
+        .text = apr,
+        .fg = if (state.open_approvals == 0) tokens.success_color else tokens.warning_color,
+        .bold = true,
+    };
+    const unread_seg = Seg{
+        .text = unread_short,
+        .fg = if (state.unread_count == 0) tokens.success_color else tokens.danger_color,
+        .bold = true,
+    };
 
     var right: [3]Seg = undefined;
     var rc: usize = 0;
@@ -541,11 +566,20 @@ fn fillRow(
     ) catch "";
 
     var apr_buf: [64]u8 = undefined;
-    const apr = std.fmt.bufPrint(&apr_buf, "▲ {d} apr", .{state.open_approvals}) catch "";
+    const apr: []const u8 = if (state.open_approvals == 0)
+        "✓ 0 apr"
+    else
+        std.fmt.bufPrint(&apr_buf, "▲ {d} apr", .{state.open_approvals}) catch "";
     var unread_buf: [64]u8 = undefined;
-    const unread_full = std.fmt.bufPrint(&unread_buf, "✕ {d} unread", .{state.unread_count}) catch "";
+    const unread_full: []const u8 = if (state.unread_count == 0)
+        "✓ 0 unread"
+    else
+        std.fmt.bufPrint(&unread_buf, "✕ {d} unread", .{state.unread_count}) catch "";
     var unread_short_buf: [64]u8 = undefined;
-    const unread_short = std.fmt.bufPrint(&unread_short_buf, "✕ {d}", .{state.unread_count}) catch "";
+    const unread_short: []const u8 = if (state.unread_count == 0)
+        "✓ 0"
+    else
+        std.fmt.bufPrint(&unread_short_buf, "✕ {d}", .{state.unread_count}) catch "";
 
     if (cells.len >= min_standard_width) {
         try renderStandard(cells, arena, state, sbx, agent, tpl_buf, apr, unread_full, final_hints, hitboxes);
@@ -857,10 +891,29 @@ test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render 
                 try expect(std.mem.indexOf(u8, text, " apr") != null);
                 try expect(std.mem.indexOf(u8, text, " unread") != null);
                 try expect(std.mem.indexOf(u8, text, " menu · ") != null);
+                if (state.open_approvals == 0) {
+                    try expect(std.mem.indexOf(u8, text, "✓ 0 apr") != null);
+                } else {
+                    try expect(std.mem.indexOf(u8, text, "▲ ") != null);
+                }
+                if (state.unread_count == 0) {
+                    try expect(std.mem.indexOf(u8, text, "✓ 0 unread") != null);
+                } else {
+                    try expect(std.mem.indexOf(u8, text, "✕ ") != null);
+                }
                 if (state.offline) try expect(std.mem.indexOf(u8, text, "OFFLINE") != null);
             } else if (width >= 48) {
                 try expect(std.mem.indexOf(u8, text, " apr") != null);
-                try expect(std.mem.indexOf(u8, text, "✕ ") != null);
+                if (state.open_approvals == 0) {
+                    try expect(std.mem.indexOf(u8, text, "✓ 0 apr") != null);
+                } else {
+                    try expect(std.mem.indexOf(u8, text, "▲ ") != null);
+                }
+                if (state.unread_count == 0) {
+                    try expect(std.mem.indexOf(u8, text, "✓ 0") != null);
+                } else {
+                    try expect(std.mem.indexOf(u8, text, "✕ ") != null);
+                }
                 try expect(std.mem.indexOf(u8, text, "tpl:") == null);
                 try expect(std.mem.indexOf(u8, text, "Alt+") == null);
                 try expect(std.mem.indexOf(u8, text, "Ctrl+") == null);
@@ -1109,7 +1162,14 @@ test "TUI-BAR-001.I4 property: UTF-8/wide/combining states render and draw with 
 test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standard and narrow" {
     // @test(TUI-BAR-001.I5#7c76be02)
     const allocator = std.testing.allocator;
-    const Case = struct { width: u16, state: StatusBarState };
+    const Case = struct {
+        width: u16,
+        state: StatusBarState,
+        apr_text: []const u8,
+        unread_text: []const u8,
+        apr_fg: Rgb,
+        unread_fg: Rgb,
+    };
     const cases = [_]Case{
         .{ .width = 100, .state = .{
             .focus = .agent,
@@ -1118,7 +1178,14 @@ test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standar
             .template_name = "zig.yaml",
             .open_approvals = 2,
             .unread_count = 5,
-        } },
+        }, .apr_text = "▲ 2 apr", .unread_text = "✕ 5 unread", .apr_fg = tokens.warning_color, .unread_fg = tokens.danger_color },
+        .{ .width = 100, .state = .{
+            .focus = .agent,
+            .sandbox_name = "claude-demo",
+            .agent_name = "claude",
+            .open_approvals = 0,
+            .unread_count = 0,
+        }, .apr_text = "✓ 0 apr", .unread_text = "✓ 0 unread", .apr_fg = tokens.success_color, .unread_fg = tokens.success_color },
         .{ .width = 55, .state = .{
             .focus = .vm,
             .sandbox_name = "claude-demo-long-box",
@@ -1126,7 +1193,15 @@ test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standar
             .offline = true,
             .open_approvals = 12,
             .unread_count = 7,
-        } },
+        }, .apr_text = "▲ 12 apr", .unread_text = "✕ 7", .apr_fg = tokens.warning_color, .unread_fg = tokens.danger_color },
+        .{ .width = 55, .state = .{
+            .focus = .vm,
+            .sandbox_name = "claude-demo-long-box",
+            .agent_name = "opencode",
+            .offline = true,
+            .open_approvals = 0,
+            .unread_count = 0,
+        }, .apr_text = "✓ 0 apr", .unread_text = "✓ 0", .apr_fg = tokens.success_color, .unread_fg = tokens.success_color },
     };
     for (cases) |case| {
         var screen = try vaxis.Screen.init(allocator, .{ .rows = 4, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
@@ -1140,18 +1215,8 @@ test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standar
         try expectEqual(row, renderer.hitboxes.row);
         try std.testing.expect(apr_span.end > apr_span.start);
         try std.testing.expect(unread_span.end > unread_span.start);
-
-        // Verify exact rendered marker columns and count text inside each span.
-        var apr_marker: ?u16 = null;
-        var unread_marker: ?u16 = null;
-        for (0..screen.width) |col_usize| {
-            const col: u16 = @intCast(col_usize);
-            const g = screen.readCell(col, row).?.char.grapheme;
-            if (std.mem.eql(u8, g, "▲")) apr_marker = col;
-            if (std.mem.eql(u8, g, "✕")) unread_marker = col;
-        }
-        try expectEqual(apr_span.start, apr_marker.?);
-        try expectEqual(unread_span.start, unread_marker.?);
+        try expect(screen.readCell(apr_span.start, row).?.style.fg.eql(case.apr_fg.toVaxis()));
+        try expect(screen.readCell(unread_span.start, row).?.style.fg.eql(case.unread_fg.toVaxis()));
 
         var apr_buf: [64]u8 = undefined;
         var used: usize = 0;
@@ -1162,8 +1227,7 @@ test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standar
             used += g.len;
         }
         const apr_text = apr_buf[0..used];
-        try std.testing.expect(std.mem.startsWith(u8, apr_text, "▲ "));
-        try std.testing.expect(std.mem.endsWith(u8, apr_text, " apr"));
+        try std.testing.expectEqualStrings(case.apr_text, apr_text);
 
         var unread_buf: [64]u8 = undefined;
         used = 0;
@@ -1174,7 +1238,7 @@ test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standar
             used += g.len;
         }
         const unread_text = unread_buf[0..used];
-        try std.testing.expect(std.mem.startsWith(u8, unread_text, "✕ "));
+        try std.testing.expectEqualStrings(case.unread_text, unread_text);
 
         try expect(renderer.hitTestApprovalsOrUnread(apr_span.start, row));
         try expect(renderer.hitTestApprovalsOrUnread(apr_span.end - 1, row));
@@ -1185,6 +1249,43 @@ test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standar
         try expect(!renderer.hitTestApprovalsOrUnread(apr_span.start, row - 1));
         try expect(!renderer.hitTestApprovalsOrUnread(0, row));
     }
+}
+
+test "TUI-BAR-001.I5 offsets recorded hitbox column spans by win.x_off" {
+    // @test(TUI-BAR-001.I5#7c76be02)
+    const allocator = std.testing.allocator;
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 6, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const win = vaxis.Window{
+        .x_off = 12,
+        .y_off = 1,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = 80,
+        .height = 2,
+        .screen = &screen,
+    };
+    const state = StatusBarState{
+        .focus = .agent,
+        .sandbox_name = "claude-demo",
+        .agent_name = "claude",
+        .open_approvals = 2,
+        .unread_count = 5,
+    };
+    var renderer = StatusBarRenderer.init(allocator);
+    defer renderer.deinit();
+    try renderer.drawIntoWindow(win, &state);
+    const row: u16 = 2;
+    try expectEqual(row, renderer.hitboxes.row);
+    const apr_span = renderer.hitboxes.apr orelse return error.TestUnexpectedResult;
+    const unread_span = renderer.hitboxes.unread orelse return error.TestUnexpectedResult;
+    try expect(apr_span.start >= 12);
+    try expect(unread_span.start >= 12);
+    try std.testing.expectEqualStrings("▲", screen.readCell(apr_span.start, row).?.char.grapheme);
+    try std.testing.expectEqualStrings("✕", screen.readCell(unread_span.start, row).?.char.grapheme);
+    try expect(renderer.hitTestApprovalsOrUnread(apr_span.start, row));
+    try expect(renderer.hitTestApprovalsOrUnread(unread_span.start, row));
+    try expect(!renderer.hitTestApprovalsOrUnread(apr_span.start - 12, row));
 }
 
 test "TUI-BAR-001 status bar render and draw are OOM safe" {
