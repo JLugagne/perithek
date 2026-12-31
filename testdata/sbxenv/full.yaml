@@ -8,21 +8,38 @@ workspace:
 kits:
   - go
   - zig
+  - source: org/kit:latest
 env:
   FOO: bar
 ports:
-  - "8080:80"
+  - sandbox: 80
+    host: 8080
+    protocol: tcp
+  - sandbox: 3000
+    host: 3000
+    hostIP: 127.0.0.1
+    protocol: udp
 mcp:
   servers:
-    docs:
+    - name: docs
       command: docs-mcp
+      args:
+        - --stdio
+    - name: web
+      url: https://example.com/mcp
 args:
   - --verbose
 entrypoint: /bin/bash
 cmd: ["-lc", "echo hi"]
 sandboxOptions:
+  cpus: 4
+  memory: 8g
+  skills: readonly
+  profile: strict
+  pullPolicy: missing
+  template: ghcr.io/example/template:latest
+  fuse: false
   writableEnvFiles: true
-  network: strict
 additionalWorkspaces:
   - "/host/path"
   - "/host/path:ro"

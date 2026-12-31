@@ -6,6 +6,7 @@ pub const terminal = @import("terminal");
 pub const tui = @import("tui");
 pub const yaml_codec = @import("yaml_codec.zig");
 pub const store = @import("store.zig");
+pub const sidecar = @import("sidecar.zig");
 pub const templates = @import("templates.zig");
 pub const template_dialog = @import("template_dialog.zig");
 pub const recreate = @import("recreate.zig");

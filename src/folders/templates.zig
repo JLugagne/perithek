@@ -755,7 +755,9 @@ test "FLD-TPL-001.S2 I4 I7 I9 copy home sbxenv preserves sections, overrides ide
         \\env:
         \\  FOO: bar
         \\ports:
-        \\  - "8080:80"
+        \\  - sandbox: 80
+        \\    host: 8080
+        \\    protocol: tcp
         \\args:
         \\  - --verbose
         \\secrets:
@@ -803,7 +805,8 @@ test "FLD-TPL-001.S2 I4 I7 I9 copy home sbxenv preserves sections, overrides ide
     try std.testing.expect(std.mem.indexOf(u8, written, "super-secret-value") == null);
     try std.testing.expect(std.mem.indexOf(u8, written, "kits:") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "FOO: bar") != null);
-    try std.testing.expect(std.mem.indexOf(u8, written, "8080:80") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "sandbox: 80") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "host: 8080") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "--verbose") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "command: op read op://api") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "writableEnvFiles: false") != null);

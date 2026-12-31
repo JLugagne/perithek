@@ -1,0 +1,8 @@
+schemaVersion: "1"
+template: "team.yaml"
+policies:
+  allow:
+    - "api.github.com"
+    - "registry.npmjs.org"
+  deny:
+    - "telemetry.example.com"

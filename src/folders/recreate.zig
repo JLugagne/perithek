@@ -292,7 +292,14 @@ fn mapStoreError(err: branch_store.Error) WriteError {
 fn mapCodecError(err: yaml_codec.Error) WriteError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.MalformedYaml, error.InvalidWorkspaceMount, error.InvalidSecret => error.MalformedEnvironment,
+        error.MalformedYaml,
+        error.InvalidWorkspaceMount,
+        error.InvalidSecret,
+        error.InvalidSandboxOptions,
+        error.InvalidPort,
+        error.InvalidKit,
+        error.InvalidMcpServer,
+        => error.MalformedEnvironment,
         error.InvalidTemplateHeader, error.SerializationFailed => error.WriteFailed,
     };
 }
@@ -436,7 +443,7 @@ fn replaceAdditionalWorkspaces(
 /// Atomically replace the local `additionalWorkspaces` list, preserving all
 /// unrelated fields, template header, and enforcing `writableEnvFiles: false`.
 /// @implements(FLD-REC-001.I6#38d831ed)
-/// @implements(FLD-STR-001.I2#f68e7901)
+/// @implements(FLD-STR-001.I2#ddf5179e)
 pub fn writeLocalMounts(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -499,7 +506,7 @@ test "FLD-REC-001.I6 writeLocalMounts preserves unrelated fields, template heade
         \\  - go
         \\sandboxOptions:
         \\  writableEnvFiles: true
-        \\  network: strict
+        \\  profile: strict
         \\additionalWorkspaces:
         \\  - /old/mount
         \\secrets:
@@ -525,7 +532,7 @@ test "FLD-REC-001.I6 writeLocalMounts preserves unrelated fields, template heade
     defer allocator.free(written);
     try expect(std.mem.startsWith(u8, written, "# perithek-template: team.yaml\n"));
     try expect(std.mem.indexOf(u8, written, "kits:") != null);
-    try expect(std.mem.indexOf(u8, written, "network: strict") != null);
+    try expect(std.mem.indexOf(u8, written, "profile: strict") != null);
     try expect(std.mem.indexOf(u8, written, "writableEnvFiles: false") != null);
     try expect(std.mem.indexOf(u8, written, "writableEnvFiles: true") == null);
     try expect(std.mem.indexOf(u8, written, "/old/mount") == null);
@@ -674,6 +681,7 @@ test "FLD-REC-001.I6 writeLocalMounts is OOM-safe with multiple mounts under che
     try expect(std.mem.startsWith(u8, written, "# perithek-template: team.yaml\n"));
     try expect(std.mem.indexOf(u8, written, "target: /workspace/data") != null);
     try expect(std.mem.indexOf(u8, written, "readOnly: true") != null);
+    try expect(std.mem.indexOf(u8, written, "path: ") != null);
     try expect(std.mem.indexOf(u8, written, "writableEnvFiles: false") != null);
 }
 

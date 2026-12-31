@@ -1,28 +1,19 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const security = @import("security");
 const terminal = @import("terminal");
 const yaml_codec = @import("yaml_codec.zig");
+const sidecar = @import("sidecar.zig");
 
 /// Default project-local sbxenv path (`FLD-STR-001.I1`).
 pub const default_local_path = "./sbxenv.yaml";
 
 const max_file_bytes: usize = 1024 * 1024;
-var temp_counter: std.atomic.Value(u64) = .init(0);
 
 /// Fault-injection point for atomic write testing (`FLD-STR-001.E1`).
-pub const Fault = enum {
-    none,
-    temp_create,
-    write,
-    fsync,
-    rename,
-};
+pub const Fault = sidecar.Fault;
 
 /// Test hooks for simulating host filesystem write failures.
-pub const Hooks = struct {
-    fault: Fault = .none,
-};
+pub const Hooks = sidecar.Hooks;
 
 /// Explicit domain error set for the sbxenv YAML store.
 pub const Error = error{
@@ -40,9 +31,9 @@ pub const Store = struct {
     hooks: Hooks = .{},
 
     /// Reads local `sbxenv.yaml`, deep-merging a referenced template when present.
-    /// @implements(FLD-STR-001#d281651c)
-    /// @implements(FLD-STR-001.I2#f68e7901)
-    /// @implements(FLD-STR-001.I5#c8c4fdbc)
+    /// @implements(FLD-STR-001#5de09ca8)
+    /// @implements(FLD-STR-001.I2#ddf5179e)
+    /// @implements(FLD-STR-001.I5#a175150d)
     pub fn readMerged(
         self: *const Store,
         io: std.Io,
@@ -69,7 +60,18 @@ pub const Store = struct {
         };
         defer local_doc.deinit(allocator);
 
-        const filename = local_doc.templateFilename() orelse {
+        const resolved_template = sidecar.resolveTemplateFilename(
+            allocator,
+            io,
+            local_path,
+            local_doc.templateFilename(),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return error.ReadFailed,
+            else => return error.MalformedEnvironment,
+        };
+        defer if (resolved_template) |value| allocator.free(value);
+        const filename = resolved_template orelse {
             return buildSnapshot(allocator, &local_doc, local_path, null);
         };
         yaml_codec.validateTemplateFilename(filename) catch return error.MalformedEnvironment;
@@ -104,10 +106,10 @@ pub const Store = struct {
 
     /// Atomically updates local `sbxenv.yaml`, preserving unrelated fields.
     /// @implements(FLD-STR-001.I1#be3ad2ba)
-    /// @implements(FLD-STR-001.I2#f68e7901)
+    /// @implements(FLD-STR-001.I2#ddf5179e)
     /// @implements(FLD-STR-001.I3#4a010857)
     /// @implements(FLD-STR-001.I4#4239a88c)
-    /// @implements(FLD-STR-001.I5#c8c4fdbc)
+    /// @implements(FLD-STR-001.I5#a175150d)
     /// @implements(FLD-STR-001.I6#64748f7d)
     /// @implements(FLD-STR-001.I7#bf29ba59)
     /// @implements(FLD-STR-001.E1#7520aeac)
@@ -380,61 +382,13 @@ pub fn atomicWrite(
 ) Error!void {
     // @implements(FLD-STR-001.I4#4239a88c)
     // @implements(FLD-STR-001.E1#7520aeac)
-    if (target_path.len == 0) return error.WriteFailed;
-    const basename = std.fs.path.basename(target_path);
-    if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) {
-        return error.WriteFailed;
-    }
-    const dirname_raw = std.fs.path.dirname(target_path) orelse ".";
-    const dirname = if (dirname_raw.len == 0) "." else dirname_raw;
-
-    if (hooks.fault == .temp_create) return error.WriteFailed;
-
-    const counter = temp_counter.fetchAdd(1, .monotonic);
-    const pid = std.c.getpid();
-    const temp_name = std.fmt.allocPrint(allocator, ".{s}.tmp.{d}.{d}", .{ basename, pid, counter }) catch return error.OutOfMemory;
-    defer allocator.free(temp_name);
-    const temp_path = if (std.mem.eql(u8, dirname, "."))
-        allocator.dupe(u8, temp_name) catch return error.OutOfMemory
-    else
-        std.fs.path.join(allocator, &.{ dirname, temp_name }) catch return error.OutOfMemory;
-    defer allocator.free(temp_path);
-
-    var file = std.Io.Dir.cwd().createFile(io, temp_path, .{
-        .exclusive = true,
-        .truncate = true,
-    }) catch return error.WriteFailed;
-    var file_open = true;
-    var temp_exists = true;
-    errdefer {
-        if (file_open) file.close(io);
-        if (temp_exists) std.Io.Dir.cwd().deleteFile(io, temp_path) catch {};
-    }
-
-    if (hooks.fault == .write) return error.WriteFailed;
-    file.writeStreamingAll(io, bytes) catch return error.WriteFailed;
-
-    if (hooks.fault == .fsync) return error.FsyncFailed;
-    file.sync(io) catch return error.FsyncFailed;
-
-    file.close(io);
-    file_open = false;
-
-    if (hooks.fault == .rename) return error.RenameFailed;
-    std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), target_path, io) catch return error.RenameFailed;
-    temp_exists = false;
-
-    syncDirectoryBestEffort(io, dirname);
-}
-
-fn syncDirectoryBestEffort(io: std.Io, dirname: []const u8) void {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
-    const dir = if (std.fs.path.isAbsolute(dirname))
-        std.Io.Dir.openDirAbsolute(io, dirname, .{}) catch return
-    else
-        std.Io.Dir.cwd().openDir(io, dirname, .{}) catch return;
-    defer dir.close(io);
-    _ = std.c.fsync(dir.handle);
+    return sidecar.atomicWrite(io, allocator, target_path, bytes, hooks) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.WriteFailed => error.WriteFailed,
+        error.FsyncFailed => error.FsyncFailed,
+        error.RenameFailed => error.RenameFailed,
+        else => error.WriteFailed,
+    };
 }
 
 fn testAbsPath(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, sub: []const u8) ![]u8 {
@@ -711,7 +665,7 @@ test "FLD-STR-001.I7 validates host, realpath canonical and container target pat
 }
 
 test "FLD-STR-001.I5 updates preserve header, file name, workspace clone, sections and writableEnvFiles false" {
-    // @test(FLD-STR-001.I5#c8c4fdbc)
+    // @test(FLD-STR-001.I5#a175150d)
     // @test(FLD-STR-001.I6#64748f7d)
     // @test(FLD-STR-001.I4#4239a88c)
     const allocator = std.testing.allocator;
@@ -731,7 +685,7 @@ test "FLD-STR-001.I5 updates preserve header, file name, workspace clone, sectio
         \\  - go
         \\sandboxOptions:
         \\  writableEnvFiles: true
-        \\  network: strict
+        \\  profile: strict
         \\additionalWorkspaces:
         \\  - "/host/shorthand:ro"
         \\
@@ -758,7 +712,7 @@ test "FLD-STR-001.I5 updates preserve header, file name, workspace clone, sectio
     try std.testing.expect(std.mem.indexOf(u8, updated, "temporary-cli-name") == null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "clone: true") != null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "kits:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, updated, "network: strict") != null);
+    try std.testing.expect(std.mem.indexOf(u8, updated, "profile: strict") != null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "writableEnvFiles: false") != null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "writableEnvFiles: true") == null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "path: /host/shorthand") != null);
@@ -777,7 +731,7 @@ test "FLD-STR-001.I5 updates preserve header, file name, workspace clone, sectio
 }
 
 test "FLD-STR-001.I5 existing template overlay write preserves header and template-owned fields" {
-    // @test(FLD-STR-001.I5#c8c4fdbc)
+    // @test(FLD-STR-001.I5#a175150d)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -812,7 +766,7 @@ test "FLD-STR-001.I5 existing template overlay write preserves header and templa
 }
 
 test "FLD-STR-001 OOM: readMerged cleans up local and template allocations on failure" {
-    // @test(FLD-STR-001.I5#c8c4fdbc)
+    // @test(FLD-STR-001.I5#a175150d)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -886,8 +840,8 @@ test "FLD-STR-001.I1 envStore seam writes fresh local file with defaults and rea
 }
 
 test "FLD-STR-001.I2 readMerged merges template and local additionalWorkspaces with later-wins dedup" {
-    // @test(FLD-STR-001.I2#f68e7901)
-    // @test(FLD-STR-001.I5#c8c4fdbc)
+    // @test(FLD-STR-001.I2#ddf5179e)
+    // @test(FLD-STR-001.I5#a175150d)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -960,4 +914,104 @@ test "FLD-TPL-001.E1 readMerged returns typed errors for absent/malformed templa
         .data = "schemaVersion: [unclosed\na: 1\n",
     });
     try std.testing.expectError(error.MalformedEnvironment, store.readMerged(std.testing.io, allocator, local_path, templates_dir));
+}
+
+test "FLD-STR-001.I5 FLD-POL-001.I3 readMerged prefers sidecar template and falls back to legacy header" {
+    // @test(FLD-STR-001.I5#a175150d)
+    // @test(FLD-POL-001.I3#74a2488c)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nname: sidecar-template\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/legacy.yaml",
+        .data = "schemaVersion: 1\nname: legacy-template\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "# perithek-template: legacy.yaml\nschemaVersion: 1\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"team.yaml\"\npolicies:\n  allow:\n    - api.github.com\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const expected_team = try std.fmt.allocPrint(allocator, "{s}/team.yaml", .{templates_dir});
+    defer allocator.free(expected_team);
+    const expected_legacy = try std.fmt.allocPrint(allocator, "{s}/legacy.yaml", .{templates_dir});
+    defer allocator.free(expected_legacy);
+
+    const store = Store{};
+    var snap = try store.readMerged(std.testing.io, allocator, local_path, templates_dir);
+    defer snap.deinit(allocator);
+    try std.testing.expectEqualStrings("sidecar-template", snap.name.?);
+    try std.testing.expectEqual(@as(usize, 2), snap.env_paths.len);
+    try std.testing.expectEqualStrings(expected_team, snap.env_paths[0]);
+    try std.testing.expectEqualStrings(local_path, snap.env_paths[1]);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".perithek.yaml", .data = "schemaVersion: \"1\"\n" });
+    var fallback = try store.readMerged(std.testing.io, allocator, local_path, templates_dir);
+    defer fallback.deinit(allocator);
+    try std.testing.expectEqualStrings("legacy-template", fallback.name.?);
+    try std.testing.expectEqualStrings(expected_legacy, fallback.env_paths[0]);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".perithek.yaml", .data = "schemaVersion: [unclosed\n" });
+    try std.testing.expectError(error.MalformedEnvironment, store.readMerged(std.testing.io, allocator, local_path, templates_dir));
+}
+
+test "FLD-POL-001.I4 writeLocal leaves sbxenv clean and does not touch sidecar policies" {
+    // @test(FLD-POL-001.I4#067802ea)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: clean
+        \\agent: claude
+        \\workspace: .
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\
+        ,
+    });
+    const sidecar_text =
+        \\schemaVersion: "1"
+        \\template: "team.yaml"
+        \\policies:
+        \\  allow:
+        \\    - "api.github.com"
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".perithek.yaml", .data = sidecar_text });
+    try tmp.dir.createDirPath(std.testing.io, "extra");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const extra_path = try testAbsPath(&tmp, allocator, "extra");
+    defer allocator.free(extra_path);
+
+    const store = Store{};
+    try store.writeLocal(std.testing.io, allocator, .{
+        .local_path = local_path,
+        .agent = "claude",
+        .derived_name = "clean",
+        .additional_workspaces = &.{.{ .path = extra_path, .read_only = true }},
+    });
+    const sbxenv_after = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(1024 * 1024));
+    defer allocator.free(sbxenv_after);
+    try std.testing.expect(std.mem.indexOf(u8, sbxenv_after, "policies:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sbxenv_after, "# perithek-policy:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sbxenv_after, "network:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sbxenv_after, "writableEnvFiles: false") != null);
+    const sidecar_after = try tmp.dir.readFileAlloc(std.testing.io, ".perithek.yaml", allocator, .limited(1024 * 1024));
+    defer allocator.free(sidecar_after);
+    try std.testing.expectEqualStrings(sidecar_text, sidecar_after);
 }
