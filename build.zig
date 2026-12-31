@@ -308,6 +308,7 @@ pub fn build(b: *std.Build) void {
                 "testdata/sbx/json/policy_ls.json",
                 "testdata/sbx/json/approval_ls.json",
                 "testdata/sbx/json/secret_ls.json",
+                "testdata/sbx/json/real_v054_secret_ls.json",
                 "testdata/sbx/json/events.json",
                 "testdata/sbx/json/malformed.json",
                 "testdata/sbx/json/missing_field_ls.json",
@@ -405,6 +406,10 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tui", .module = tui_mod },
                 .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
+            },
+            .fixture_inputs = &.{
+                "testdata/sbx/json/real_v054_secret_ls.json",
+                "testdata/sbx/json/secret_ls.json",
             },
         },
         .{
