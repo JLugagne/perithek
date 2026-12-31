@@ -130,6 +130,8 @@ pub const Manager = struct {
     agent: ?*pty.PtyHandle = null,
     vm: ?*pty.PtyHandle = null,
     split_vm: ?*pty.PtyHandle = null,
+    split_visible: bool = false,
+    pending_split_event: ?SplitEvent = null,
     focus: Focus = .agent,
     overlay_return: Focus = .agent,
     vm_return_to: Focus = .agent,
@@ -234,11 +236,15 @@ pub const Manager = struct {
             handle.deinit();
             self.split_vm = null;
         }
+        self.split_visible = false;
+        self.pending_split_event = null;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
         if (self.focus == .split) self.focus = .agent;
         if (self.overlay_return == .split) self.overlay_return = .agent;
+        if (self.vm_return_to == .split) self.vm_return_to = .agent;
+        self.resizeAll() catch {};
     }
 
     /// Step 2 of hot recreation: detach and reap the agent PTY in the same
@@ -272,6 +278,8 @@ pub const Manager = struct {
         self.vm_return_to = .agent;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
+        self.split_visible = false;
+        self.pending_split_event = null;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -293,7 +301,7 @@ pub const Manager = struct {
             return;
         }
         if (self.focus == .vm) {
-            const target: Focus = if (self.vm_return_to == .split and self.split_vm != null) .split else .agent;
+            const target: Focus = if (self.vm_return_to == .split and self.isSplitVisible()) .split else .agent;
             self.focus = target;
         } else if (self.focus == .agent or self.focus == .split) {
             self.vm_return_to = self.focus;
@@ -319,6 +327,9 @@ pub const Manager = struct {
             self.split_vm_fallback_active = false;
             self.split_vm_input_received = false;
             try self.spawnSplitVmHandle(self.options.context.vm_shell);
+        } else if (!self.split_visible) {
+            self.split_visible = true;
+            try self.resizeAll();
         }
         if (self.focus == .menu or self.focus == .dialog) {
             self.overlay_return = .agent;
@@ -327,21 +338,34 @@ pub const Manager = struct {
         self.focus = .split;
     }
 
-    /// Toggle the docked split console between focused SPLIT and hidden
-    /// (focus returns to AGENT) without killing its independent shell.
+    /// Toggle the docked split console between visible/focused SPLIT and hidden
+    /// (focus returns to AGENT and agent resizes to full viewport) without
+    /// killing its independent shell.
     /// @implements(TRM-PTY-002.I1#63da2e1e)
     /// @implements(TRM-PTY-002.S1#2b577b82)
+    /// @implements(TRM-RND-001.I2#992eb584)
     pub fn toggleSplitVm(self: *Manager) Error!void {
         if (self.split_vm == null) {
             try self.openSplitVm();
             return;
         }
-        if (self.focus == .split) {
-            self.focus = .agent;
-        } else if (self.focus == .agent or self.focus == .vm) {
-            self.focus = .split;
-        } else {
+        if (self.focus == .menu or self.focus == .dialog) {
             self.overlay_return = .agent;
+            return;
+        }
+        if (self.split_visible) {
+            if (self.focus == .vm) {
+                self.focus = .split;
+                return;
+            }
+            self.split_visible = false;
+            if (self.focus == .split) self.focus = .agent;
+            if (self.vm_return_to == .split) self.vm_return_to = .agent;
+            try self.resizeAll();
+        } else {
+            self.split_visible = true;
+            self.focus = .split;
+            try self.resizeAll();
         }
     }
 
@@ -350,11 +374,13 @@ pub const Manager = struct {
         defer argv.deinit();
         const handle = try self.spawnPty(.split_vm, argv.slice());
         self.split_vm = handle;
+        self.split_visible = true;
         self.split_vm_has_output = false;
         self.resizeAll() catch |err| {
             _ = handle.terminate();
             handle.deinit();
             self.split_vm = null;
+            self.split_visible = false;
             return err;
         };
     }
@@ -409,6 +435,7 @@ pub const Manager = struct {
                 effective_event = viewport.translateVmMouse(self.options.cols, self.options.rows, event) orelse return .ignored;
             },
             .split => {
+                if (!self.isSplitVisible()) return .ignored;
                 const hit = viewport.hitTestSplit(
                     self.options.cols,
                     self.options.rows,
@@ -420,7 +447,7 @@ pub const Manager = struct {
                 effective_event = hit.event;
             },
             .agent => {
-                if (self.split_vm != null) {
+                if (self.isSplitVisible()) {
                     const hit = viewport.hitTestSplit(
                         self.options.cols,
                         self.options.rows,
@@ -497,11 +524,14 @@ pub const Manager = struct {
                 self.options.split_position,
                 self.options.split_size_percent,
             );
-            if (split_layout.active) {
+            if (self.split_visible and split_layout.active) {
                 if (self.agent) |handle| try handle.resize(split_layout.agent.height, split_layout.agent.width);
                 if (self.split_vm) |handle| try handle.resize(split_layout.split.height, split_layout.split.width);
             } else {
                 if (self.agent) |handle| try handle.resize(layout.rows, layout.cols);
+                if (split_layout.active) {
+                    if (self.split_vm) |handle| try handle.resize(split_layout.split.height, split_layout.split.width);
+                }
             }
         } else {
             if (self.agent) |handle| try handle.resize(layout.rows, layout.cols);
@@ -565,7 +595,7 @@ pub const Manager = struct {
     }
 
     pub fn tick(self: *Manager) ?Event {
-        _ = self.tickSplit();
+        if (self.pollSplitInternal()) |ev| self.pending_split_event = ev;
         if (self.vm) |vm_handle| {
             if (!self.vm_has_output) {
                 var probe: [1]u8 = undefined;
@@ -601,6 +631,14 @@ pub const Manager = struct {
     /// @implements(TRM-PTY-002.I4#821cacf0)
     /// @implements(TRM-PTY-002.I5#a76cc70d)
     pub fn tickSplit(self: *Manager) ?SplitEvent {
+        if (self.pending_split_event) |ev| {
+            self.pending_split_event = null;
+            return ev;
+        }
+        return self.pollSplitInternal();
+    }
+
+    fn pollSplitInternal(self: *Manager) ?SplitEvent {
         if (self.split_vm) |split_handle| {
             if (!self.split_vm_has_output) {
                 var probe: [1]u8 = undefined;
@@ -649,7 +687,7 @@ pub const Manager = struct {
         if (self.focus == .vm) {
             self.focus = .agent;
         } else if (self.focus == .menu or self.focus == .dialog) {
-            self.overlay_return = .agent;
+            if (self.overlay_return == .vm) self.overlay_return = .agent;
         }
         self.vm_return_to = .agent;
         self.vm_has_output = false;
@@ -685,14 +723,17 @@ pub const Manager = struct {
     }
 
     fn returnFocusAfterSplitExit(self: *Manager) void {
+        self.split_visible = false;
         if (self.focus == .split) {
             self.focus = .agent;
         } else if (self.focus == .menu or self.focus == .dialog) {
             if (self.overlay_return == .split) self.overlay_return = .agent;
         }
+        if (self.vm_return_to == .split) self.vm_return_to = .agent;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
+        self.resizeAll() catch {};
     }
 
     /// @implements(TRM-PTY-001.I5#d0e4be71)
@@ -709,6 +750,8 @@ pub const Manager = struct {
             self.vm = null;
         }
         self.vm_has_output = false;
+        self.split_visible = false;
+        self.pending_split_event = null;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -743,6 +786,8 @@ pub const Manager = struct {
         self.vm_has_output = false;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
+        self.split_visible = false;
+        self.pending_split_event = null;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -765,6 +810,8 @@ pub const Manager = struct {
             self.vm = null;
         }
         self.vm_has_output = false;
+        self.split_visible = false;
+        self.pending_split_event = null;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -811,8 +858,8 @@ pub const Manager = struct {
     pub fn exitOverlay(self: *Manager) void {
         if (self.focus != .menu and self.focus != .dialog) return;
         self.focus = switch (self.overlay_return) {
-            .vm => .vm,
-            .split => if (self.split_vm != null) .split else .agent,
+            .vm => if (self.vm != null) .vm else .agent,
+            .split => if (self.isSplitVisible()) .split else .agent,
             else => .agent,
         };
         self.overlay_return = .agent;
@@ -836,6 +883,10 @@ pub const Manager = struct {
 
     pub fn hasSplit(self: *const Manager) bool {
         return self.split_vm != null;
+    }
+
+    pub fn isSplitVisible(self: *const Manager) bool {
+        return self.split_visible and self.split_vm != null;
     }
 
     pub fn agentHandle(self: *const Manager) ?*pty.PtyHandle {
@@ -2561,13 +2612,18 @@ test "TRM-PTY-002.I1 S1 I3 split shortcut lazily spawns independent split_vm PTY
     try std.testing.expect(manager.split_vm_input_received);
     try std.testing.expect(!manager.vm_input_received);
 
-    // Toggling split off hides focus without closing the split console PTY.
+    // Toggling split off hides the split pane and resizes agent back to W x (H - 1)
+    // without closing the independent split console PTY.
     try manager.toggleSplitVm();
     try std.testing.expectEqual(Focus.agent, manager.currentFocus());
     try std.testing.expect(manager.hasSplit());
+    try std.testing.expect(!manager.isSplitVisible());
+    try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, manager.agentHandle().?.size());
     try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.split_vm));
     try manager.toggleSplitVm();
     try std.testing.expectEqual(Focus.split, manager.currentFocus());
+    try std.testing.expect(manager.isSplitVisible());
+    try std.testing.expectEqual(pty.Size{ .rows = layout.agent.height, .cols = layout.agent.width }, manager.agentHandle().?.size());
 }
 
 test "TRM-RND-001.I1 I2 resizeAll applies exact split geometry to agent, split_vm and floating vm" {
@@ -2748,11 +2804,42 @@ test "TRM-PTY-002.I4 S3 E1 split_vm retries /bin/sh on exit 127 and skips retry 
         try std.testing.expect(!manager.hasSplit());
     }
 
-    // tick() also reaps a normally exited split console without affecting others.
+    // Direct first-attempt exit 125 skips /bin/sh retry and records sanitized diagnostic.
+    {
+        var spawner = FakeSpawner{};
+        spawner.split_exits[0] = .{ .code = 125 };
+        var manager = Manager.init(allocator, .{
+            .context = test_context,
+            .rows = 40,
+            .cols = 120,
+            .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        });
+        defer manager.deinit();
+        try manager.startAgent();
+        try manager.toggleSplitVm();
+        manager.splitHandle().?.pushOutput("\x1b]0;BAD\x07daemon refused");
+        const event = manager.tickSplit() orelse return error.TestUnexpectedResult;
+        switch (event) {
+            .split_vm_failed => |info| try std.testing.expectEqual(@as(u8, 125), info.code),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 1), spawner.countKind(.split_vm));
+        try std.testing.expect(!manager.hasSplit());
+        try std.testing.expect(!manager.isSplitVisible());
+        try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+        try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, manager.agentHandle().?.size());
+        const note = manager.latestNotification().?.message();
+        try std.testing.expect(std.mem.indexOf(u8, note, "daemon refused") != null);
+        try std.testing.expect(std.mem.indexOf(u8, note, "BAD") == null);
+    }
+
+    // tick() reaps an exited split console without swallowing SplitEvent for tickSplit().
     {
         var spawner = FakeSpawner{};
         var manager = Manager.init(allocator, .{
             .context = test_context,
+            .rows = 40,
+            .cols = 120,
             .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
         });
         defer manager.deinit();
@@ -2761,7 +2848,15 @@ test "TRM-PTY-002.I4 S3 E1 split_vm retries /bin/sh on exit 127 and skips retry 
         manager.splitHandle().?.simulateExit(.{ .code = 0 });
         try std.testing.expect(manager.tick() == null);
         try std.testing.expect(!manager.hasSplit());
+        try std.testing.expect(!manager.isSplitVisible());
         try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+        try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, manager.agentHandle().?.size());
+        const pending = manager.tickSplit() orelse return error.TestUnexpectedResult;
+        switch (pending) {
+            .split_vm_exited => |info| try std.testing.expectEqual(@as(u8, 0), info.code),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(manager.tickSplit() == null);
     }
 }
 
@@ -2821,6 +2916,20 @@ test "TRM-PTY-002.I5 split exit returns focus to AGENT and updates overlay retur
     try std.testing.expectEqual(Focus.agent, manager.overlayReturnTarget());
     manager.exitOverlay();
     try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, manager.agentHandle().?.size());
+
+    // Background floating VM exit while MENU was opened from SPLIT must keep SPLIT return target.
+    try manager.toggleSplitVm();
+    try std.testing.expectEqual(Focus.split, manager.currentFocus());
+    try manager.enterOverlay(.menu);
+    try std.testing.expectEqual(Focus.split, manager.overlayReturnTarget());
+    manager.vmHandle().?.simulateExit(.{ .code = 0 });
+    _ = manager.tick() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(Focus.menu, manager.currentFocus());
+    try std.testing.expectEqual(Focus.split, manager.overlayReturnTarget());
+    manager.exitOverlay();
+    try std.testing.expectEqual(Focus.split, manager.currentFocus());
 }
 
 test "TRM-PTY-002.I5 FLD-REC-001 closeVmForRecreation closes both VMs and shutdownForExit reaps all three PTYs" {
@@ -2982,9 +3091,9 @@ test "TRM-RND-001.I4 split mouse translation and input routing target only the a
         .action = .press,
     }));
 
-    // Focusing AGENT translates only clicks inside the agent pane.
-    try manager.toggleSplitVm();
-    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    // Focusing AGENT while split remains visible translates only clicks inside the agent pane.
+    manager.focus = .agent;
+    try std.testing.expect(manager.isSplitVisible());
     const agent_click = try manager.handleMouse(.{
         .col = 4,
         .row = 3,
@@ -3001,9 +3110,21 @@ test "TRM-RND-001.I4 split mouse translation and input routing target only the a
     });
     try std.testing.expectEqual(MouseResult.ignored, split_pane_click);
 
+    // Toggling split hidden restores full-viewport agent sizing and mouse forwarding.
+    try manager.toggleSplitVm();
+    try std.testing.expect(!manager.isSplitVisible());
+    try std.testing.expectEqual(pty.Size{ .rows = 23, .cols = 80 }, agent_handle.size());
+    const lower_click = try manager.handleMouse(.{
+        .col = 10,
+        .row = layout.split.y + 2,
+        .button = .left,
+        .action = .press,
+    });
+    try std.testing.expectEqual(MouseResult.forwarded, lower_click);
+
     // Bracketed paste goes to the split PTY when SPLIT is focused.
     try manager.toggleSplitVm();
-    manager.focus = .split;
+    try std.testing.expectEqual(Focus.split, manager.currentFocus());
     try manager.sendPaste("paste-split");
     try std.testing.expectEqualStrings("\x1b[200~paste-split\x1b[201~", split_handle.lastWritten(&buf));
     try std.testing.expect(manager.split_vm_input_received);

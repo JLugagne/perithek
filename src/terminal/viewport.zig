@@ -789,6 +789,7 @@ pub const Viewport = struct {
             .width = viewport_w,
             .height = viewport_h,
         });
+        viewport_win.hideCursor();
         var tracker = SplashTracker{};
 
         if (options.show_split) {
@@ -811,26 +812,51 @@ pub const Viewport = struct {
                     .width = split_layout.split.width,
                     .height = split_layout.split.height,
                 });
-                try self.drawPane(
-                    agent_win,
-                    options.agent_vt,
-                    options.agent_splash,
-                    .agent,
-                    options.agent_name,
-                    options.sandbox_name,
-                    options.focus == .agent,
-                    &tracker,
-                );
-                try self.drawPane(
-                    split_win,
-                    options.split_vt,
-                    options.split_splash,
-                    .split,
-                    options.agent_name,
-                    options.sandbox_name,
-                    options.focus == .split,
-                    &tracker,
-                );
+                // Draw unfocused pane first so the focused pane's cursor
+                // visibility and shape (or splash hideCursor) always wins.
+                if (options.focus == .agent) {
+                    try self.drawPane(
+                        split_win,
+                        options.split_vt,
+                        options.split_splash,
+                        .split,
+                        options.agent_name,
+                        options.sandbox_name,
+                        false,
+                        &tracker,
+                    );
+                    try self.drawPane(
+                        agent_win,
+                        options.agent_vt,
+                        options.agent_splash,
+                        .agent,
+                        options.agent_name,
+                        options.sandbox_name,
+                        !options.with_floating_vm,
+                        &tracker,
+                    );
+                } else {
+                    try self.drawPane(
+                        agent_win,
+                        options.agent_vt,
+                        options.agent_splash,
+                        .agent,
+                        options.agent_name,
+                        options.sandbox_name,
+                        false,
+                        &tracker,
+                    );
+                    try self.drawPane(
+                        split_win,
+                        options.split_vt,
+                        options.split_splash,
+                        .split,
+                        options.agent_name,
+                        options.sandbox_name,
+                        !options.with_floating_vm,
+                        &tracker,
+                    );
+                }
                 try self.drawSplitDivider(viewport_win, split_layout, options.focus);
             } else {
                 // Clean single-pane fallback when either pane would be below
@@ -842,7 +868,7 @@ pub const Viewport = struct {
                     .agent,
                     options.agent_name,
                     options.sandbox_name,
-                    true,
+                    !options.with_floating_vm,
                     &tracker,
                 );
             }
@@ -854,7 +880,7 @@ pub const Viewport = struct {
                 .agent,
                 options.agent_name,
                 options.sandbox_name,
-                true,
+                !options.with_floating_vm,
                 &tracker,
             );
         }
@@ -939,7 +965,7 @@ pub const Viewport = struct {
             return;
         }
         pane_win.clear();
-        pane_win.hideCursor();
+        if (show_cursor) pane_win.hideCursor();
         if (state) |vt_state| {
             try self.renderStateIntoWindow(pane_win, vt_state, false, show_cursor);
         }
@@ -1189,13 +1215,15 @@ pub const Viewport = struct {
             }
         }
 
-        const cursor = rs.cursor;
-        win.setCursorShape(cursorShape(cursor.visual_style, cursor.blinking));
-        win.hideCursor();
-        if (show_cursor and cursor.visible) {
-            if (cursor.viewport) |vp| {
-                if (vp.x < win.width and vp.y < win.height) {
-                    win.showCursor(@intCast(vp.x), @intCast(vp.y));
+        if (show_cursor) {
+            const cursor = rs.cursor;
+            win.setCursorShape(cursorShape(cursor.visual_style, cursor.blinking));
+            win.hideCursor();
+            if (cursor.visible) {
+                if (cursor.viewport) |vp| {
+                    if (vp.x < win.width and vp.y < win.height) {
+                        win.showCursor(@intCast(vp.x), @intCast(vp.y));
+                    }
                 }
             }
         }
@@ -2390,4 +2418,46 @@ test "TRM-RND-001 split rendering OOM paths free memory" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "TRM-RND-001.I1 I3 split frame preserves focused pane cursor position and shape" {
+    // @test(TRM-RND-001.I1#0ad05101)
+    // @test(TRM-RND-001.I3#f7d7f045)
+    const allocator = std.testing.allocator;
+    for ([_]config.SplitPosition{ .bottom, .top, .left, .right }) |position| {
+        var vp = try Viewport.init(allocator, 120, 40);
+        defer vp.deinit();
+        const win = vp.window().?;
+        const layout = computeSplitLayout(120, 40, position, 35);
+
+        var agent = try vt.VtState.init(allocator, layout.agent.width, layout.agent.height);
+        defer agent.deinit();
+        // Steady bar cursor at (3, 1) inside agent pane.
+        try agent.feed("\x1b[2J\x1b[2;4H\x1b[6 q");
+
+        var split_state = try vt.VtState.init(allocator, layout.split.width, layout.split.height);
+        defer split_state.deinit();
+        // Steady underline cursor at (5, 2) inside split pane.
+        try split_state.feed("\x1b[2J\x1b[3;6H\x1b[4 q");
+
+        try vp.drawSplitFrame(win, agent, split_state, position, 35, .agent, "sandbox");
+        try std.testing.expect(vp.screen.?.cursor_vis);
+        try std.testing.expectEqual(layout.agent.x + 3, vp.screen.?.cursor.col);
+        try std.testing.expectEqual(layout.agent.y + 1, vp.screen.?.cursor.row);
+        try std.testing.expectEqual(vaxis.Cell.CursorShape.beam, vp.screen.?.cursor_shape);
+
+        // Even while split shows a splash screen, AGENT focus keeps agent cursor visible.
+        var renderer = splash.SplashRenderer.init(allocator);
+        defer renderer.deinit();
+        try vp.drawSplitFrameWithSplash(win, agent, split_state, position, 35, .agent, "sandbox", null, &renderer);
+        try std.testing.expect(vp.screen.?.cursor_vis);
+        try std.testing.expectEqual(layout.agent.x + 3, vp.screen.?.cursor.col);
+        try std.testing.expectEqual(layout.agent.y + 1, vp.screen.?.cursor.row);
+
+        try vp.drawSplitFrame(win, agent, split_state, position, 35, .split, "sandbox");
+        try std.testing.expect(vp.screen.?.cursor_vis);
+        try std.testing.expectEqual(layout.split.x + 5, vp.screen.?.cursor.col);
+        try std.testing.expectEqual(layout.split.y + 2, vp.screen.?.cursor.row);
+        try std.testing.expectEqual(vaxis.Cell.CursorShape.underline, vp.screen.?.cursor_shape);
+    }
 }
