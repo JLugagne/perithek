@@ -20,7 +20,31 @@ pub const Error = error{
     InvalidAgentName,
     DuplicateAgentName,
     InvalidThemeName,
+    InvalidSplitPosition,
+    InvalidSplitSizePercent,
     ConfigWriteFailed,
+};
+
+/// Edge of the viewport where the docked split console attaches (`CFG-HST-001.I6`).
+pub const SplitPosition = enum {
+    bottom,
+    top,
+    left,
+    right,
+
+    /// Parses the exact lowercase JSON spelling.
+    pub fn parse(text: []const u8) ?SplitPosition {
+        if (std.mem.eql(u8, text, "bottom")) return .bottom;
+        if (std.mem.eql(u8, text, "top")) return .top;
+        if (std.mem.eql(u8, text, "left")) return .left;
+        if (std.mem.eql(u8, text, "right")) return .right;
+        return null;
+    }
+
+    /// Returns the JSON/canonical spelling of this split position.
+    pub fn label(self: SplitPosition) []const u8 {
+        return @tagName(self);
+    }
 };
 
 /// Built-in color theme identifiers accepted by the host config (`CFG-HST-001.I6`).
@@ -83,12 +107,56 @@ var config_temp_counter: std.atomic.Value(u64) = .init(0);
 
 pub const default_host_shortcut = shortcut.Chord{
     .modifier = .alt,
-    .key = .{ .kind = .char, .value = 'H' },
+    .key = .{ .kind = .char, .value = 'M' },
 };
 
 pub const default_guest_shortcut = shortcut.Chord{
     .modifier = .alt,
-    .key = .{ .kind = .char, .value = 'G' },
+    .key = .{ .kind = .char, .value = 'I' },
+};
+
+pub const default_split_shortcut = shortcut.Chord{
+    .modifier = .alt,
+    .key = .{ .kind = .char, .value = 'H' },
+};
+
+pub const default_focus_up_shortcut = shortcut.Chord{
+    .modifier = .alt,
+    .key = .{ .kind = .function, .arrow = .up },
+};
+
+pub const default_focus_down_shortcut = shortcut.Chord{
+    .modifier = .alt,
+    .key = .{ .kind = .function, .arrow = .down },
+};
+
+pub const default_focus_left_shortcut = shortcut.Chord{
+    .modifier = .alt,
+    .key = .{ .kind = .function, .arrow = .left },
+};
+
+pub const default_focus_right_shortcut = shortcut.Chord{
+    .modifier = .alt,
+    .key = .{ .kind = .function, .arrow = .right },
+};
+
+pub const default_split_position: SplitPosition = .bottom;
+pub const default_split_size_percent: u8 = 35;
+pub const min_split_size_percent: u8 = 20;
+pub const max_split_size_percent: u8 = 70;
+
+/// Partial update applied atomically to the host config file (`CFG-HST-001.I8`).
+pub const SettingsUpdate = struct {
+    host_shortcut: ?shortcut.Chord = null,
+    guest_shortcut: ?shortcut.Chord = null,
+    split_shortcut: ?shortcut.Chord = null,
+    split_position: ?SplitPosition = null,
+    split_size_percent: ?u8 = null,
+    focus_up_shortcut: ?shortcut.Chord = null,
+    focus_down_shortcut: ?shortcut.Chord = null,
+    focus_left_shortcut: ?shortcut.Chord = null,
+    focus_right_shortcut: ?shortcut.Chord = null,
+    theme: ?[]const u8 = null,
 };
 
 const max_config_bytes: usize = 1024 * 1024;
@@ -119,7 +187,7 @@ fn isReservedShellKeyword(name: []const u8) bool {
 /// Returns whether `name` is a valid shell-safe wrapper agent identifier
 /// (`^[a-zA-Z][a-zA-Z0-9_-]{0,62}$`, excluding `"perithek"` and reserved
 /// POSIX/bash/zsh/fish shell keywords).
-/// @implements(CFG-HST-001.I6#55d659b1)
+/// @implements(CFG-HST-001.I6#e36b829e)
 pub fn isValidShellWrapperAgent(name: []const u8) bool {
     if (name.len == 0 or name.len > max_agent_name_len) return false;
     if (!std.ascii.isAlphabetic(name[0])) return false;
@@ -134,6 +202,13 @@ pub fn isValidShellWrapperAgent(name: []const u8) bool {
 pub const HostConfig = struct {
     host_shortcut: shortcut.Chord,
     guest_shortcut: shortcut.Chord,
+    split_shortcut: shortcut.Chord,
+    split_position: SplitPosition,
+    split_size_percent: u8,
+    focus_up_shortcut: shortcut.Chord,
+    focus_down_shortcut: shortcut.Chord,
+    focus_left_shortcut: shortcut.Chord,
+    focus_right_shortcut: shortcut.Chord,
     bell_alert: bool,
     vm_shell: []u8,
     templates_dir: ?[]u8,
@@ -141,7 +216,7 @@ pub const HostConfig = struct {
     theme: []u8,
     config_path: ?[]u8 = null,
 
-    /// @implements(CFG-HST-001.I2#accaa3f9)
+    /// @implements(CFG-HST-001.I2#3352370a)
     /// @implements(CFG-HST-001.I3#3bbf643d)
     /// @implements(CFG-HST-001.S1#4262e7cf)
     pub fn defaults(allocator: std.mem.Allocator, env: Env) Error!HostConfig {
@@ -170,6 +245,13 @@ pub const HostConfig = struct {
         return .{
             .host_shortcut = default_host_shortcut,
             .guest_shortcut = default_guest_shortcut,
+            .split_shortcut = default_split_shortcut,
+            .split_position = default_split_position,
+            .split_size_percent = default_split_size_percent,
+            .focus_up_shortcut = default_focus_up_shortcut,
+            .focus_down_shortcut = default_focus_down_shortcut,
+            .focus_left_shortcut = default_focus_left_shortcut,
+            .focus_right_shortcut = default_focus_right_shortcut,
             .bell_alert = false,
             .vm_shell = shell,
             .templates_dir = templates,
@@ -228,13 +310,13 @@ fn hasWhitespace(value: []const u8) bool {
     return false;
 }
 
-/// @implements(CFG-HST-001.I6#55d659b1)
+/// @implements(CFG-HST-001.I6#e36b829e)
 fn validateVmShell(value: []const u8) Error!void {
     if (value.len == 0 or hasWhitespace(value)) return error.InvalidVmShell;
     security.input.validateHostPath(value) catch return error.InvalidVmShell;
 }
 
-/// @implements(CFG-HST-001.I6#55d659b1)
+/// @implements(CFG-HST-001.I6#e36b829e)
 fn validateTemplatesDir(value: []const u8) Error!void {
     security.input.validateHostPath(value) catch return error.InvalidTemplatesDir;
 }
@@ -242,11 +324,11 @@ fn validateTemplatesDir(value: []const u8) Error!void {
 /// Parses host JSON config. Unknown keys are rejected so secret values can
 /// never be stored in the host config file.
 ///
-/// @implements(CFG-HST-001#a4664efb)
-/// @implements(CFG-HST-001.I2#accaa3f9)
-/// @implements(CFG-HST-001.I4#1882cda2)
-/// @implements(CFG-HST-001.I5#dc6ee189)
-/// @implements(CFG-HST-001.I6#55d659b1)
+/// @implements(CFG-HST-001#dc0b85c8)
+/// @implements(CFG-HST-001.I2#3352370a)
+/// @implements(CFG-HST-001.I4#e6249189)
+/// @implements(CFG-HST-001.I5#d78d89d1)
+/// @implements(CFG-HST-001.I6#e36b829e)
 /// @implements(CFG-HST-001.I7#707625c5)
 pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!HostConfig {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{
@@ -265,6 +347,13 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
 
     var host: ?shortcut.Chord = null;
     var guest: ?shortcut.Chord = null;
+    var split_shortcut: ?shortcut.Chord = null;
+    var focus_up: ?shortcut.Chord = null;
+    var focus_down: ?shortcut.Chord = null;
+    var focus_left: ?shortcut.Chord = null;
+    var focus_right: ?shortcut.Chord = null;
+    var split_position: ?SplitPosition = null;
+    var split_size: ?u8 = null;
     var bell: ?bool = null;
     var shell: ?[]const u8 = null;
     var templates: ?[]const u8 = null;
@@ -280,17 +369,36 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
         const key = entry.key_ptr.*;
         const value = entry.value_ptr.*;
         if (std.mem.eql(u8, key, "host_shortcut")) {
-            const text_value = switch (value) {
-                .string => |s| s,
-                else => return error.WrongType,
-            };
-            host = shortcut.Chord.parse(text_value) catch return error.InvalidShortcut;
+            host = try parseChordValue(value);
         } else if (std.mem.eql(u8, key, "guest_shortcut")) {
+            guest = try parseChordValue(value);
+        } else if (std.mem.eql(u8, key, "split_shortcut")) {
+            split_shortcut = try parseChordValue(value);
+        } else if (std.mem.eql(u8, key, "focus_up_shortcut")) {
+            focus_up = try parseChordValue(value);
+        } else if (std.mem.eql(u8, key, "focus_down_shortcut")) {
+            focus_down = try parseChordValue(value);
+        } else if (std.mem.eql(u8, key, "focus_left_shortcut")) {
+            focus_left = try parseChordValue(value);
+        } else if (std.mem.eql(u8, key, "focus_right_shortcut")) {
+            focus_right = try parseChordValue(value);
+        } else if (std.mem.eql(u8, key, "split_position")) {
             const text_value = switch (value) {
                 .string => |s| s,
                 else => return error.WrongType,
             };
-            guest = shortcut.Chord.parse(text_value) catch return error.InvalidShortcut;
+            split_position = SplitPosition.parse(text_value) orelse return error.InvalidSplitPosition;
+        } else if (std.mem.eql(u8, key, "split_size_percent")) {
+            const integer = switch (value) {
+                .integer => |n| n,
+                else => return error.WrongType,
+            };
+            if (integer < @as(i64, min_split_size_percent) or
+                integer > @as(i64, max_split_size_percent))
+            {
+                return error.InvalidSplitSizePercent;
+            }
+            split_size = @intCast(integer);
         } else if (std.mem.eql(u8, key, "bell_alert")) {
             bell = switch (value) {
                 .bool => |b| b,
@@ -343,6 +451,13 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
 
     if (host) |value| cfg.host_shortcut = value;
     if (guest) |value| cfg.guest_shortcut = value;
+    if (split_shortcut) |value| cfg.split_shortcut = value;
+    if (focus_up) |value| cfg.focus_up_shortcut = value;
+    if (focus_down) |value| cfg.focus_down_shortcut = value;
+    if (focus_left) |value| cfg.focus_left_shortcut = value;
+    if (focus_right) |value| cfg.focus_right_shortcut = value;
+    if (split_position) |value| cfg.split_position = value;
+    if (split_size) |value| cfg.split_size_percent = value;
     if (bell) |value| cfg.bell_alert = value;
     if (theme) |value| {
         const copy = try allocator.dupe(u8, value);
@@ -375,12 +490,37 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
         cfg.agents = owned;
     }
 
-    if (cfg.host_shortcut.eql(cfg.guest_shortcut)) return error.DuplicateShortcut;
+    if (!shortcutsDistinct(&.{
+        cfg.host_shortcut,
+        cfg.guest_shortcut,
+        cfg.split_shortcut,
+        cfg.focus_up_shortcut,
+        cfg.focus_down_shortcut,
+        cfg.focus_left_shortcut,
+        cfg.focus_right_shortcut,
+    })) return error.DuplicateShortcut;
     return cfg;
 }
 
+fn parseChordValue(value: std.json.Value) Error!shortcut.Chord {
+    const text_value = switch (value) {
+        .string => |s| s,
+        else => return error.WrongType,
+    };
+    return shortcut.Chord.parse(text_value) catch return error.InvalidShortcut;
+}
+
+fn shortcutsDistinct(chords: []const shortcut.Chord) bool {
+    for (chords, 0..) |a, i| {
+        for (chords[i + 1 ..]) |b| {
+            if (a.eql(b)) return false;
+        }
+    }
+    return true;
+}
+
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.E1#9eae27f6)
+/// @implements(CFG-HST-001.E1#ea4f0369)
 /// @implements(CFG-HST-001.S2#b33ef902)
 pub fn loadFromPath(
     io: std.Io,
@@ -417,9 +557,9 @@ pub fn loadFromPath(
 /// Non-interactive CLI subcommands must dispatch before calling this loader
 /// (CFG-HST-001.I7).
 ///
-/// @implements(CFG-HST-001#a4664efb)
+/// @implements(CFG-HST-001#dc0b85c8)
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.I2#accaa3f9)
+/// @implements(CFG-HST-001.I2#3352370a)
 /// @implements(CFG-HST-001.I7#707625c5)
 /// @implements(CFG-HST-001.S1#4262e7cf)
 /// @implements(CFG-HST-001.S2#b33ef902)
@@ -435,8 +575,8 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, env: Env) Error!HostConfig
 /// Atomically persists `"theme"` to the host config file (`CFG-HST-001.I8`),
 /// preserving all other configured JSON fields. Writes a temp file in the same
 /// directory, fsyncs it, then renames it over the target.
-/// @implements(CFG-HST-001.I8#473dd7de)
-/// @implements(CFG-HST-001.I6#55d659b1)
+/// @implements(CFG-HST-001.I8#a773fd09)
+/// @implements(CFG-HST-001.I6#e36b829e)
 pub fn saveTheme(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -444,6 +584,161 @@ pub fn saveTheme(
     theme_name: []const u8,
 ) Error!void {
     if (!isValidThemeName(theme_name)) return error.InvalidThemeName;
+    try saveMutationAtomic(io, allocator, path, .{ .theme = theme_name });
+}
+
+/// Atomically persists split layout and shortcut settings to the host config
+/// file (`CFG-HST-001.I8`), preserving all other configured JSON fields.
+/// Validates that the resulting seven shortcuts remain pairwise distinct.
+/// @implements(CFG-HST-001.I8#a773fd09)
+/// @implements(CFG-HST-001.I6#e36b829e)
+/// @implements(CFG-HST-001.I5#d78d89d1)
+pub fn saveSettings(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    update: SettingsUpdate,
+) Error!void {
+    if (update.theme) |theme_name| {
+        if (!isValidThemeName(theme_name)) return error.InvalidThemeName;
+    }
+    if (update.split_size_percent) |percent| {
+        if (percent < min_split_size_percent or percent > max_split_size_percent) {
+            return error.InvalidSplitSizePercent;
+        }
+    }
+    try saveMutationAtomic(io, allocator, path, .{ .settings = update });
+}
+
+const ConfigMutation = union(enum) {
+    theme: []const u8,
+    settings: SettingsUpdate,
+};
+
+fn setStringField(
+    object: *std.json.ObjectMap,
+    arena_alloc: std.mem.Allocator,
+    key: []const u8,
+    value: []const u8,
+) Error!void {
+    if (object.getPtr(key)) |slot| {
+        slot.* = .{ .string = value };
+    } else {
+        object.put(arena_alloc, key, .{ .string = value }) catch return error.OutOfMemory;
+    }
+}
+
+fn setIntegerField(
+    object: *std.json.ObjectMap,
+    arena_alloc: std.mem.Allocator,
+    key: []const u8,
+    value: i64,
+) Error!void {
+    if (object.getPtr(key)) |slot| {
+        slot.* = .{ .integer = value };
+    } else {
+        object.put(arena_alloc, key, .{ .integer = value }) catch return error.OutOfMemory;
+    }
+}
+
+fn setChordField(
+    object: *std.json.ObjectMap,
+    arena_alloc: std.mem.Allocator,
+    key: []const u8,
+    chord: shortcut.Chord,
+) Error!void {
+    var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
+    const canonical = chord.canonical(&buf);
+    const owned = arena_alloc.dupe(u8, canonical) catch return error.OutOfMemory;
+    try setStringField(object, arena_alloc, key, owned);
+}
+
+fn applySettingsUpdate(
+    object: *std.json.ObjectMap,
+    arena_alloc: std.mem.Allocator,
+    update: SettingsUpdate,
+) Error!void {
+    if (update.host_shortcut) |chord| try setChordField(object, arena_alloc, "host_shortcut", chord);
+    if (update.guest_shortcut) |chord| try setChordField(object, arena_alloc, "guest_shortcut", chord);
+    if (update.split_shortcut) |chord| try setChordField(object, arena_alloc, "split_shortcut", chord);
+    if (update.focus_up_shortcut) |chord| try setChordField(object, arena_alloc, "focus_up_shortcut", chord);
+    if (update.focus_down_shortcut) |chord| try setChordField(object, arena_alloc, "focus_down_shortcut", chord);
+    if (update.focus_left_shortcut) |chord| try setChordField(object, arena_alloc, "focus_left_shortcut", chord);
+    if (update.focus_right_shortcut) |chord| try setChordField(object, arena_alloc, "focus_right_shortcut", chord);
+    if (update.split_position) |position| {
+        try setStringField(object, arena_alloc, "split_position", position.label());
+    }
+    if (update.split_size_percent) |percent| {
+        try setIntegerField(object, arena_alloc, "split_size_percent", @intCast(percent));
+    }
+    if (update.theme) |theme_name| {
+        try setStringField(object, arena_alloc, "theme", theme_name);
+    }
+}
+
+const shortcut_keys = [_][]const u8{
+    "host_shortcut",
+    "guest_shortcut",
+    "split_shortcut",
+    "focus_up_shortcut",
+    "focus_down_shortcut",
+    "focus_left_shortcut",
+    "focus_right_shortcut",
+};
+
+const default_shortcuts = [_]shortcut.Chord{
+    default_host_shortcut,
+    default_guest_shortcut,
+    default_split_shortcut,
+    default_focus_up_shortcut,
+    default_focus_down_shortcut,
+    default_focus_left_shortcut,
+    default_focus_right_shortcut,
+};
+
+fn validateEffectiveConfig(object: *const std.json.ObjectMap) Error!void {
+    var chords: [shortcut_keys.len]shortcut.Chord = undefined;
+    for (shortcut_keys, 0..) |key, i| {
+        if (object.get(key)) |value| {
+            chords[i] = try parseChordValue(value);
+        } else {
+            chords[i] = default_shortcuts[i];
+        }
+    }
+    if (!shortcutsDistinct(&chords)) return error.DuplicateShortcut;
+    if (object.get("split_position")) |value| {
+        const text = switch (value) {
+            .string => |s| s,
+            else => return error.WrongType,
+        };
+        if (SplitPosition.parse(text) == null) return error.InvalidSplitPosition;
+    }
+    if (object.get("split_size_percent")) |value| {
+        const integer = switch (value) {
+            .integer => |n| n,
+            else => return error.WrongType,
+        };
+        if (integer < @as(i64, min_split_size_percent) or
+            integer > @as(i64, max_split_size_percent))
+        {
+            return error.InvalidSplitSizePercent;
+        }
+    }
+    if (object.get("theme")) |value| {
+        const text = switch (value) {
+            .string => |s| s,
+            else => return error.WrongType,
+        };
+        if (!isValidThemeName(text)) return error.InvalidThemeName;
+    }
+}
+
+fn saveMutationAtomic(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    mutation: ConfigMutation,
+) Error!void {
     if (path.len == 0) return error.ConfigWriteFailed;
     const basename = std.fs.path.basename(path);
     if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) {
@@ -478,10 +773,14 @@ pub fn saveTheme(
         .object => |*map| map,
         else => return error.MalformedJson,
     };
-    if (object.getPtr("theme")) |slot| {
-        slot.* = .{ .string = theme_name };
-    } else {
-        object.put(arena_alloc, "theme", .{ .string = theme_name }) catch return error.OutOfMemory;
+    switch (mutation) {
+        .theme => |theme_name| {
+            try setStringField(object, arena_alloc, "theme", theme_name);
+        },
+        .settings => |update| {
+            try applySettingsUpdate(object, arena_alloc, update);
+            try validateEffectiveConfig(object);
+        },
     }
 
     var out = std.Io.Writer.Allocating.init(arena_alloc);
@@ -524,7 +823,7 @@ pub fn saveTheme(
 }
 
 test "CFG-HST-001.I2 theme defaults to auto and validates built-in identifiers" {
-    // @test(CFG-HST-001.I2#accaa3f9)
+    // @test(CFG-HST-001.I2#3352370a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var defaults = try HostConfig.defaults(allocator, env);
@@ -552,7 +851,7 @@ test "CFG-HST-001.I2 theme defaults to auto and validates built-in identifiers" 
 }
 
 test "CFG-HST-001.I6 rejects unknown theme names via load error E1" {
-    // @test(CFG-HST-001.E1#9eae27f6)
+    // @test(CFG-HST-001.E1#ea4f0369)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -570,7 +869,7 @@ test "CFG-HST-001.I6 rejects unknown theme names via load error E1" {
 }
 
 test "CFG-HST-001.I8 saveTheme atomically updates theme and preserves all other fields" {
-    // @test(CFG-HST-001.I8#473dd7de)
+    // @test(CFG-HST-001.I8#a773fd09)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -625,7 +924,7 @@ test "CFG-HST-001.I8 saveTheme atomically updates theme and preserves all other 
 }
 
 test "CFG-HST-001.I8 saveTheme creates missing config file and parent directories" {
-    // @test(CFG-HST-001.I8#473dd7de)
+    // @test(CFG-HST-001.I8#a773fd09)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -642,8 +941,8 @@ test "CFG-HST-001.I8 saveTheme creates missing config file and parent directorie
 }
 
 test "CFG-HST-001.I8 and E2 saveTheme rejects invalid names and leaves malformed/failed targets intact" {
-    // @test(CFG-HST-001.I8#473dd7de)
-    // @test(CFG-HST-001.E1#9eae27f6)
+    // @test(CFG-HST-001.I8#a773fd09)
+    // @test(CFG-HST-001.E1#ea4f0369)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -674,6 +973,282 @@ test "CFG-HST-001.I8 and E2 saveTheme rejects invalid names and leaves malformed
         error.ConfigWriteFailed,
         saveTheme(std.testing.io, allocator, dir_path, "dark"),
     );
+}
+
+test "CFG-HST-001.I6 validates split position and split size percent" {
+    // @test(CFG-HST-001.I6#e36b829e)
+    const allocator = std.testing.allocator;
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+    const positions = [_]struct { text: []const u8, expected: SplitPosition }{
+        .{ .text = "bottom", .expected = .bottom },
+        .{ .text = "top", .expected = .top },
+        .{ .text = "left", .expected = .left },
+        .{ .text = "right", .expected = .right },
+    };
+    for (positions) |case| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"split_position\":\"{s}\"}}", .{case.text});
+        defer allocator.free(json);
+        var cfg = try parse(allocator, json, env);
+        defer cfg.deinit(allocator);
+        try std.testing.expectEqual(case.expected, cfg.split_position);
+        try std.testing.expectEqualStrings(case.text, cfg.split_position.label());
+    }
+    const bad_positions = [_][]const u8{ "", "Bottom", "center", "left ", "vertical" };
+    for (bad_positions) |text| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"split_position\":\"{s}\"}}", .{text});
+        defer allocator.free(json);
+        try std.testing.expectError(error.InvalidSplitPosition, parse(allocator, json, env));
+    }
+    try std.testing.expectError(error.WrongType, parse(allocator, "{\"split_position\":1}", env));
+    try std.testing.expectError(error.WrongType, parse(allocator, "{\"split_position\":null}", env));
+
+    const good_sizes = [_]u8{ 20, 21, 35, 69, 70 };
+    for (good_sizes) |size| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"split_size_percent\":{d}}}", .{size});
+        defer allocator.free(json);
+        var cfg = try parse(allocator, json, env);
+        defer cfg.deinit(allocator);
+        try std.testing.expectEqual(size, cfg.split_size_percent);
+    }
+    const bad_sizes = [_][]const u8{ "0", "19", "71", "100", "-1" };
+    for (bad_sizes) |size| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"split_size_percent\":{s}}}", .{size});
+        defer allocator.free(json);
+        try std.testing.expectError(error.InvalidSplitSizePercent, parse(allocator, json, env));
+    }
+    const bad_size_types = [_][]const u8{
+        "35.0", "\"35\"", "true", "null", "[]", "{}",
+    };
+    for (bad_size_types) |value| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"split_size_percent\":{s}}}", .{value});
+        defer allocator.free(json);
+        try std.testing.expectError(error.WrongType, parse(allocator, json, env));
+    }
+}
+
+test "CFG-HST-001.I2 parses all new split and focus shortcut keys" {
+    // @test(CFG-HST-001.I2#3352370a)
+    const allocator = std.testing.allocator;
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+    const json =
+        \\{
+        \\  "host_shortcut": "Ctrl+Space",
+        \\  "guest_shortcut": "Alt+V",
+        \\  "split_shortcut": "Alt+S",
+        \\  "split_position": "top",
+        \\  "split_size_percent": 45,
+        \\  "focus_up_shortcut": "Ctrl+Up",
+        \\  "focus_down_shortcut": "Ctrl+Down",
+        \\  "focus_left_shortcut": "Ctrl+Left",
+        \\  "focus_right_shortcut": "Ctrl+Right",
+        \\  "theme": "dark",
+        \\  "bell_alert": true
+        \\}
+    ;
+    var cfg = try parse(allocator, json, env);
+    defer cfg.deinit(allocator);
+    var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
+    try std.testing.expectEqualStrings("Ctrl+Space", cfg.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+V", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+S", cfg.split_shortcut.canonical(&buf));
+    try std.testing.expectEqual(SplitPosition.top, cfg.split_position);
+    try std.testing.expectEqual(@as(u8, 45), cfg.split_size_percent);
+    try std.testing.expectEqualStrings("Ctrl+Up", cfg.focus_up_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Ctrl+Down", cfg.focus_down_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Ctrl+Left", cfg.focus_left_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Ctrl+Right", cfg.focus_right_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("dark", cfg.theme);
+    try std.testing.expect(cfg.bell_alert);
+}
+
+test "CFG-HST-001.I8 saveSettings atomically updates split settings and shortcuts while preserving other fields" {
+    // @test(CFG-HST-001.I8#a773fd09)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "perithek");
+    const original =
+        \\{
+        \\  "host_shortcut": "Ctrl+Space",
+        \\  "guest_shortcut": "Alt+V",
+        \\  "split_shortcut": "Alt+S",
+        \\  "split_position": "left",
+        \\  "split_size_percent": 25,
+        \\  "focus_up_shortcut": "Alt+Up",
+        \\  "focus_down_shortcut": "Alt+Down",
+        \\  "focus_left_shortcut": "Alt+Left",
+        \\  "focus_right_shortcut": "Alt+Right",
+        \\  "bell_alert": true,
+        \\  "vm_shell": "/bin/zsh",
+        \\  "templates_dir": "/opt/tpl",
+        \\  "agents": ["claude", "vibe", "pi"],
+        \\  "theme": "dark"
+        \\}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "perithek/config.json",
+        .data = original,
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+
+    try saveSettings(std.testing.io, allocator, path, .{
+        .host_shortcut = try shortcut.Chord.parse("Ctrl+A"),
+        .focus_right_shortcut = try shortcut.Chord.parse("Shift+Right"),
+        .split_position = .right,
+        .split_size_percent = 45,
+        .theme = "nord",
+    });
+    var cfg = try load(std.testing.io, allocator, .{ .xdg_config_home = base });
+    defer cfg.deinit(allocator);
+    var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
+    try std.testing.expectEqualStrings("Ctrl+A", cfg.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+V", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+S", cfg.split_shortcut.canonical(&buf));
+    try std.testing.expectEqual(SplitPosition.right, cfg.split_position);
+    try std.testing.expectEqual(@as(u8, 45), cfg.split_size_percent);
+    try std.testing.expectEqualStrings("Alt+Up", cfg.focus_up_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Down", cfg.focus_down_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Left", cfg.focus_left_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Shift+Right", cfg.focus_right_shortcut.canonical(&buf));
+    try std.testing.expect(cfg.bell_alert);
+    try std.testing.expectEqualStrings("/bin/zsh", cfg.vm_shell);
+    try std.testing.expectEqualStrings("/opt/tpl", cfg.templates_dir.?);
+    try std.testing.expectEqual(@as(usize, 3), cfg.agents.len);
+    try std.testing.expectEqualStrings("vibe", cfg.agents[1]);
+    try std.testing.expectEqualStrings("nord", cfg.theme);
+
+    var dir = try tmp.dir.openDir(std.testing.io, "perithek", .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var entries: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        entries += 1;
+        try std.testing.expectEqualStrings("config.json", entry.name);
+    }
+    try std.testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "CFG-HST-001.I8 saveSettings creates missing config file and parent directories" {
+    // @test(CFG-HST-001.I8#a773fd09)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+    try saveSettings(std.testing.io, allocator, path, .{
+        .split_position = .top,
+        .split_size_percent = 60,
+        .split_shortcut = try shortcut.Chord.parse("Alt+D"),
+    });
+    var cfg = try load(std.testing.io, allocator, .{ .xdg_config_home = base });
+    defer cfg.deinit(allocator);
+    var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
+    try std.testing.expectEqual(SplitPosition.top, cfg.split_position);
+    try std.testing.expectEqual(@as(u8, 60), cfg.split_size_percent);
+    try std.testing.expectEqualStrings("Alt+D", cfg.split_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+M", cfg.host_shortcut.canonical(&buf));
+}
+
+test "CFG-HST-001.I8 and E1 saveSettings rejects invalid updates and leaves malformed/failed targets intact" {
+    // @test(CFG-HST-001.I8#a773fd09)
+    // @test(CFG-HST-001.E1#ea4f0369)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(path);
+    const original =
+        "{\"host_shortcut\":\"Ctrl+Space\",\"guest_shortcut\":\"Alt+V\",\"split_position\":\"left\",\"split_size_percent\":30,\"theme\":\"dark\"}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = original });
+
+    try std.testing.expectError(
+        error.InvalidThemeName,
+        saveSettings(std.testing.io, allocator, path, .{ .theme = "bogus" }),
+    );
+    try std.testing.expectError(
+        error.InvalidSplitSizePercent,
+        saveSettings(std.testing.io, allocator, path, .{ .split_size_percent = 19 }),
+    );
+    try std.testing.expectError(
+        error.InvalidSplitSizePercent,
+        saveSettings(std.testing.io, allocator, path, .{ .split_size_percent = 71 }),
+    );
+    try std.testing.expectError(
+        error.DuplicateShortcut,
+        saveSettings(std.testing.io, allocator, path, .{
+            .split_shortcut = try shortcut.Chord.parse("Alt+V"),
+        }),
+    );
+    try std.testing.expectError(
+        error.DuplicateShortcut,
+        saveSettings(std.testing.io, allocator, path, .{
+            .host_shortcut = try shortcut.Chord.parse("Alt+V"),
+        }),
+    );
+    try std.testing.expectError(
+        error.DuplicateShortcut,
+        saveSettings(std.testing.io, allocator, path, .{
+            .focus_up_shortcut = try shortcut.Chord.parse("Alt+Down"),
+        }),
+    );
+    const preserved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+    defer allocator.free(preserved);
+    try std.testing.expectEqualStrings(original, preserved);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"theme\":" });
+    try std.testing.expectError(
+        error.MalformedJson,
+        saveSettings(std.testing.io, allocator, path, .{ .split_position = .bottom }),
+    );
+    const malformed = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+    defer allocator.free(malformed);
+    try std.testing.expectEqualStrings("{\"theme\":", malformed);
+
+    try tmp.dir.createDirPath(std.testing.io, "dir-target");
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/dir-target", .{base});
+    defer allocator.free(dir_path);
+    try std.testing.expectError(
+        error.ConfigWriteFailed,
+        saveSettings(std.testing.io, allocator, dir_path, .{ .split_position = .bottom }),
+    );
+}
+
+test "CFG-HST-001.I8 OOM: saveSettings frees all allocations on failure" {
+    // @test(CFG-HST-001.I8#a773fd09)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "perithek");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "perithek/config.json",
+        .data = "{\"bell_alert\":true,\"agents\":[\"claude\",\"vibe\"],\"theme\":\"auto\",\"split_position\":\"left\",\"split_size_percent\":30,\"host_shortcut\":\"Ctrl+Space\",\"guest_shortcut\":\"Alt+V\"}",
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+    const update = SettingsUpdate{
+        .split_position = .right,
+        .split_size_percent = 45,
+        .focus_up_shortcut = try shortcut.Chord.parse("Ctrl+Up"),
+        .theme = "nord",
+    };
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, p: []const u8, u: SettingsUpdate) !void {
+            saveSettings(std.testing.io, a, p, u) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.TestUnexpectedResult,
+            };
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ path, update });
 }
 
 test "CFG-HST-001.I1 resolves XDG config path with HOME fallback" {
@@ -758,22 +1333,37 @@ test "CFG-HST-001.I1 loads config from HOME fallback when XDG is empty" {
 }
 
 test "CFG-HST-001.I2 defaults and strict unknown-key rejection" {
-    // @test(CFG-HST-001.I2#accaa3f9)
+    // @test(CFG-HST-001.I2#3352370a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var cfg = try HostConfig.defaults(allocator, env);
     defer cfg.deinit(allocator);
     var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
-    try std.testing.expectEqualStrings("Alt+H", cfg.host_shortcut.canonical(&buf));
-    try std.testing.expectEqualStrings("Alt+G", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+M", cfg.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+I", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+H", cfg.split_shortcut.canonical(&buf));
+    try std.testing.expectEqual(SplitPosition.bottom, cfg.split_position);
+    try std.testing.expectEqual(@as(u8, 35), cfg.split_size_percent);
+    try std.testing.expectEqualStrings("Alt+Up", cfg.focus_up_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Down", cfg.focus_down_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Left", cfg.focus_left_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Right", cfg.focus_right_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("auto", cfg.theme);
     try std.testing.expect(!cfg.bell_alert);
     try std.testing.expectEqualStrings("bash", cfg.vm_shell);
     try std.testing.expectEqualStrings("/xdg/perithek/templates/", cfg.templates_dir.?);
 
     var partial = try parse(allocator, "{\"bell_alert\":true}", env);
     defer partial.deinit(allocator);
-    try std.testing.expectEqualStrings("Alt+H", partial.host_shortcut.canonical(&buf));
-    try std.testing.expectEqualStrings("Alt+G", partial.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+M", partial.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+I", partial.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+H", partial.split_shortcut.canonical(&buf));
+    try std.testing.expectEqual(SplitPosition.bottom, partial.split_position);
+    try std.testing.expectEqual(@as(u8, 35), partial.split_size_percent);
+    try std.testing.expectEqualStrings("Alt+Up", partial.focus_up_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Down", partial.focus_down_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Left", partial.focus_left_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Right", partial.focus_right_shortcut.canonical(&buf));
     try std.testing.expect(partial.bell_alert);
     try std.testing.expectEqualStrings("bash", partial.vm_shell);
 
@@ -855,15 +1445,23 @@ test "CFG-HST-001.I3 property: templates path mirrors config fallback rules" {
 }
 
 test "CFG-HST-001.I5 rejects duplicate shortcuts after canonical normalization" {
-    // @test(CFG-HST-001.I5#dc6ee189)
+    // @test(CFG-HST-001.I5#d78d89d1)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const duplicates = [_][]const u8{
         "{\"host_shortcut\":\"Alt+H\",\"guest_shortcut\":\"alt+h\"}",
         "{\"host_shortcut\":\"CTRL+SPACE\",\"guest_shortcut\":\"ctrl+space\"}",
         "{\"host_shortcut\":\"Shift+F1\",\"guest_shortcut\":\"SHIFT+f1\"}",
-        "{\"host_shortcut\":\"alt+g\"}",
-        "{\"guest_shortcut\":\"alt+h\"}",
+        "{\"host_shortcut\":\"alt+i\"}",
+        "{\"guest_shortcut\":\"alt+m\"}",
+        "{\"split_shortcut\":\"alt+m\"}",
+        "{\"split_shortcut\":\"ALT+UP\"}",
+        "{\"focus_up_shortcut\":\"alt+down\"}",
+        "{\"focus_down_shortcut\":\"Alt+Up\"}",
+        "{\"focus_left_shortcut\":\"ALT+RIGHT\"}",
+        "{\"focus_right_shortcut\":\"Alt+Left\"}",
+        "{\"host_shortcut\":\"Alt+V\",\"split_shortcut\":\"ALT+v\"}",
+        "{\"focus_down_shortcut\":\"Shift+Down\",\"focus_right_shortcut\":\"SHIFT+DOWN\"}",
     };
     for (duplicates) |json| {
         try std.testing.expectError(error.DuplicateShortcut, parse(allocator, json, env));
@@ -871,24 +1469,37 @@ test "CFG-HST-001.I5 rejects duplicate shortcuts after canonical normalization" 
 
     var cfg = try parse(
         allocator,
-        "{\"host_shortcut\":\"Alt+H\",\"guest_shortcut\":\"Alt+V\"}",
+        "{\"host_shortcut\":\"Ctrl+Space\",\"guest_shortcut\":\"Alt+V\"}",
         env,
     );
     defer cfg.deinit(allocator);
     var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
-    try std.testing.expectEqualStrings("Alt+H", cfg.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Ctrl+Space", cfg.host_shortcut.canonical(&buf));
     try std.testing.expectEqualStrings("Alt+V", cfg.guest_shortcut.canonical(&buf));
 }
 
 test "CFG-HST-001.I5 property: differently cased duplicates always reject" {
-    // @test(CFG-HST-001.I5#dc6ee189)
+    // @test(CFG-HST-001.I5#d78d89d1)
     const testutil = @import("testutil");
     const Runner = struct {
         const chords = [_][]const u8{
-            "Alt+H", "Alt+Space", "Alt+F12", "Ctrl+Space", "Ctrl+A", "Shift+Tab", "Shift+F12",
+            "Alt+H",     "Alt+Space", "Alt+F12", "Ctrl+Space", "Ctrl+A",
+            "Shift+Tab", "Shift+F12", "Alt+Up",  "Ctrl+Down",  "Shift+Left",
+            "Alt+Right",
+        };
+        const keys = [_][]const u8{
+            "host_shortcut",        "guest_shortcut",      "split_shortcut",
+            "focus_up_shortcut",    "focus_down_shortcut", "focus_left_shortcut",
+            "focus_right_shortcut",
         };
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
             const canonical = chords[rng.uintLessThan(usize, chords.len)];
+            const key_a = keys[rng.uintLessThan(usize, keys.len)];
+            var key_b_index = rng.uintLessThan(usize, keys.len);
+            if (std.mem.eql(u8, key_a, keys[key_b_index])) {
+                key_b_index = (key_b_index + 1) % keys.len;
+            }
+            const key_b = keys[key_b_index];
             var variant: std.ArrayList(u8) = .empty;
             defer variant.deinit(allocator);
             for (canonical) |b| {
@@ -903,8 +1514,8 @@ test "CFG-HST-001.I5 property: differently cased duplicates always reject" {
             }
             const json = try std.fmt.allocPrint(
                 allocator,
-                "{{\"host_shortcut\":\"{s}\",\"guest_shortcut\":\"{s}\"}}",
-                .{ canonical, variant.items },
+                "{{\"{s}\":\"{s}\",\"{s}\":\"{s}\"}}",
+                .{ key_a, canonical, key_b, variant.items },
             );
             defer allocator.free(json);
             try std.testing.expectError(
@@ -917,7 +1528,7 @@ test "CFG-HST-001.I5 property: differently cased duplicates always reject" {
 }
 
 test "CFG-HST-001.I6 validates vm_shell and templates_dir via security path rules" {
-    // @test(CFG-HST-001.I6#55d659b1)
+    // @test(CFG-HST-001.I6#e36b829e)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var good = try parse(
@@ -982,8 +1593,15 @@ test "CFG-HST-001.S1 missing config file loads all defaults" {
     });
     defer cfg.deinit(allocator);
     var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
-    try std.testing.expectEqualStrings("Alt+H", cfg.host_shortcut.canonical(&buf));
-    try std.testing.expectEqualStrings("Alt+G", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+M", cfg.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+I", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+H", cfg.split_shortcut.canonical(&buf));
+    try std.testing.expectEqual(SplitPosition.bottom, cfg.split_position);
+    try std.testing.expectEqual(@as(u8, 35), cfg.split_size_percent);
+    try std.testing.expectEqualStrings("Alt+Up", cfg.focus_up_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Down", cfg.focus_down_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Left", cfg.focus_left_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+Right", cfg.focus_right_shortcut.canonical(&buf));
     try std.testing.expect(!cfg.bell_alert);
     try std.testing.expectEqualStrings("bash", cfg.vm_shell);
     const expected_tpl = try std.fmt.allocPrint(allocator, "{s}/perithek/templates/", .{base});
@@ -1030,7 +1648,7 @@ test "CFG-HST-001.S2 loads all six configured values from JSON file" {
 }
 
 test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid config" {
-    // @test(CFG-HST-001.E1#9eae27f6)
+    // @test(CFG-HST-001.E1#ea4f0369)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -1096,7 +1714,7 @@ test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid conf
 }
 
 test "CFG-HST-001.I2 default agents and agents JSON parsing" {
-    // @test(CFG-HST-001.I2#accaa3f9)
+    // @test(CFG-HST-001.I2#3352370a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -1137,7 +1755,7 @@ test "CFG-HST-001.I2 default agents and agents JSON parsing" {
 }
 
 test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
-    // @test(CFG-HST-001.I6#55d659b1)
+    // @test(CFG-HST-001.I6#e36b829e)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -1201,7 +1819,7 @@ test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
 }
 
 test "CFG-HST-001.I6 rejects zsh and fish reserved keywords" {
-    // @test(CFG-HST-001.I6#55d659b1)
+    // @test(CFG-HST-001.I6#e36b829e)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const keywords = [_][]const u8{
@@ -1216,7 +1834,7 @@ test "CFG-HST-001.I6 rejects zsh and fish reserved keywords" {
 }
 
 test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifier rules" {
-    // @test(CFG-HST-001.I6#55d659b1)
+    // @test(CFG-HST-001.I6#e36b829e)
     const testutil = @import("testutil");
     const Runner = struct {
         var reserved_hits: usize = 0;
@@ -1278,7 +1896,7 @@ test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifie
 }
 
 test "CFG-HST-001.I8 OOM: saveTheme frees all allocations on failure" {
-    // @test(CFG-HST-001.I8#473dd7de)
+    // @test(CFG-HST-001.I8#a773fd09)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1303,11 +1921,15 @@ test "CFG-HST-001.I8 OOM: saveTheme frees all allocations on failure" {
 }
 
 test "CFG-HST-001 OOM: parse with agents frees allocations on failure" {
-    // @test(CFG-HST-001.I2#accaa3f9)
+    // @test(CFG-HST-001.I2#3352370a)
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const Runner = struct {
         fn run(allocator: std.mem.Allocator, e: Env) !void {
-            var cfg = try parse(allocator, "{\"agents\":[\"claude\",\"vibe\",\"pi\"],\"bell_alert\":true}", e);
+            var cfg = try parse(
+                allocator,
+                "{\"host_shortcut\":\"Ctrl+Space\",\"guest_shortcut\":\"Alt+V\",\"split_shortcut\":\"Alt+S\",\"split_position\":\"top\",\"split_size_percent\":45,\"focus_up_shortcut\":\"Ctrl+Up\",\"focus_down_shortcut\":\"Ctrl+Down\",\"focus_left_shortcut\":\"Ctrl+Left\",\"focus_right_shortcut\":\"Ctrl+Right\",\"theme\":\"nord\",\"vm_shell\":\"/bin/zsh\",\"templates_dir\":\"/opt/tpl\",\"agents\":[\"claude\",\"vibe\",\"pi\"],\"bell_alert\":true}",
+                e,
+            );
             defer cfg.deinit(allocator);
         }
     };

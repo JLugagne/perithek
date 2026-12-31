@@ -4,7 +4,10 @@ pub const shortcut = @import("shortcut.zig");
 pub const config = @import("config.zig");
 pub const HostConfig = config.HostConfig;
 pub const Config = config.Config;
+pub const SplitPosition = config.SplitPosition;
+pub const SettingsUpdate = config.SettingsUpdate;
 pub const saveTheme = config.saveTheme;
+pub const saveSettings = config.saveSettings;
 pub const isValidThemeName = config.isValidThemeName;
 pub const builtin_theme_names = config.builtin_theme_names;
 
