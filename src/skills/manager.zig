@@ -70,14 +70,53 @@ fn parseSkillsModeFromYaml(content: []const u8) ?SkillsMode {
     return null;
 }
 
+fn isSafeTemplateFilename(value: []const u8) bool {
+    if (value.len == 0) return false;
+    if (value[0] == '-') return false;
+    if (std.mem.indexOfScalar(u8, value, '/') != null) return false;
+    if (std.mem.indexOfScalar(u8, value, '\\') != null) return false;
+    if (std.mem.indexOf(u8, value, "..") != null) return false;
+    for (value) |b| {
+        if (b < 0x21 or b > 0x7e or b == '#') return false;
+    }
+    return true;
+}
+
+fn stripInlineComment(value_in: []const u8) []const u8 {
+    var value = value_in;
+    if (std.mem.indexOfScalar(u8, value, '#')) |hash| {
+        value = std.mem.trimEnd(u8, value[0..hash], " \t");
+    }
+    if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or
+        (value[0] == '\'' and value[value.len - 1] == '\'')))
+    {
+        value = value[1 .. value.len - 1];
+    }
+    return value;
+}
+
 fn parseTemplateFilename(content: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         const marker = "# perithek-template:";
         if (!std.mem.startsWith(u8, line, marker)) continue;
-        const value = std.mem.trim(u8, line[marker.len..], " \t");
-        if (value.len == 0 or std.mem.indexOfScalar(u8, value, '/') != null or std.mem.indexOf(u8, value, "..") != null) return null;
+        const value = stripInlineComment(std.mem.trim(u8, line[marker.len..], " \t"));
+        if (!isSafeTemplateFilename(value)) return null;
+        return value;
+    }
+    return null;
+}
+
+fn parseSidecarTemplate(content: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
+        const marker = "template:";
+        if (!std.mem.startsWith(u8, line, marker)) continue;
+        const value = stripInlineComment(std.mem.trim(u8, line[marker.len..], " \t"));
+        if (!isSafeTemplateFilename(value)) return null;
         return value;
     }
     return null;
@@ -113,9 +152,11 @@ pub const Manager = struct {
             security.input.validateHostPath(tdir) catch return error.InvalidLocalPath;
         }
         const local = allocator.dupe(u8, options.local_path) catch return error.OutOfMemory;
-        errdefer allocator.free(local);
         const templates: ?[]u8 = if (options.templates_dir) |tdir|
-            allocator.dupe(u8, tdir) catch return error.OutOfMemory
+            allocator.dupe(u8, tdir) catch {
+                allocator.free(local);
+                return error.OutOfMemory;
+            }
         else
             null;
         var mgr = Manager{
@@ -191,22 +232,41 @@ pub const Manager = struct {
         try self.setErrorText(raw);
     }
 
+    fn readOptionalFile(self: *Manager, path: []const u8) Error!?[]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(max_file_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+
     fn refreshMode(self: *Manager) Error!void {
-        var local_buf: [4096]u8 = undefined;
-        const local_content: ?[]const u8 = std.Io.Dir.cwd().readFile(self.io, self.local_path, &local_buf) catch null;
+        const local_content = try self.readOptionalFile(self.local_path);
+        defer if (local_content) |bytes| self.allocator.free(bytes);
+
+        const dir = std.fs.path.dirname(self.local_path) orelse ".";
+        const sidecar_path = std.fmt.allocPrint(self.allocator, "{s}/.perithek.yaml", .{dir}) catch return error.OutOfMemory;
+        defer self.allocator.free(sidecar_path);
+        const sidecar_content = try self.readOptionalFile(sidecar_path);
+        defer if (sidecar_content) |bytes| self.allocator.free(bytes);
+
+        var template_name: ?[]const u8 = null;
+        if (sidecar_content) |sidecar| template_name = parseSidecarTemplate(sidecar);
+        if (template_name == null) {
+            if (local_content) |local| template_name = parseTemplateFilename(local);
+        }
 
         var resolved: ?SkillsMode = null;
-        if (local_content) |local| {
+        if (template_name) |tpl_name| {
             if (self.templates_dir) |tdir| {
-                if (parseTemplateFilename(local)) |tpl_name| {
-                    const trimmed = std.mem.trimEnd(u8, tdir, "/");
-                    const path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ trimmed, tpl_name }) catch return error.OutOfMemory;
-                    defer self.allocator.free(path);
-                    var tpl_buf: [4096]u8 = undefined;
-                    const tpl_opt: ?[]const u8 = std.Io.Dir.cwd().readFile(self.io, path, &tpl_buf) catch null;
-                    if (tpl_opt) |tpl_bytes| resolved = parseSkillsModeFromYaml(tpl_bytes);
-                }
+                const trimmed = std.mem.trimEnd(u8, tdir, "/");
+                const path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ trimmed, tpl_name }) catch return error.OutOfMemory;
+                defer self.allocator.free(path);
+                const tpl_content = try self.readOptionalFile(path);
+                defer if (tpl_content) |bytes| self.allocator.free(bytes);
+                if (tpl_content) |tpl_bytes| resolved = parseSkillsModeFromYaml(tpl_bytes);
             }
+        }
+        if (local_content) |local| {
             if (parseSkillsModeFromYaml(local)) |local_mode| resolved = local_mode;
         }
         self.skills_mode = resolved orelse .readonly;
@@ -662,6 +722,15 @@ test "SKL-MGT-001.I1 I2 parses fixture, sorts skills, reads mode and bounded san
     try expect((try mgr.readPreview(allocator, "missing")) == null);
     try expect((try mgr.readPreview(allocator, "../escape")) == null);
 
+    // Ground-truth fixture is actually fed through the manager backend refresh path.
+    var fixture_backend = TestBackend.init(allocator);
+    fixture_backend.skills_json = fixture_json;
+    try mgr.refreshFromBackend(fixture_backend.asBackend());
+    try expectEqual(@as(usize, 2), mgr.count());
+    try expectEqualStrings("frontend-design", mgr.skillAt(0).?);
+    try expectEqualStrings("pdf", mgr.skillAt(1).?);
+    try expectEqualStrings("/tmp/sbx-skills-cap/sandboxes/sandboxes/agent-skills", mgr.storePath());
+
     // Local mode overrides template; fixture null skills parse as empty.
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "sbxenv.yaml",
@@ -683,6 +752,58 @@ test "SKL-MGT-001.I1 I2 parses fixture, sorts skills, reads mode and bounded san
     });
     try mgr.refreshFromBackend(backend2.asBackend());
     try expectEqual(SkillsMode.readonly, mgr.mode());
+}
+
+test "SKL-MGT-001.I1 I2 resolves .perithek.yaml template and >4KiB files" {
+    // @test(SKL-MGT-001.I1#6e61a526)
+    // @test(SKL-MGT-001.I2#46c6cc3f)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+
+    var big_template: std.ArrayList(u8) = .empty;
+    defer big_template.deinit(allocator);
+    for (0..200) |_| {
+        try big_template.appendSlice(allocator, "# padding line 0123456789abcdefghijklmnopqrstuvwxyz\n");
+    }
+    try big_template.appendSlice(allocator, "schemaVersion: 1\nsandboxOptions:\n  skills: readwrite\n");
+    try expect(big_template.items.len > 4096);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/sidecar.yaml", .data = big_template.items });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/legacy.yaml",
+        .data = "schemaVersion: 1\nsandboxOptions:\n  skills: off\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: 1\ntemplate: \"sidecar.yaml\"\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "# perithek-template: legacy.yaml\nschemaVersion: 1\nname: demo\n",
+    });
+
+    var mgr = try Manager.init(allocator, std.testing.io, .{ .local_path = local_path, .templates_dir = templates_dir });
+    defer mgr.deinit();
+    // Sidecar template wins over the legacy comment header.
+    try expectEqual(SkillsMode.readwrite, mgr.mode());
+
+    var big_local: std.ArrayList(u8) = .empty;
+    defer big_local.deinit(allocator);
+    for (0..120) |_| {
+        try big_local.appendSlice(allocator, "# padding line 0123456789abcdefghijklmnopqrstuvwxyz\n");
+    }
+    try big_local.appendSlice(allocator, "schemaVersion: 1\nsandboxOptions:\n  skills: off\n");
+    try expect(big_local.items.len > 4096);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = big_local.items });
+
+    var backend = TestBackend.init(allocator);
+    try mgr.refreshFromBackend(backend.asBackend());
+    try expectEqual(SkillsMode.off, mgr.mode());
 }
 
 test "SKL-MGT-001.I4 I5 E1 validates before backend calls and preserves last list on failure" {

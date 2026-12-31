@@ -63,6 +63,14 @@ pub const AddForm = struct {
         };
     }
 
+    pub fn retreatField(self: *AddForm) void {
+        self.field = switch (self.field) {
+            .repository => .overwrite,
+            .skills_filter => .repository,
+            .overwrite => .skills_filter,
+        };
+    }
+
     pub fn toggleOverwrite(self: *AddForm) void {
         self.overwrite = !self.overwrite;
     }
@@ -529,7 +537,8 @@ pub const SkillsDialog = struct {
     fn handleAddFormKey(self: *SkillsDialog, key: Key, backend: sandbox.backend.SbxBackend) Error!void {
         switch (key) {
             .escape => self.cancelSublayer(),
-            .tab, .up, .down => self.form.advanceField(),
+            .up => self.form.retreatField(),
+            .tab, .down => self.form.advanceField(),
             .backspace => self.form.backspace(),
             .enter => try self.submitAdd(backend),
             .char => |ch| {
@@ -781,7 +790,8 @@ pub const SkillsDialogRenderer = struct {
             const clean = try cleanField(arena, text);
             _ = drawCleanText(win, col, row, clean, max_cols, theme.warning, bg, false);
         } else if (dialog.loading.message()) |text| {
-            const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+            const clean = try cleanField(arena, text);
+            const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean }) catch return error.OutOfMemory;
             _ = drawCleanText(win, col, row, line, max_cols, theme.accent, bg, true);
         } else if (dialog.success()) |text| {
             const clean = try cleanField(arena, text);
@@ -846,7 +856,8 @@ pub const SkillsDialogRenderer = struct {
         if (list_rows == 0) return;
         if (total == 0) {
             if (dialog.loading.message()) |msg| {
-                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
+                const clean = try cleanField(arena, msg);
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, list_top, line, left_w, theme.accent, bg, true);
             } else {
                 _ = drawCleanText(win, inner_x, list_top, "(no installed skills)", left_w, secondary, bg, false);
@@ -1142,15 +1153,18 @@ const SkillsJob = struct {
         loaded: struct {
             list: ?sandbox.backend.SkillsList = null,
             err_msg: ?[]u8 = null,
+            skills_mode: ?manager.SkillsMode = null,
         },
         preview: struct {
             text: ?[]u8 = null,
             err_msg: ?[]u8 = null,
+            skills_mode: ?manager.SkillsMode = null,
         },
         mutated: struct {
             kind: SkillJobKind,
             list: ?sandbox.backend.SkillsList = null,
             err_msg: ?[]u8 = null,
+            skills_mode: ?manager.SkillsMode = null,
         },
 
         fn deinit(self: *Result, allocator: std.mem.Allocator) void {
@@ -1286,6 +1300,12 @@ const SkillsJob = struct {
                     self.result = .{ .mutated = .{ .kind = .remove, .err_msg = extractError(self.allocator, &mgr, err) } };
                 }
             },
+        }
+        switch (self.result) {
+            .loaded => |*r| r.skills_mode = mgr.mode(),
+            .preview => |*r| r.skills_mode = mgr.mode(),
+            .mutated => |*r| r.skills_mode = mgr.mode(),
+            .none => {},
         }
     }
 };
@@ -1423,35 +1443,44 @@ pub const SessionSkillsDialog = struct {
         _ = host;
         dialog.loading.clear();
 
+        const detached = job.detached;
         switch (job.result) {
             .none => {},
             .loaded => |*r| {
+                if (r.skills_mode) |mode| dialog.manager.skills_mode = mode;
                 if (r.list) |list| {
                     r.list = null;
                     dialog.manager.replaceList(list);
                     dialog.clampSelected();
                 }
-                if (r.err_msg) |msg| {
-                    dialog.setError(msg) catch {};
+                if (!detached) {
+                    if (r.err_msg) |msg| {
+                        dialog.setError(msg) catch {};
+                    }
                 }
             },
             .preview => |*r| {
-                dialog.clearPendingImport();
-                if (r.text) |text| {
-                    r.text = null;
-                    dialog.pending_import_preview = text;
-                    dialog.layer = .confirm_import;
-                } else if (r.err_msg) |msg| {
-                    dialog.layer = .root;
-                    dialog.setError(msg) catch {};
+                if (r.skills_mode) |mode| dialog.manager.skills_mode = mode;
+                if (!detached) {
+                    dialog.clearPendingImport();
+                    if (r.text) |text| {
+                        r.text = null;
+                        dialog.pending_import_preview = text;
+                        dialog.layer = .confirm_import;
+                    } else if (r.err_msg) |msg| {
+                        dialog.layer = .root;
+                        dialog.setError(msg) catch {};
+                    }
                 }
             },
             .mutated => |*r| {
+                if (r.skills_mode) |mode| dialog.manager.skills_mode = mode;
                 if (r.list) |list| {
                     r.list = null;
                     dialog.manager.replaceList(list);
                     dialog.clampSelected();
                 }
+                if (detached) return;
                 if (r.err_msg) |msg| {
                     switch (r.kind) {
                         .add => {
@@ -1550,6 +1579,13 @@ pub const SessionSkillsDialog = struct {
     }
 
     fn startAsyncUpdate(self: *SessionSkillsDialog, host: *tui.session.DialogHost, dialog: *SkillsDialog, skill: ?[]const u8) void {
+        dialog.clearError();
+        if (skill) |value| {
+            security.input.validateSkillName(value) catch {
+                dialog.setError("invalid skill name") catch {};
+                return;
+            };
+        }
         const alloc = self.allocatorFor(host);
         var maybe_copy: ?[]u8 = null;
         if (skill) |value| {
@@ -2176,6 +2212,14 @@ test "SKL-MGT-001.S2 I3 I4 I8 add form validates, submits, refreshes and shows n
     try dialog.handlePaste("pdf", .host_user_key);
     try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
     try expectEqual(AddField.overwrite, dialog.form.field);
+    try dialog.handleKey(.up, .host_user_key, backend.asBackend());
+    try expectEqual(AddField.skills_filter, dialog.form.field);
+    try dialog.handleKey(.up, .host_user_key, backend.asBackend());
+    try expectEqual(AddField.repository, dialog.form.field);
+    try dialog.handleKey(.down, .host_user_key, backend.asBackend());
+    try expectEqual(AddField.skills_filter, dialog.form.field);
+    try dialog.handleKey(.down, .host_user_key, backend.asBackend());
+    try expectEqual(AddField.overwrite, dialog.form.field);
     try dialog.handleKey(.{ .char = ' ' }, .host_user_key, backend.asBackend());
     try expect(dialog.form.overwrite);
     try dialog.handleKey(.{ .char = ' ' }, .host_user_key, backend.asBackend());
@@ -2789,8 +2833,17 @@ test "SKL-MGT-001.I6 I8 SessionSkillsDialog runs async loader for load, add, imp
     try expectEqual(Layer.confirm_import, controller.dialog.?.layer);
     try expect(std.mem.indexOf(u8, controller.dialog.?.pending_import_preview.?, "would import pdf") != null);
     try expect(std.mem.indexOf(u8, controller.dialog.?.pending_import_preview.?, "RED") == null);
+    gated.gate_import.store(false, .release);
     provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'f' });
     try waitSkillsAtomic(&gated.import_entered, 2);
+    host.now_ms = tui.loader.frame_interval_ms * 2;
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, tui.loader.spinner_frames[2]) != null);
+        try expect(std.mem.indexOf(u8, text, "Importing local agent skills...") != null);
+    }
     gated.gate_import.store(true, .release);
     try tickSkillsUntilIdle(provider, &host, &controller);
     try expectEqual(@as(usize, 2), gated.import_calls.load(.acquire));
@@ -2800,6 +2853,7 @@ test "SKL-MGT-001.I6 I8 SessionSkillsDialog runs async loader for load, add, imp
     // 4. Update selected and all async with loader.
     provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'u' });
     try waitSkillsAtomic(&gated.update_entered, 1);
+    host.now_ms = tui.loader.frame_interval_ms * 2;
     try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
     {
         const text = try screenText(allocator, &screen);
@@ -2809,8 +2863,17 @@ test "SKL-MGT-001.I6 I8 SessionSkillsDialog runs async loader for load, add, imp
     gated.gate_update.store(true, .release);
     try tickSkillsUntilIdle(provider, &host, &controller);
     try expect(std.mem.indexOf(u8, controller.dialog.?.success().?, "Updated skill 'frontend-design'") != null);
+    gated.gate_update.store(false, .release);
     provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'U' });
     try waitSkillsAtomic(&gated.update_entered, 2);
+    host.now_ms = tui.loader.frame_interval_ms * 2;
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, tui.loader.spinner_frames[2]) != null);
+        try expect(std.mem.indexOf(u8, text, "Updating repository skills...") != null);
+    }
     gated.gate_update.store(true, .release);
     try tickSkillsUntilIdle(provider, &host, &controller);
     try expect(std.mem.indexOf(u8, controller.dialog.?.success().?, "Updated repository skills") != null);
@@ -2883,4 +2946,187 @@ test "SKL-MGT-001.I7 I8 SessionSkillsDialog sanitizes rendered session state and
     // sandbox_active=false still reports import/add success without next-start note text.
     try expect(std.mem.indexOf(u8, controller.dialog.?.success().?, "next start") == null);
     provider.vtable.close.?(provider.ctx, .secrets);
+}
+
+test "SKL-MGT-001.I7 sanitizes rendered loading messages and adversarial update targets" {
+    // @test(SKL-MGT-001.I7#25809b26)
+    const allocator = std.testing.allocator;
+    const previous_theme = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous_theme);
+    tui.tokens.setActiveTheme(tui.tokens.dark_theme);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+
+    // Raw unsanitized loading bytes injected past Display.set must be stripped by renderers.
+    var empty_backend = TestBackend.init(allocator);
+    empty_backend.skills_json = "{\"store\":\"/tmp/store\",\"skills\":[]}";
+    var dialog = try SkillsDialog.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(empty_backend.asBackend());
+    const raw_loading = "Loading \x1b]2;LOAD_SENTINEL\x07\x1b[31mred\x1b[0m skills...";
+    @memset(&dialog.loading.buf, 0);
+    @memcpy(dialog.loading.buf[0..raw_loading.len], raw_loading);
+    dialog.loading.len = raw_loading.len;
+    dialog.loading.active = true;
+    dialog.loading.frame = 0;
+    try expect(std.mem.indexOfScalar(u8, dialog.loading.message().?, 0x1b) != null);
+    var renderer = SkillsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const loading_text = try screenText(allocator, &screen);
+    defer allocator.free(loading_text);
+    try expect(std.mem.indexOf(u8, loading_text, "Loading") != null);
+    try expect(std.mem.indexOf(u8, loading_text, "LOAD_SENTINEL") == null);
+    try expect(std.mem.indexOfScalar(u8, loading_text, 0x1b) == null);
+    try expect(std.mem.indexOfScalar(u8, loading_text, 0x07) == null);
+
+    // Adversarial skill names selected for update are rejected before spawning any worker.
+    var bad_backend = TestBackend.init(allocator);
+    bad_backend.skills_json = "{\"store\":\"/tmp/store\",\"skills\":[\"frontend\\u001b]2;SKILL_SENTINEL\\u0007-design\",\"pdf\"]}";
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = bad_backend.asBackend(),
+        .worker = &dummy_worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = local_path,
+        .async_jobs = true,
+    };
+    var controller = SessionSkillsDialog.init(.{ .io = std.testing.io, .local_path = local_path });
+    defer controller.deinit();
+    const provider = controller.provider();
+    var async_screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer async_screen.deinit(allocator);
+    provider.vtable.open.?(provider.ctx, &host, .secrets);
+    try tickSkillsUntilIdle(provider, &host, &controller);
+    try expect(std.mem.indexOfScalar(u8, controller.dialog.?.selectedSkill().?, 0x1b) != null);
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'u' });
+    try expect(controller.job == null);
+    try expectEqual(@as(usize, 0), bad_backend.update_calls);
+    try expect(controller.dialog.?.inlineError() != null);
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&async_screen), .secrets));
+    const async_text = try screenText(allocator, &async_screen);
+    defer allocator.free(async_text);
+    try expect(std.mem.indexOf(u8, async_text, "SKILL_SENTINEL") == null);
+    try expect(std.mem.indexOfScalar(u8, async_text, 0x1b) == null);
+    try expect(std.mem.indexOfScalar(u8, async_text, 0x07) == null);
+    try expect(std.mem.indexOf(u8, async_text, "invalid skill name") != null);
+    provider.vtable.shutdown.?(provider.ctx);
+}
+
+test "SKL-MGT-001.I2 I6 detached import preview and async refresh update mode" {
+    // @test(SKL-MGT-001.I2#46c6cc3f)
+    // @test(SKL-MGT-001.I6#b3851556)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nsandboxOptions:\n  skills: readonly\n",
+    });
+
+    var gated = GatedSkillsBackend{
+        .skills_json = "{\"store\":\"/tmp/store\",\"skills\":[\"pdf\"]}",
+    };
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = gated.asBackend(),
+        .worker = &dummy_worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = local_path,
+        .async_jobs = true,
+    };
+    var controller = SessionSkillsDialog.init(.{ .io = std.testing.io, .local_path = local_path });
+    defer controller.deinit();
+    const provider = controller.provider();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    provider.vtable.open.?(provider.ctx, &host, .secrets);
+    try waitSkillsAtomic(&gated.list_entered, 1);
+    gated.gate_list.store(true, .release);
+    try tickSkillsUntilIdle(provider, &host, &controller);
+    try expectEqual(manager.SkillsMode.readonly, controller.dialog.?.mode());
+
+    // Esc while import_preview is in flight detaches the job and never reopens confirm_import.
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'i' });
+    try waitSkillsAtomic(&gated.import_entered, 1);
+    provider.vtable.escapeSublayer.?(provider.ctx, &host, .secrets);
+    try expect(controller.job != null and controller.job.?.detached);
+    gated.gate_import.store(true, .release);
+    try tickSkillsUntilIdle(provider, &host, &controller);
+    try expectEqual(Layer.root, controller.dialog.?.layer);
+    try expect(controller.dialog.?.pending_import_preview == null);
+    try expect(controller.dialog.?.inlineError() == null);
+
+    // Editing sbxenv.yaml and pressing r propagates the new mode through the async worker.
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nsandboxOptions:\n  skills: readwrite\n",
+    });
+    gated.gate_list.store(false, .release);
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'r' });
+    try waitSkillsAtomic(&gated.list_entered, 2);
+    gated.gate_list.store(true, .release);
+    try tickSkillsUntilIdle(provider, &host, &controller);
+    try expectEqual(manager.SkillsMode.readwrite, controller.dialog.?.mode());
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, "Mode: [readwrite] (sbxenv.yaml)") != null);
+    }
+
+    // Close while import_preview is in flight also detaches without stale modal state.
+    gated.gate_import.store(false, .release);
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'i' });
+    try waitSkillsAtomic(&gated.import_entered, 2);
+    provider.vtable.close.?(provider.ctx, .secrets);
+    try expect(controller.job != null and controller.job.?.detached);
+    gated.gate_import.store(true, .release);
+    try tickSkillsUntilIdle(provider, &host, &controller);
+    try expectEqual(Layer.root, controller.dialog.?.layer);
+    try expect(controller.dialog.?.pending_import_preview == null);
+    try expect(controller.dialog.?.inlineError() == null);
+    provider.vtable.shutdown.?(provider.ctx);
 }

@@ -327,21 +327,74 @@ fn isSkillRepoShorthand(value: []const u8) bool {
     return true;
 }
 
+const HostPort = struct {
+    host: []const u8,
+};
+
+fn parseRepoPort(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |ch| {
+        if (!std.ascii.isDigit(ch)) return false;
+    }
+    const port = std.fmt.parseInt(u16, text, 10) catch return false;
+    return port >= 1;
+}
+
+fn splitRepoHostPort(authority: []const u8) ?HostPort {
+    if (authority.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, authority[colon + 1 ..], ':') != null) return null;
+        const host = authority[0..colon];
+        const port = authority[colon + 1 ..];
+        if (!parseRepoPort(port)) return null;
+        return .{ .host = host };
+    }
+    return .{ .host = authority };
+}
+
+fn isValidRepoHost(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (host[0] == '-' or host[0] == '.') return false;
+    if (host[host.len - 1] == '-' or host[host.len - 1] == '.') return false;
+    if (std.mem.indexOf(u8, host, "..") != null) return false;
+    for (host) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-') continue;
+        return false;
+    }
+    return true;
+}
+
+fn isValidSshUser(user: []const u8) bool {
+    if (user.len == 0 or user.len > 64) return false;
+    if (user[0] == '-') return false;
+    if (std.mem.indexOf(u8, user, "..") != null) return false;
+    for (user) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-') continue;
+        return false;
+    }
+    return true;
+}
+
+fn hasTraversalSegment(path: []const u8) bool {
+    var segments = std.mem.splitAny(u8, path, "/\\");
+    while (segments.next()) |segment| {
+        if (std.mem.eql(u8, segment, "..") or std.mem.eql(u8, segment, ".")) return true;
+    }
+    return false;
+}
+
 fn isHttpsGitUrl(value: []const u8) bool {
     const prefix = "https://";
     if (!std.mem.startsWith(u8, value, prefix)) return false;
     const rest = value[prefix.len..];
     if (rest.len == 0) return false;
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    const host = rest[0..slash];
+    const authority = rest[0..slash];
     const path = rest[slash + 1 ..];
-    if (host.len == 0 or path.len == 0) return false;
-    if (host[0] == '-' or host[0] == '.') return false;
-    if (std.mem.indexOf(u8, host, "..") != null) return false;
-    for (host) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_') continue;
-        return false;
-    }
+    if (authority.len == 0 or path.len == 0) return false;
+    const hp = splitRepoHostPort(authority) orelse return false;
+    if (!isValidRepoHost(hp.host)) return false;
+    if (hasTraversalSegment(path)) return false;
     return true;
 }
 
@@ -350,19 +403,36 @@ fn isSshGitUrl(value: []const u8) bool {
         const rest = value["ssh://".len..];
         if (rest.len == 0) return false;
         const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-        const authority = rest[0..slash];
+        const raw_authority = rest[0..slash];
         const path = rest[slash + 1 ..];
-        return authority.len > 0 and path.len > 0;
+        if (raw_authority.len == 0 or path.len == 0) return false;
+        if (path[0] == '-') return false;
+        if (hasTraversalSegment(path)) return false;
+
+        var authority = raw_authority;
+        if (std.mem.indexOfScalar(u8, authority, '@')) |at| {
+            if (std.mem.indexOfScalar(u8, authority[at + 1 ..], '@') != null) return false;
+            const user = authority[0..at];
+            if (!isValidSshUser(user)) return false;
+            authority = authority[at + 1 ..];
+        }
+        if (authority.len == 0) return false;
+        const hp = splitRepoHostPort(authority) orelse return false;
+        return isValidRepoHost(hp.host);
     }
+
     const at = std.mem.indexOfScalar(u8, value, '@') orelse return false;
-    if (at == 0) return false;
+    if (std.mem.indexOfScalar(u8, value[at + 1 ..], '@') != null) return false;
+    const user = value[0..at];
+    if (!isValidSshUser(user)) return false;
     const after = value[at + 1 ..];
     const colon = std.mem.indexOfScalar(u8, after, ':') orelse return false;
     const host = after[0..colon];
     const path = after[colon + 1 ..];
-    if (host.len == 0 or path.len == 0) return false;
-    if (std.mem.indexOfScalar(u8, host, '/') != null) return false;
-    if (host[0] == '-' or host[0] == '.') return false;
+    if (!isValidRepoHost(host)) return false;
+    if (path.len == 0) return false;
+    if (path[0] == '-') return false;
+    if (hasTraversalSegment(path)) return false;
     return true;
 }
 
@@ -381,6 +451,7 @@ pub fn validateSkillName(value: []const u8) ValidationError!void {
         if (b > 0x7E) return error.InvalidSkillName;
         if (b == '/' or b == '\\') return error.InvalidSkillName;
     }
+    if (std.mem.eql(u8, value, ".")) return error.InvalidSkillName;
     if (std.mem.indexOf(u8, value, "..") != null) return error.InvalidSkillName;
 }
 
@@ -695,6 +766,7 @@ test "SKL-MGT-001.I5 skill names are bounded printable ASCII without separators 
     try std.testing.expectError(error.InvalidSkillName, validateSkillName("pdf\\skill"));
     try std.testing.expectError(error.InvalidSkillName, validateSkillName("pdf..skill"));
     try std.testing.expectError(error.InvalidSkillName, validateSkillName(".."));
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName("."));
     try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\x00skill"));
     try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\x1bskill"));
     try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\x7fskill"));
@@ -709,8 +781,10 @@ test "SKL-MGT-001.I5 skill repositories accept HTTPS, SSH, and owner/repo shorth
         "owner/repo.git",
         "https://github.com/anthropics/skills",
         "https://gitlab.example.com/team/repo.git",
+        "https://git.example.com:8443/org/repo.git",
         "git@github.com:anthropics/skills.git",
         "ssh://git@github.com/anthropics/skills.git",
+        "ssh://git@github.com:2222/anthropics/skills.git",
     };
     for (valid) |repo| try validateSkillRepo(repo);
 
@@ -735,6 +809,26 @@ test "SKL-MGT-001.I5 skill repositories accept HTTPS, SSH, and owner/repo shorth
         "anthropics/skills\xC2\x80",
         "ssh://",
         "git@:repo",
+        "ssh://-oProxyCommand=id/repo",
+        "ssh://git@-oProxyCommand=id/repo",
+        "ssh://@host/repo",
+        "ssh://git@host:0/repo",
+        "ssh://git@host:65536/repo",
+        "ssh://git@host/-flag",
+        "ssh://git@host/../repo",
+        "ssh://git@host/owner/../repo",
+        "http://user@github.com:80/owner/repo",
+        "file:///x@host:repo",
+        "git://user@host:9418/repo",
+        "ext::sh@host:repo",
+        "https://github.com/owner/../secret",
+        "https://git.example.com:0/org/repo.git",
+        "https://git.example.com:65536/org/repo.git",
+        "https://bad_host.example.com/org/repo.git",
+        "https://github.com/owner/./repo",
+        "git@host:-repo",
+        "git@host:owner/../repo",
+        "git@-host:owner/repo",
     };
     for (invalid) |repo| {
         const ok = if (validateSkillRepo(repo)) |_| true else |_| false;

@@ -706,9 +706,11 @@ pub fn parseProcStats(input: []const u8) ProcStatsError!backend.VmProcSample {
     var cpu_idle: u64 = 0;
     var mem_total_kb: u64 = 0;
     var mem_available_kb: u64 = 0;
+    var mem_free_kb: u64 = 0;
     var have_cpu = false;
     var have_mem_total = false;
     var have_mem_available = false;
+    var have_mem_free = false;
 
     var lines = std.mem.splitScalar(u8, input, '\n');
     while (lines.next()) |raw_line| {
@@ -742,23 +744,30 @@ pub fn parseProcStats(input: []const u8) ProcStatsError!backend.VmProcSample {
             have_mem_total = true;
             continue;
         }
-        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+        if (std.mem.startsWith(u8, line, "MemAvailable:") or std.mem.startsWith(u8, line, "MemFree:")) {
+            const is_available = std.mem.startsWith(u8, line, "MemAvailable:");
             var tokens = std.mem.tokenizeAny(u8, line, " \t");
             _ = tokens.next();
             const value_text = tokens.next() orelse return error.MalformedProcStats;
             const unit = tokens.next() orelse return error.MalformedProcStats;
             if (!std.mem.eql(u8, unit, "kB")) return error.MalformedProcStats;
-            mem_available_kb = try parseProcNumber(value_text);
-            have_mem_available = true;
+            const parsed_value = try parseProcNumber(value_text);
+            if (is_available) {
+                mem_available_kb = parsed_value;
+                have_mem_available = true;
+            } else {
+                mem_free_kb = parsed_value;
+                have_mem_free = true;
+            }
             continue;
         }
     }
-    if (!have_cpu or !have_mem_total or !have_mem_available) return error.MalformedProcStats;
+    if (!have_cpu or !have_mem_total or !(have_mem_available or have_mem_free)) return error.MalformedProcStats;
     return .{
         .cpu_total = cpu_total,
         .cpu_idle = cpu_idle,
         .mem_total_kb = mem_total_kb,
-        .mem_available_kb = mem_available_kb,
+        .mem_available_kb = if (have_mem_available) mem_available_kb else mem_free_kb,
     };
 }
 
@@ -1401,9 +1410,16 @@ test "SBX-BCK-001.I8 I4 parses recorded proc stats fixture and computes metrics"
     const reset = backend.computeVmMetrics(next, sample);
     try std.testing.expectEqual(@as(f32, 0.0), reset.cpu_percent);
 
+    // MemFree is used only when MemAvailable is absent; MemAvailable wins when both exist.
+    const mem_free_fallback = try parseProcStats("cpu 1 2 3 4\nMemTotal: 1000 kB\nMemFree: 400 kB\n");
+    try std.testing.expectEqual(@as(u64, 400), mem_free_fallback.mem_available_kb);
+    const mem_available_preferred = try parseProcStats("cpu 1 2 3 4\nMemTotal: 1000 kB\nMemFree: 400 kB\nMemAvailable: 600 kB\n");
+    try std.testing.expectEqual(@as(u64, 600), mem_available_preferred.mem_available_kb);
+
     try std.testing.expectError(error.MalformedProcStats, parseProcStats("garbage"));
     try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu 1 2 3 4\nMemTotal: 1 kB\n"));
     try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu 1 2 3 4\nMemTotal: 1 MB\nMemAvailable: 1 kB\n"));
+    try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu 1 2 3 4\nMemTotal: 1 kB\nMemFree: 1 MB\n"));
     try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu a 2 3 4\nMemTotal: 1 kB\nMemAvailable: 1 kB\n"));
 }
 
