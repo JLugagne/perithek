@@ -2153,7 +2153,7 @@ const AllDialogsProvider = struct {
             .folders => self.folders,
             .editor => self.editor,
             .skills => self.skills,
-            .theme => null,
+            .theme, .settings => null,
         };
     }
     fn provider(self: *AllDialogsProvider) tui.session.DialogProvider {
@@ -2392,14 +2392,14 @@ test "integration E2E FLD-POL-001 fresh-sandbox sidecar policy sync through runC
     try expect(std.mem.indexOf(u8, side_after, "api.github.com") != null);
 }
 
-test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H e k t and editor recreation/policy sync" {
+test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+M e k t and editor recreation/policy sync" {
     // @integration(FLD-EDT-001.S3#355a36c3)
     // @integration(FLD-EDT-001.S4#715b28c2)
     // @integration(SKL-IN-001#c18b9e83)
     // @integration(TUI-THM-001#d68d8ce6)
-    // @integration(TUI-NAV-001#b0fd9944)
-    // @integration(TUI-NAV-001.I2#4309952b)
-    // @integration(TUI-NAV-001.I7#458bca78)
+    // @integration(TUI-NAV-001#83abcb64)
+    // @integration(TUI-NAV-001.I2#45fa698d)
+    // @integration(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const sandbox_name = "claude-editor-e2e";
     var tmp = std.testing.tmpDir(.{});
@@ -2528,8 +2528,8 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
     };
     router.overlay = overlay.sink();
 
-    // [Alt+H] menu supports 7 actions and dispatches [k] Skills Store with PageUp/PageDown.
-    try feedBytes(&router, "\x1bh");
+    // [Alt+M] menu supports 8 actions and dispatches [k] Skills Store with PageUp/PageDown.
+    try feedBytes(&router, "\x1bm");
     try expectEqual(tui.focus.Focus.menu, router.currentFocus());
     try feedBytes(&router, "k");
     try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
@@ -2548,8 +2548,8 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
     try feedBytes(&router, "\x1b");
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 
-    // [Alt+H] [t] opens Theme modal; PageDown moves selection, Esc restores focus.
-    try feedBytes(&router, "\x1bh");
+    // [Alt+M] [t] opens Theme modal; PageDown moves selection, Esc restores focus.
+    try feedBytes(&router, "\x1bm");
     try feedBytes(&router, "t");
     try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
     try expectEqual(tui.focus.DialogKind.theme, router.focus.dialog.?.kind);
@@ -2561,8 +2561,8 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
     try feedBytes(&router, "\x1b");
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 
-    // [Alt+H] [e] opens editor huge local preview; PageDown scrolls YAML preview.
-    try feedBytes(&router, "\x1bh");
+    // [Alt+M] [e] opens editor huge local preview; PageDown scrolls YAML preview.
+    try feedBytes(&router, "\x1bm");
     try feedBytes(&router, "e");
     try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
     try expectEqual(tui.focus.DialogKind.editor, router.focus.dialog.?.kind);
@@ -2598,7 +2598,7 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
     try expectEqual(folders.editor_dialog.Layer.unsaved_guard, session_editor.dialog.?.layer);
     try feedBytes(&router, "d");
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
-    try feedBytes(&router, "\x1bh");
+    try feedBytes(&router, "\x1bm");
     try feedBytes(&router, "e");
     try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
     try expect(session_editor.dialog.?.model.optionValue("cpus") == null);
@@ -2642,4 +2642,329 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
     try expect(std.mem.indexOf(u8, local_after, "FOO: bar") != null);
     try expect(std.mem.indexOf(u8, local_after, "writableEnvFiles: false") != null);
     try expect(!try hasTempFile(tmp.dir, ""));
+}
+
+test "integration E2E TUI-NAV-001 TUI-NAV-002 TUI-BAR-001 Alt+M Alt+I Alt+H directional focus and [c] Settings live save/revert" {
+    // @integration(TUI-NAV-001.I2#45fa698d)
+    // @integration(TUI-NAV-001.I7#ac3ac8ac)
+    // @integration(TUI-NAV-002.I2#cd081616)
+    // @integration(TUI-NAV-002.I3#e3286364)
+    // @integration(TUI-NAV-002.S4#7413b8ac)
+    // @integration(TUI-BAR-001.I2#7d6534ea)
+    // @integration(TUI-BAR-001.I3#e7d8a4f3)
+    // @integration(CFG-HST-001.I8#a773fd09)
+    const allocator = std.testing.allocator;
+    const sandbox_name = "claude-split-e2e";
+    const previous_theme = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous_theme);
+    tui.tokens.setActiveThemeId(.dark, .dark);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "xdg/perithek");
+    try tmp.dir.createDirPath(io, "home");
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    const xdg = try std.fmt.allocPrint(allocator, "{s}/xdg", .{root});
+    defer allocator.free(xdg);
+    const home = try std.fmt.allocPrint(allocator, "{s}/home", .{root});
+    defer allocator.free(home);
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/xdg/perithek/config.json", .{root});
+    defer allocator.free(config_path);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root});
+    defer allocator.free(local_path);
+    const initial_json = "{\"bell_alert\":true,\"theme\":\"dark\"}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/perithek/config.json", .data = initial_json });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: claude-split-e2e\nagent: claude\nworkspace: .\nsandboxOptions:\n  writableEnvFiles: false\n",
+    });
+
+    const env = config.config.Env{ .xdg_config_home = xdg, .home = home };
+    var cfg = try config.config.loadFromPath(io, allocator, config_path, env);
+    defer cfg.deinit(allocator);
+    try expectEqualStrings(config_path, cfg.config_path.?);
+
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[]",
+        .approvals_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+        .events_json = "",
+    });
+    const env_paths = [_][]const u8{local_path};
+    var spawner = TestSpawner{};
+    var manager = terminal.manager.Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &env_paths,
+            .cli_name = sandbox_name,
+            .sbxenv_name = sandbox_name,
+            .agent = "claude",
+            .workdir_basename = "demo",
+        },
+        .rows = 30,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = TestSpawner.spawn },
+        .stderr_fd = null,
+        .split_position = cfg.split_position,
+        .split_size_percent = cfg.split_size_percent,
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var osc_rec = RecordingOscWriter{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "claude",
+        .sandbox = sandbox_name,
+        .writer = osc_rec.port(),
+    });
+    defer osc.deinit();
+    var overlay = tui.session.OverlayState{
+        .worker = &dummy_worker,
+        .osc2_ctl = &osc,
+    };
+    defer overlay.deinit();
+    var router = try tui.router.Router.initForManager(allocator, &manager, cfg, overlay.sink());
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{
+        .focus = .agent,
+        .sandbox_name = sandbox_name,
+        .agent_name = "claude",
+        .host_shortcut = cfg.host_shortcut,
+        .guest_shortcut = cfg.guest_shortcut,
+        .split_shortcut = cfg.split_shortcut,
+    };
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = fake.asBackend(),
+        .worker = &dummy_worker,
+        .sandbox_name = sandbox_name,
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .manager = &manager,
+        .env_paths = &env_paths,
+        .cli_name = sandbox_name,
+        .sbxenv_name = sandbox_name,
+        .local_sbxenv_path = local_path,
+        .templates_dir = null,
+        .io = io,
+        .config_path = config_path,
+    };
+    overlay.dialog_host = &host;
+    router.overlay = overlay.sink();
+
+    const alt_up = vaxis.Key{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } };
+    const alt_down = vaxis.Key{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } };
+    const alt_left = vaxis.Key{ .codepoint = vaxis.Key.left, .mods = .{ .alt = true } };
+    const alt_right = vaxis.Key{ .codepoint = vaxis.Key.right, .mods = .{ .alt = true } };
+
+    // Alt+M opens the 8-item menu; Alt+I/Alt+H are consumed inside MENU; Esc returns to AGENT.
+    try feedBytes(&router, "\x1bm");
+    try expectEqual(tui.focus.Focus.menu, router.currentFocus());
+    try expectEqual(tui.router.Outcome.overlay_key_ignored, try router.handleKey(.{ .codepoint = 'i', .mods = .{ .alt = true } }));
+    try expectEqual(tui.focus.Focus.menu, router.currentFocus());
+    try expect(!manager.hasVm());
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Alt+I toggles the floating VM console lazily and back to AGENT without closing it.
+    try feedBytes(&router, "\x1bi");
+    try expectEqual(tui.focus.Focus.vm, router.currentFocus());
+    try expectEqual(terminal.manager.Focus.vm, manager.currentFocus());
+    try expect(manager.hasVm());
+    try expect(manager.vmHandle() != null);
+    try feedBytes(&router, "\x1bi");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expectEqual(terminal.manager.Focus.agent, manager.currentFocus());
+    try expect(manager.hasVm());
+
+    // Alt+H opens an independent docked split console; SPLIT badge/hints render in status bar.
+    try feedBytes(&router, "\x1bh");
+    try expectEqual(tui.focus.Focus.split, router.currentFocus());
+    try expectEqual(terminal.manager.Focus.split, manager.currentFocus());
+    try expect(manager.isSplitVisible());
+    try expect(manager.hasSplitVm());
+    try expect(manager.splitHandle().? != manager.vmHandle().?);
+    try expectEqual(@as(usize, 1), spawner.countKind(.vm));
+    try expectEqual(@as(usize, 1), spawner.countKind(.split_vm));
+    bar.focus = .split;
+    {
+        var row = try tui.status_bar.renderRow(allocator, &bar, 120);
+        defer row.deinit(allocator);
+        var buf: [1024]u8 = undefined;
+        const text = row.rowText(&buf);
+        try expect(std.mem.indexOf(u8, text, "[ SPLIT ]") != null);
+        try expect(std.mem.indexOf(u8, text, "Alt+M menu · Alt+I vm · Alt+H split") != null);
+        try expect(row.at(2).?.bg.eql(tui.tokens.split_badge_bg));
+    }
+
+    // Bottom split directional routing forwards zero bytes to both PTYs.
+    const agent_handle = manager.agentHandle().?;
+    const split_handle = manager.splitHandle().?;
+    try expectEqual(tui.router.Outcome.focus_switched_agent, try router.handleKey(alt_up));
+    try expectEqual(terminal.manager.Focus.agent, manager.currentFocus());
+    try expectEqual(tui.router.Outcome.focus_switched_split, try router.handleKey(alt_down));
+    try expectEqual(terminal.manager.Focus.split, manager.currentFocus());
+    try expectEqual(tui.router.Outcome.focus_switched_agent, try router.handleKey(alt_up));
+    try expectEqual(@as(usize, 0), agent_handle.writeCount());
+    try expectEqual(@as(usize, 0), split_handle.writeCount());
+
+    // [c] Settings opens from Alt+M, live-applies position/size/shortcut, Esc reverts with zero writes.
+    bar.focus = .agent;
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "c");
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    try expectEqual(tui.focus.DialogKind.settings, router.focus.dialog.?.kind);
+    try expect(overlay.settings_dialog != null);
+    try expect(overlay.settings_dialog.?.selectedIndex() == 0);
+    {
+        var screen = try vaxis.Screen.init(allocator, .{ .rows = 22, .cols = 76, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(allocator);
+        try expect(overlay.drawSettingsDialog(&host, rootWindow(&screen), .settings));
+        const screen_text = try screenText(allocator, &screen);
+        defer allocator.free(screen_text);
+        try expect(std.mem.indexOf(u8, screen_text, "Settings") != null);
+        try expect(std.mem.indexOf(u8, screen_text, "Split position") != null);
+        try expect(screen.readCell(0, 0).?.style.fg.eql(tui.tokens.dark_theme.border_dialog.toVaxis()));
+    }
+    // Right cycles split_position bottom -> top live.
+    try feedBytes(&router, "\x1b[C");
+    try expectEqual(config.SplitPosition.top, manager.options.split_position);
+    try expectEqual(config.SplitPosition.top, router.splitPosition());
+    // Down to Split size; Right adjusts 35 -> 40 live.
+    try feedBytes(&router, "j");
+    try feedBytes(&router, "\x1b[C");
+    try expectEqual(@as(u8, 40), manager.options.split_size_percent);
+    try expectEqual(@as(u8, 40), overlay.settings_dialog.?.currentDraft().split_size_percent);
+    // Down to Host menu; Enter starts recording; Alt+Z is passed to Settings (not menu/split) live.
+    try feedBytes(&router, "j");
+    try feedBytes(&router, "\r");
+    try expect(overlay.settings_dialog.?.isRecording());
+    try feedBytes(&router, "\x1bz");
+    try expect(!overlay.settings_dialog.?.isRecording());
+    try expect(router.shortcuts().host_shortcut.eql(try config.shortcut.Chord.parse("Alt+Z")));
+    try expect(bar.host_shortcut.eql(try config.shortcut.Chord.parse("Alt+Z")));
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    const before_esc = try readFile(allocator, config_path);
+    defer allocator.free(before_esc);
+    try expectEqualStrings(initial_json, before_esc);
+
+    // Esc reverts all live changes and writes zero bytes to disk.
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expect(overlay.settings_dialog == null);
+    try expectEqual(config.SplitPosition.bottom, manager.options.split_position);
+    try expectEqual(@as(u8, 35), manager.options.split_size_percent);
+    try expectEqual(config.SplitPosition.bottom, router.splitPosition());
+    try expect(router.shortcuts().host_shortcut.eql(try config.shortcut.Chord.parse("Alt+M")));
+    try expect(bar.host_shortcut.eql(try config.shortcut.Chord.parse("Alt+M")));
+    const after_esc = try readFile(allocator, config_path);
+    defer allocator.free(after_esc);
+    try expectEqualStrings(initial_json, after_esc);
+    try expect(!try hasTempFile(tmp.dir, "xdg/perithek"));
+
+    // Reopen [c], set top/40/Alt+Z, save atomically with s preserving unrelated keys.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "c");
+    try feedBytes(&router, "\x1b[C"); // bottom -> top
+    try feedBytes(&router, "j");
+    try feedBytes(&router, "\x1b[C"); // 35 -> 40
+    try feedBytes(&router, "j");
+    try feedBytes(&router, "\r");
+    try feedBytes(&router, "\x1bz");
+    try feedBytes(&router, "s");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expect(overlay.settings_dialog == null);
+    const saved_text = try readFile(allocator, config_path);
+    defer allocator.free(saved_text);
+    var saved_json = try std.json.parseFromSlice(std.json.Value, allocator, saved_text, .{});
+    defer saved_json.deinit();
+    try expectEqualStrings("top", saved_json.value.object.get("split_position").?.string);
+    try expectEqual(@as(i64, 40), saved_json.value.object.get("split_size_percent").?.integer);
+    try expectEqualStrings("Alt+Z", saved_json.value.object.get("host_shortcut").?.string);
+    try expectEqualStrings("Alt+I", saved_json.value.object.get("guest_shortcut").?.string);
+    try expectEqualStrings("Alt+H", saved_json.value.object.get("split_shortcut").?.string);
+    try expect(saved_json.value.object.get("bell_alert").?.bool);
+    try expectEqualStrings("dark", saved_json.value.object.get("theme").?.string);
+    try expect(!try hasTempFile(tmp.dir, "xdg/perithek"));
+    try expect(bar.host_shortcut.eql(try config.shortcut.Chord.parse("Alt+Z")));
+    try expectEqual(config.SplitPosition.top, router.splitPosition());
+    try expectEqual(@as(u8, 40), manager.options.split_size_percent);
+    {
+        var row = try tui.status_bar.renderRow(allocator, &bar, 140);
+        defer row.deinit(allocator);
+        var buf: [1024]u8 = undefined;
+        const text = row.rowText(&buf);
+        try expect(std.mem.indexOf(u8, text, "Alt+Z menu · Alt+I vm · Alt+H split") != null);
+    }
+
+    // Old Alt+M is now ordinary PTY input; new Alt+Z opens the menu.
+    const writes_before = agent_handle.writeCount();
+    try feedBytes(&router, "\x1bm");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expectEqual(writes_before + 1, agent_handle.writeCount());
+    try feedBytes(&router, "\x1bz");
+    try expectEqual(tui.focus.Focus.menu, router.currentFocus());
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Directional focus across all four split edges via [c] Settings live apply + save.
+    const edges = [_]struct {
+        pos: config.SplitPosition,
+        toward: vaxis.Key,
+        away: vaxis.Key,
+        ortho: [2]vaxis.Key,
+    }{
+        .{ .pos = .bottom, .toward = alt_down, .away = alt_up, .ortho = .{ alt_left, alt_right } },
+        .{ .pos = .top, .toward = alt_up, .away = alt_down, .ortho = .{ alt_left, alt_right } },
+        .{ .pos = .left, .toward = alt_left, .away = alt_right, .ortho = .{ alt_up, alt_down } },
+        .{ .pos = .right, .toward = alt_right, .away = alt_left, .ortho = .{ alt_up, alt_down } },
+    };
+    for (edges) |edge| {
+        try feedBytes(&router, "\x1bz");
+        try expectEqual(tui.focus.Focus.menu, router.currentFocus());
+        try feedBytes(&router, "c");
+        try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+        var guard: usize = 0;
+        while (router.splitPosition() != edge.pos and guard < 4) : (guard += 1) {
+            try feedBytes(&router, "\x1b[C");
+        }
+        try expectEqual(edge.pos, router.splitPosition());
+        try feedBytes(&router, "s");
+        try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+        try expectEqual(edge.pos, manager.options.split_position);
+        try expect(manager.isSplitVisible());
+
+        const aw = agent_handle.writeCount();
+        const sw = split_handle.writeCount();
+        try expectEqual(tui.router.Outcome.focus_switched_split, try router.handleKey(edge.toward));
+        try expectEqual(terminal.manager.Focus.split, manager.currentFocus());
+        try expectEqual(tui.focus.Focus.split, router.currentFocus());
+        try expectEqual(tui.router.Outcome.focus_switched_agent, try router.handleKey(edge.away));
+        try expectEqual(terminal.manager.Focus.agent, manager.currentFocus());
+        try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+        for (edge.ortho) |ortho| {
+            try expectEqual(tui.router.Outcome.overlay_key_ignored, try router.handleKey(ortho));
+            try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+        }
+        try expectEqual(aw, agent_handle.writeCount());
+        try expectEqual(sw, split_handle.writeCount());
+    }
+
+    // Guest shortcut from SPLIT returns to SPLIT after toggling the floating VM; Alt+H hides split to AGENT.
+    try expectEqual(tui.router.Outcome.focus_switched_split, try router.handleKey(alt_right));
+    try expectEqual(tui.focus.Focus.split, router.currentFocus());
+    try feedBytes(&router, "\x1bi");
+    try expectEqual(tui.focus.Focus.vm, router.currentFocus());
+    try feedBytes(&router, "\x1bi");
+    try expectEqual(tui.focus.Focus.split, router.currentFocus());
+    try expectEqual(terminal.manager.Focus.split, manager.currentFocus());
+    try feedBytes(&router, "\x1bh");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expect(!manager.isSplitVisible());
+    try expect(manager.hasSplitVm());
+    try expectEqual(@as(usize, 0), split_handle.writeCount());
 }

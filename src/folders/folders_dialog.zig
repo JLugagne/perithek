@@ -3623,7 +3623,7 @@ test "FoldersDialogRenderer draws animated spinner glyph on active recreating st
 
 test "FLD-REC-001.I1 TUI-NAV-001.I7 FoldersDialog PageUp/PageDown moves mount selection by one page with authz" {
     // @test(FLD-REC-001.I1#22e1bafe)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4108,7 +4108,7 @@ test "FLD-REC-001.I1 removing the last local mount clamps selection to the new l
 test "FLD-REC-001.I1 TUI-NAV-001.I7 confirm_recreate renders staged mounts, selection, and inline error in danger" {
     // @test(FLD-REC-001.I1#22e1bafe)
     // @test(FLD-REC-001.E1#d773eb01)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const previous = tui.tokens.activeTheme();
     defer tui.tokens.setActiveTheme(previous);
@@ -4176,7 +4176,7 @@ test "FLD-REC-001.I1 TUI-NAV-001.I7 confirm_recreate renders staged mounts, sele
 
 test "FLD-REC-001.I1 TUI-NAV-001.I7 FoldersDialog rendered scroll window advances on PageDown/PageUp" {
     // @test(FLD-REC-001.I1#22e1bafe)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

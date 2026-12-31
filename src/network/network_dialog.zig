@@ -88,7 +88,7 @@ fn validationMessage(err: anyerror) []const u8 {
 /// @implements(NET-POL-001.I4#a3e5e0fb)
 /// @implements(NET-POL-001.I8#e9c74b12)
 /// @implements(NET-POL-001.I9#24810f6b)
-/// @implements(TUI-NAV-001.I7#458bca78)
+/// @implements(TUI-NAV-001.I7#ac3ac8ac)
 /// @implements(NET-POL-001.I5#5f8c6eb9)
 /// @implements(NET-POL-001.I6#0650faca)
 /// @implements(NET-POL-001.I7#f2e474de)
@@ -1414,7 +1414,7 @@ pub const NetworkDialogRenderer = struct {
     /// @implements(NET-POL-001.I4#a3e5e0fb)
     /// @implements(NET-POL-001.I8#e9c74b12)
     /// @implements(NET-POL-001.I9#24810f6b)
-    /// @implements(TUI-NAV-001.I7#458bca78)
+    /// @implements(TUI-NAV-001.I7#ac3ac8ac)
     pub fn drawIntoWindow(self: *NetworkDialogRenderer, win: vaxis.Window, dialog: *NetworkDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.arena.reset(.retain_capacity);
@@ -6955,7 +6955,7 @@ test "NET-POL-001.I9 outer deny shadows sandbox allow and renders host, blocked 
 
 test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog rendered scroll window advances on PageDown/PageUp using computed visible_rows" {
     // @test(NET-POL-001.I8#e9c74b12)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var log_buf: std.ArrayList(u8) = .empty;
     defer log_buf.deinit(allocator);
@@ -7104,7 +7104,7 @@ test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog rendered scroll window advance
 
 test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog PageUp/PageDown across Connections, Active Rules, and Approvals with authz" {
     // @test(NET-POL-001.I8#e9c74b12)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var log_buf: std.ArrayList(u8) = .empty;
     defer log_buf.deinit(allocator);
@@ -7195,7 +7195,7 @@ test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog PageUp/PageDown across Connect
 
 test "NET-POL-001.I9 TUI-NAV-001.I7 NetworkDialog renders active light theme surfaces, borders, selection, and row colors" {
     // @test(NET-POL-001.I9#24810f6b)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const previous = tui.tokens.activeTheme();
     defer tui.tokens.setActiveTheme(previous);

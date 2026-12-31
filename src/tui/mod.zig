@@ -11,6 +11,8 @@ pub const domain_name = "tui";
 pub const tokens = @import("tokens.zig");
 /// Interactive `[t]` Theme picker modal.
 pub const theme_dialog = @import("theme_dialog.zig");
+/// Interactive `[c]` Settings modal (split edge/size and all seven shortcuts).
+pub const settings_dialog = @import("settings_dialog.zig");
 /// Focus state machine, menu dock, and input router.
 pub const focus = @import("focus.zig");
 /// Host action menu dock and chrome layout.
@@ -31,6 +33,7 @@ pub const session = @import("session.zig");
 test {
     _ = tokens;
     _ = theme_dialog;
+    _ = settings_dialog;
     _ = focus;
     _ = menu;
     _ = router;

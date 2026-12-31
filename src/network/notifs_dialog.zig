@@ -139,7 +139,7 @@ pub const NotifsDialog = struct {
 
     /// Handle one normalized key event. `Tab` switches sections; navigation and
     /// action keys apply to the focused section.
-    /// @implements(TUI-NAV-001.I7#458bca78)
+    /// @implements(TUI-NAV-001.I7#ac3ac8ac)
     /// @implements(NET-APR-001.I3#c1d58a35)
     /// @implements(NET-APR-001.I5#48c99ef5)
     /// @implements(NET-NTF-001.I5#fb24092c)
@@ -1405,7 +1405,7 @@ test "NET-APR-001.I3 renderer prioritizes notice over success for partial-skip d
 
 test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog PageUp/PageDown moves approvals and feed by one page with authz" {
     // @test(NET-APR-001.I3#c1d58a35)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var json_buf: std.ArrayList(u8) = .empty;
     defer json_buf.deinit(allocator);
@@ -1469,7 +1469,7 @@ test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog PageUp/PageDown moves approvals
 
 test "NET-NTF-001.I4 TUI-NAV-001.I7 NotifsDialog renders active light theme surfaces, selection, and borders" {
     // @test(NET-NTF-001.I4#0856a3be)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const previous = tui.tokens.activeTheme();
     defer tui.tokens.setActiveTheme(previous);
@@ -1504,7 +1504,7 @@ test "NET-NTF-001.I4 TUI-NAV-001.I7 NotifsDialog renders active light theme surf
 
 test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog paints surface_selection only on the focused section" {
     // @test(NET-APR-001.I3#c1d58a35)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const previous = tui.tokens.activeTheme();
     defer tui.tokens.setActiveTheme(previous);
@@ -1539,7 +1539,7 @@ test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog paints surface_selection only o
 
 test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog Tab then PageDown uses feed page size immediately and advances rendered window" {
     // @test(NET-APR-001.I3#c1d58a35)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const json =
         "[{\"id\":\"apr-1\",\"title\":\"Apr One\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}]";
@@ -1599,7 +1599,7 @@ test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog Tab then PageDown uses feed pag
 
 test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog page navigation and renderer pass checkAllAllocationFailures" {
     // @test(NET-APR-001.I3#c1d58a35)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const Impl = struct {
         const json =
             "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++

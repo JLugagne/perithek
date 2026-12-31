@@ -3143,7 +3143,7 @@ test "SessionSecretsDialog async loader displays live progress for load, add, an
 
 test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog PageUp/PageDown moves selection by one page with authz" {
     // @test(CRT-MGT-001.I11#d08576d5)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var json_buf: std.ArrayList(u8) = .empty;
     defer json_buf.deinit(allocator);
@@ -3185,7 +3185,7 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog PageUp/PageDown moves selecti
 
 test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog rendered scroll window advances on PageDown/PageUp using computed visible_rows" {
     // @test(CRT-MGT-001.I11#d08576d5)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var json_buf: std.ArrayList(u8) = .empty;
     defer json_buf.deinit(allocator);
@@ -3276,7 +3276,7 @@ test "CRT-MGT-001.I11 SecretsDialog renders active light theme surfaces, selecti
 
 test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog page navigation and renderer pass checkAllAllocationFailures" {
     // @test(CRT-MGT-001.I11#d08576d5)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const Impl = struct {
         const secrets_json =
             "{\"secrets\":[{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"alpha\",\"secret\":\"(stored)\"},{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"beta\",\"secret\":\"(stored)\"}],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}";

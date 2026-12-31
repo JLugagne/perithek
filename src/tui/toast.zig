@@ -370,7 +370,7 @@ pub const ToastStack = struct {
                 else
                     std.fmt.allocPrint(arena, "Approval {s}", .{clean_id}) catch return error.OutOfMemory,
             };
-            const hint = "Click or Alt+H a to inspect";
+            const hint = "Click or [a] to inspect";
 
             // Rounded border top with embedded title.
             writer.writeCell(x, y, "\u{256D}", 1, border, bg, true);

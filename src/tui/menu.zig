@@ -14,7 +14,7 @@ pub const wide_min_cols: u16 = 72;
 /// Row count for the wide (`W >= 72`) rounded menu panel.
 pub const wide_rows: u16 = 8;
 /// Row count for the narrow (`W < 72`) rounded menu panel.
-pub const narrow_rows: u16 = 11;
+pub const narrow_rows: u16 = 12;
 
 /// 24-bit truecolor RGB token (shared palette from tokens.zig).
 pub const Rgb = tokens.Rgb;
@@ -100,8 +100,8 @@ pub const Counts = struct {
     skills_count: u32 = 0,
 };
 
-/// Identifiers for dialog menu rows (`a`, `n`, `s`, `f`, `e`, `k`, `t`) plus close.
-pub const ItemId = enum { approvals, network, secrets, folders, editor, skills, theme, close };
+/// Identifiers for dialog menu rows (`a`, `n`, `s`, `f`, `e`, `k`, `t`, `c`) plus close.
+pub const ItemId = enum { approvals, network, secrets, folders, editor, skills, theme, settings, close };
 
 /// Static descriptor for one menu row.
 pub const ItemSpec = struct {
@@ -119,9 +119,10 @@ pub const menu_items = [_]ItemSpec{
     .{ .id = .theme, .key_char = 't', .label = "Theme", .dialog_kind = .theme },
     .{ .id = .editor, .key_char = 'e', .label = "Edit sbxenv.yaml", .dialog_kind = .editor },
     .{ .id = .skills, .key_char = 'k', .label = "Skills Store", .dialog_kind = .skills },
+    .{ .id = .settings, .key_char = 'c', .label = "Settings", .dialog_kind = .settings },
 };
 
-/// Number of dialog menu rows (7).
+/// Number of dialog menu rows (8).
 pub const item_count = menu_items.len;
 /// Legacy wide-panel row count alias.
 pub const menu_total_rows: u16 = wide_rows;
@@ -134,8 +135,8 @@ pub fn dialogKindForChar(ch: u8) ?focus.DialogKind {
 /// Dynamic chrome context for the `which-key`-style menu header and footer.
 pub const Context = struct {
     sandbox_name: []const u8 = "",
-    host_shortcut_label: []const u8 = "Alt+H",
-    guest_shortcut_label: []const u8 = "Alt+G",
+    host_shortcut_label: []const u8 = "Alt+M",
+    guest_shortcut_label: []const u8 = "Alt+I",
     return_target: focus.PtyTarget = .agent,
 };
 
@@ -364,6 +365,7 @@ fn itemSegments(
             }
         },
         .theme => {},
+        .settings => {},
         .close => {},
     }
     return segs[0..n];
@@ -532,7 +534,7 @@ fn buildFrame(
         const spacing: []const u8 = if (width < 80) " " else "  ";
         const gap: u16 = 2;
         const left_order = [_]usize{ 0, 2, 5, 4 };
-        const right_order = [_]usize{ 1, 3, 6 };
+        const right_order = [_]usize{ 1, 3, 6, 7 };
         var left_need: u16 = 0;
         for (left_order) |idx| {
             left_need = @max(left_need, itemWidth(menu_items[idx], spacing, badges));
@@ -567,7 +569,7 @@ fn buildFrame(
             }
         }
     } else if (content_w > 0) {
-        const narrow_order = [_]usize{ 0, 1, 2, 3, 5, 6, 4 };
+        const narrow_order = [_]usize{ 0, 1, 2, 3, 5, 6, 4, 7 };
         for (narrow_order, 0..) |idx, row_idx| {
             const row: u16 = 2 + @as(u16, @intCast(row_idx));
             if (row + 1 >= height) break;
@@ -579,7 +581,7 @@ fn buildFrame(
     if (height >= 3 and inner_w > 0) {
         const target = switch (self.context.return_target) {
             .vm => "agent",
-            .agent => "vm",
+            .agent, .split => "vm",
         };
         const footer_segs = [_]StyleSeg{
             .{ .text = "esc", .fg = theme.text_primary, .bg = theme.surface_selection, .bold = true },
@@ -597,7 +599,7 @@ fn buildFrame(
 }
 
 /// `which-key.nvim`-style rounded bottom host action menu model and renderer.
-/// @implements(TUI-NAV-001.I2#4309952b)
+/// @implements(TUI-NAV-001.I2#45fa698d)
 /// @implements(TUI-NAV-001.I6#5959f64f)
 pub const MenuModel = struct {
     counts: Counts = .{},
@@ -809,8 +811,8 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 fn testContext() Context {
     return .{
         .sandbox_name = "claude-demo",
-        .host_shortcut_label = "Alt+H",
-        .guest_shortcut_label = "Alt+G",
+        .host_shortcut_label = "Alt+M",
+        .guest_shortcut_label = "Alt+I",
         .return_target = .agent,
     };
 }
@@ -878,8 +880,8 @@ fn rowHasColoredText(frame: *const Frame, row: u16, color: Rgb, needle: []const 
 }
 
 test "menu items labels, single-key mapping and tokens match spec" {
-    // @test(TUI-NAV-001.I2#4309952b)
-    try expectEqual(@as(usize, 7), menu_items.len);
+    // @test(TUI-NAV-001.I2#45fa698d)
+    try expectEqual(@as(usize, 8), menu_items.len);
     try expectEqualStrings("Approvals & Notifs", menu_items[0].label);
     try expectEqualStrings("Network Policy", menu_items[1].label);
     try expectEqualStrings("Secrets", menu_items[2].label);
@@ -887,6 +889,7 @@ test "menu items labels, single-key mapping and tokens match spec" {
     try expectEqualStrings("Theme", menu_items[4].label);
     try expectEqualStrings("Edit sbxenv.yaml", menu_items[5].label);
     try expectEqualStrings("Skills Store", menu_items[6].label);
+    try expectEqualStrings("Settings", menu_items[7].label);
 
     try expectEqual(focus.DialogKind.approvals, dialogKindForChar('a').?);
     try expectEqual(focus.DialogKind.network, dialogKindForChar('n').?);
@@ -895,7 +898,7 @@ test "menu items labels, single-key mapping and tokens match spec" {
     try expectEqual(focus.DialogKind.editor, dialogKindForChar('e').?);
     try expectEqual(focus.DialogKind.skills, dialogKindForChar('k').?);
     try expectEqual(focus.DialogKind.theme, dialogKindForChar('t').?);
-    try expect(dialogKindForChar('c') == null);
+    try expectEqual(focus.DialogKind.settings, dialogKindForChar('c').?);
 
     try expectEqual(Rgb.fromHex(0xfacc15), menu_border_color);
     try expectEqual(tokens.dark_theme.border_menu, panel_border_color);
@@ -908,8 +911,8 @@ test "menu items labels, single-key mapping and tokens match spec" {
 
 test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badges and zero green" {
     // @test(TUI-NAV-001.I6#5959f64f)
-    // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I2#4309952b)
+    // @test(TUI-NAV-001.I1#8b86f976)
+    // @test(TUI-NAV-001.I2#45fa698d)
     const allocator = std.testing.allocator;
     var model = MenuModel.init(allocator);
     defer model.deinit();
@@ -939,7 +942,7 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
 
     // Header: bold #facc15 title + right-aligned sanitized sandbox · host shortcut.
     try expect(frameTextContains(&frame, 0, "Perithek"));
-    try expect(frameTextContains(&frame, 0, "claude-demo \u{00B7} Alt+H"));
+    try expect(frameTextContains(&frame, 0, "claude-demo \u{00B7} Alt+M"));
     var found_title = false;
     var col: u16 = 0;
     while (col < frame.width) : (col += 1) {
@@ -967,10 +970,11 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     try expect(frameTextContains(&frame, 3, "3 mounts"));
     try expect(!frameTextContains(&frame, 3, "sbxenv.yaml"));
 
-    // Rows 4-5: editor, skills and theme rows present with their shortcuts.
+    // Rows 4-5: editor, skills, theme and settings rows present with their shortcuts.
     try expect(frameTextContains(&frame, 4, "e  \u{2192}  Edit sbxenv.yaml"));
     try expect(frameTextContains(&frame, 4, "k  \u{2192}  Skills Store"));
     try expect(frameTextContains(&frame, 5, "t  \u{2192}  Theme"));
+    try expect(frameTextContains(&frame, 5, "c  \u{2192}  Settings"));
 
     // Right border remains intact beside both columns.
     try expectEqualStrings("\u{2502}", frame.at(99, 2).?.grapheme);
@@ -1053,7 +1057,7 @@ test "TUI-NAV-001.I6 narrow menu collapses to one column with intact rounded bor
         try expectEqualStrings("\u{2502}", frame.at(59, row).?.grapheme);
     }
 
-    // Seven items stack in one column: rows 2..8.
+    // Eight items stack in one column: rows 2..9.
     try expect(frameTextContains(&frame, 2, "a  \u{2192}  Approvals & Notifs"));
     try expect(!frameTextContains(&frame, 2, "Secrets"));
     try expect(frameTextContains(&frame, 3, "n  \u{2192}  Network Policy"));
@@ -1062,6 +1066,7 @@ test "TUI-NAV-001.I6 narrow menu collapses to one column with intact rounded bor
     try expect(frameTextContains(&frame, 6, "e  \u{2192}  Edit sbxenv.yaml"));
     try expect(frameTextContains(&frame, 7, "k  \u{2192}  Skills Store"));
     try expect(frameTextContains(&frame, 8, "t  \u{2192}  Theme"));
+    try expect(frameTextContains(&frame, 9, "c  \u{2192}  Settings"));
     try expect(frameTextContains(&frame, 2, "\u{25B2} 1 apr"));
     try expect(frameTextContains(&frame, 2, "\u{2715} 2 unread"));
     try expect(frameTextContains(&frame, 3, "\u{2715} 3 blocked"));
@@ -1092,8 +1097,8 @@ test "TUI-NAV-001.I6 footer centered with dynamic guest shortcut and return targ
     var frame = try model.render(allocator, 100);
     defer frame.deinit(allocator);
     const footer_row = wide_rows - 2;
-    try expect(frameTextContains(&frame, footer_row, "esc  close   \u{00B7}   Alt+G  vm"));
-    const footer_text = "esc  close   \u{00B7}   Alt+G  vm";
+    try expect(frameTextContains(&frame, footer_row, "esc  close   \u{00B7}   Alt+I  vm"));
+    const footer_text = "esc  close   \u{00B7}   Alt+I  vm";
     const footer_w = textWidth(footer_text);
     const expected_start: u16 = 1 + (98 - footer_w) / 2;
     try expectEqualStrings("e", frame.at(expected_start, footer_row).?.grapheme);
@@ -1122,15 +1127,15 @@ test "TUI-NAV-001.I6 SEC-DSP-001 menu sanitizes sandbox, host and guest fields i
     defer model.deinit();
     model.setContext(.{
         .sandbox_name = "sbx\x1b]0;HIDDEN_SBX",
-        .host_shortcut_label = "Alt+H\x1b]0;HIDDEN_HOST\x07\u{202E}",
-        .guest_shortcut_label = "Alt+G\x1b]0;HIDDEN_GUEST\x07",
+        .host_shortcut_label = "Alt+M\x1b]0;HIDDEN_HOST\x07\u{202E}",
+        .guest_shortcut_label = "Alt+I\x1b]0;HIDDEN_GUEST\x07",
         .return_target = .agent,
     });
 
     var frame = try model.render(allocator, 110);
     defer frame.deinit(allocator);
-    try expect(frameTextContains(&frame, 0, "sbx \u{00B7} Alt+H"));
-    try expect(frameTextContains(&frame, wide_rows - 2, "Alt+G  vm"));
+    try expect(frameTextContains(&frame, 0, "sbx \u{00B7} Alt+M"));
+    try expect(frameTextContains(&frame, wide_rows - 2, "Alt+I  vm"));
     var buf: [512]u8 = undefined;
     var row: u16 = 0;
     while (row < frame.height) : (row += 1) {
@@ -1192,7 +1197,7 @@ test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into lib
     const margin = screen.readCell(0, 24).?;
     try expectEqualStrings(" ", margin.char.grapheme);
 
-    // Narrow host uses 1-column dock width W - 2 and 9 rows.
+    // Narrow host uses 1-column dock width W - 2 and narrow_rows rows.
     var narrow_screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 60, .x_pixel = 0, .y_pixel = 0 });
     defer narrow_screen.deinit(allocator);
     const narrow_root = vaxis.Window{
@@ -1208,10 +1213,10 @@ test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into lib
     const narrow_layout = computeChromeLayout(60, 20, .menu, null);
     const narrow_dock = narrow_layout.menu_dock.?;
     try expectEqual(@as(u16, 1), narrow_dock.x);
-    try expectEqual(@as(u16, 8), narrow_dock.y);
+    try expectEqual(@as(u16, 7), narrow_dock.y);
     try expectEqual(@as(u16, 58), narrow_dock.width);
     try expectEqual(narrow_rows, narrow_dock.height);
-    try expectEqualStrings("\u{256D}", narrow_screen.readCell(1, 8).?.char.grapheme);
+    try expectEqualStrings("\u{256D}", narrow_screen.readCell(1, 7).?.char.grapheme);
     try expectEqualStrings("\u{256F}", narrow_screen.readCell(58, 18).?.char.grapheme);
 
     // When mode is AGENT, menu is not drawn.
@@ -1258,7 +1263,7 @@ test "TUI-NAV-001.I5 chrome layout has zero sidebar and on-demand overlays only 
         fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
             const w = rng.intRangeAtMost(u16, 0, 300);
             const h = rng.intRangeAtMost(u16, 0, 100);
-            const modes = [_]focus.Focus{ .agent, .vm, .menu, .dialog };
+            const modes = [_]focus.Focus{ .agent, .vm, .split, .menu, .dialog };
             for (modes) |mode| {
                 const dstate: ?focus.DialogState = if (mode == .dialog) .{
                     .kind = .approvals,
@@ -1323,8 +1328,8 @@ test "menu and layout OOM safety via checkAllAllocationFailures" {
             defer model.deinit();
             model.setContext(.{
                 .sandbox_name = "claude-demo\x1b]0;HIDDEN\x07",
-                .host_shortcut_label = "Alt+H\x1b[31mHIDDEN\x07",
-                .guest_shortcut_label = "Alt+G\x1b[31mHIDDEN\x07",
+                .host_shortcut_label = "Alt+M\x1b[31mHIDDEN\x07",
+                .guest_shortcut_label = "Alt+I\x1b[31mHIDDEN\x07",
                 .return_target = .vm,
             });
             model.counts = .{ .open_approvals = 12345, .unread_count = 99999, .blocked_hosts = 12, .secret_count = 4, .mount_count = 8 };
@@ -1351,7 +1356,7 @@ test "menu and layout OOM safety via checkAllAllocationFailures" {
 }
 
 test "menu chrome exact geometry literals and badge color tokens" {
-    // @test(TUI-NAV-001.I1#1bb42c6a)
+    // @test(TUI-NAV-001.I1#8b86f976)
     // @test(TUI-NAV-001.I5#d726f6c2)
     // @test(TUI-NAV-001.I6#5959f64f)
     const l1 = computeChromeLayout(100, 30, .menu, null);
@@ -1363,9 +1368,9 @@ test "menu chrome exact geometry literals and badge color tokens" {
     try expectEqual(dialog_border_color, l1.dialog_border);
 
     const l_narrow = computeChromeLayout(60, 20, .menu, null);
-    try expectEqual(Rect{ .x = 1, .y = 8, .width = 58, .height = narrow_rows }, l_narrow.menu_dock.?);
+    try expectEqual(Rect{ .x = 1, .y = 7, .width = 58, .height = narrow_rows }, l_narrow.menu_dock.?);
     const l_fallback = computeChromeLayout(23, 20, .menu, null);
-    try expectEqual(Rect{ .x = 0, .y = 8, .width = 23, .height = narrow_rows }, l_fallback.menu_dock.?);
+    try expectEqual(Rect{ .x = 0, .y = 7, .width = 23, .height = narrow_rows }, l_fallback.menu_dock.?);
     const l_short = computeChromeLayout(16, 5, .menu, null);
     try expectEqual(Rect{ .x = 0, .y = 0, .width = 16, .height = 4 }, l_short.menu_dock.?);
 

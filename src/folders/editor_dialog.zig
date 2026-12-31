@@ -3025,7 +3025,7 @@ test "FLD-EDT-001.I2 narrow terminals show Form with Ctrl+P YAML Preview toggle"
 test "FLD-EDT-001.I2 I3 PageUp and PageDown scroll only the YAML preview without leaving field" {
     // @test(FLD-EDT-001.I2#09d46922)
     // @test(FLD-EDT-001.I3#899e9392)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

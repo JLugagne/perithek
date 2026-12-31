@@ -141,6 +141,8 @@ pub const Theme = struct {
     agent_badge_bg: Rgb,
     vm_badge_fg: Rgb,
     vm_badge_bg: Rgb,
+    split_badge_fg: Rgb,
+    split_badge_bg: Rgb,
     menu_badge_fg: Rgb,
     menu_badge_bg: Rgb,
     dialog_badge_fg: Rgb,
@@ -172,6 +174,8 @@ pub const dark_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x38bdf8),
     .vm_badge_fg = Rgb.fromHex(0x19082b),
     .vm_badge_bg = Rgb.fromHex(0xc084fc),
+    .split_badge_fg = Rgb.fromHex(0x052e16),
+    .split_badge_bg = Rgb.fromHex(0x4ade80),
     .menu_badge_fg = Rgb.fromHex(0x1f1603),
     .menu_badge_bg = Rgb.fromHex(0xfacc15),
     .dialog_badge_fg = Rgb.fromHex(0x062127),
@@ -203,6 +207,8 @@ pub const light_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x0284c7),
     .vm_badge_fg = Rgb.fromHex(0xffffff),
     .vm_badge_bg = Rgb.fromHex(0x7c3aed),
+    .split_badge_fg = Rgb.fromHex(0xffffff),
+    .split_badge_bg = Rgb.fromHex(0x15803d),
     .menu_badge_fg = Rgb.fromHex(0xffffff),
     .menu_badge_bg = Rgb.fromHex(0xb45309),
     .dialog_badge_fg = Rgb.fromHex(0xffffff),
@@ -234,6 +240,8 @@ pub const catppuccin_mocha_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x89b4fa),
     .vm_badge_fg = Rgb.fromHex(0x11111b),
     .vm_badge_bg = Rgb.fromHex(0xcba6f7),
+    .split_badge_fg = Rgb.fromHex(0x11111b),
+    .split_badge_bg = Rgb.fromHex(0xa6e3a1),
     .menu_badge_fg = Rgb.fromHex(0x11111b),
     .menu_badge_bg = Rgb.fromHex(0xf9e2af),
     .dialog_badge_fg = Rgb.fromHex(0x11111b),
@@ -265,6 +273,8 @@ pub const catppuccin_latte_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x1e66f5),
     .vm_badge_fg = Rgb.fromHex(0xffffff),
     .vm_badge_bg = Rgb.fromHex(0x8839ef),
+    .split_badge_fg = Rgb.fromHex(0xffffff),
+    .split_badge_bg = Rgb.fromHex(0x2e7d32),
     .menu_badge_fg = Rgb.fromHex(0x11111b),
     .menu_badge_bg = Rgb.fromHex(0xdf8e1d),
     .dialog_badge_fg = Rgb.fromHex(0x11111b),
@@ -296,6 +306,8 @@ pub const tokyo_night_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x7aa2f7),
     .vm_badge_fg = Rgb.fromHex(0x16161e),
     .vm_badge_bg = Rgb.fromHex(0xbb9af7),
+    .split_badge_fg = Rgb.fromHex(0x16161e),
+    .split_badge_bg = Rgb.fromHex(0x9ece6a),
     .menu_badge_fg = Rgb.fromHex(0x16161e),
     .menu_badge_bg = Rgb.fromHex(0xe0af68),
     .dialog_badge_fg = Rgb.fromHex(0x16161e),
@@ -327,6 +339,8 @@ pub const gruvbox_dark_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x83a598),
     .vm_badge_fg = Rgb.fromHex(0x1d2021),
     .vm_badge_bg = Rgb.fromHex(0xd3869b),
+    .split_badge_fg = Rgb.fromHex(0x1d2021),
+    .split_badge_bg = Rgb.fromHex(0xb8bb26),
     .menu_badge_fg = Rgb.fromHex(0x1d2021),
     .menu_badge_bg = Rgb.fromHex(0xfabd2f),
     .dialog_badge_fg = Rgb.fromHex(0x1d2021),
@@ -358,6 +372,8 @@ pub const gruvbox_light_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x076678),
     .vm_badge_fg = Rgb.fromHex(0xffffff),
     .vm_badge_bg = Rgb.fromHex(0x9d4e73),
+    .split_badge_fg = Rgb.fromHex(0xffffff),
+    .split_badge_bg = Rgb.fromHex(0x79740e),
     .menu_badge_fg = Rgb.fromHex(0xffffff),
     .menu_badge_bg = Rgb.fromHex(0x9c6210),
     .dialog_badge_fg = Rgb.fromHex(0xffffff),
@@ -389,6 +405,8 @@ pub const nord_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x88c0d0),
     .vm_badge_fg = Rgb.fromHex(0x1f2430),
     .vm_badge_bg = Rgb.fromHex(0xb48ead),
+    .split_badge_fg = Rgb.fromHex(0x2e3440),
+    .split_badge_bg = Rgb.fromHex(0xa3be8c),
     .menu_badge_fg = Rgb.fromHex(0x2e3440),
     .menu_badge_bg = Rgb.fromHex(0xebcb8b),
     .dialog_badge_fg = Rgb.fromHex(0x2e3440),
@@ -420,6 +438,8 @@ pub const high_contrast_dark_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x22d3ee),
     .vm_badge_fg = Rgb.fromHex(0x000000),
     .vm_badge_bg = Rgb.fromHex(0xf0abfc),
+    .split_badge_fg = Rgb.fromHex(0x000000),
+    .split_badge_bg = Rgb.fromHex(0x4ade80),
     .menu_badge_fg = Rgb.fromHex(0x000000),
     .menu_badge_bg = Rgb.fromHex(0xfde047),
     .dialog_badge_fg = Rgb.fromHex(0x000000),
@@ -451,6 +471,8 @@ pub const high_contrast_light_theme: Theme = .{
     .agent_badge_bg = Rgb.fromHex(0x0e7490),
     .vm_badge_fg = Rgb.fromHex(0xffffff),
     .vm_badge_bg = Rgb.fromHex(0x6d28d9),
+    .split_badge_fg = Rgb.fromHex(0xffffff),
+    .split_badge_bg = Rgb.fromHex(0x166534),
     .menu_badge_fg = Rgb.fromHex(0xffffff),
     .menu_badge_bg = Rgb.fromHex(0x92400e),
     .dialog_badge_fg = Rgb.fromHex(0xffffff),
@@ -564,6 +586,10 @@ pub const agent_badge_bg = dark_theme.agent_badge_bg;
 pub const vm_badge_fg = dark_theme.vm_badge_fg;
 /// VM badge background (`#c084fc`).
 pub const vm_badge_bg = dark_theme.vm_badge_bg;
+/// SPLIT badge foreground (`#052e16`).
+pub const split_badge_fg = dark_theme.split_badge_fg;
+/// SPLIT badge background (`#4ade80`).
+pub const split_badge_bg = dark_theme.split_badge_bg;
 /// MENU badge foreground (`#1f1603`).
 pub const menu_badge_fg = dark_theme.menu_badge_fg;
 /// MENU badge background (`#facc15`).
@@ -652,8 +678,14 @@ fn expectSurfaceAndBorderSeparation(theme: Theme) !void {
     // Badge labels remain legible on dedicated badge backgrounds.
     try expect(contrastRatio(theme.agent_badge_fg, theme.agent_badge_bg) >= 3.0);
     try expect(contrastRatio(theme.vm_badge_fg, theme.vm_badge_bg) >= 3.0);
+    try expect(contrastRatio(theme.split_badge_fg, theme.split_badge_bg) >= 3.0);
     try expect(contrastRatio(theme.menu_badge_fg, theme.menu_badge_bg) >= 3.0);
     try expect(contrastRatio(theme.dialog_badge_fg, theme.dialog_badge_bg) >= 3.0);
+    // SPLIT badge background stays distinct from every other dedicated badge color.
+    try expect(!theme.split_badge_bg.eql(theme.agent_badge_bg));
+    try expect(!theme.split_badge_bg.eql(theme.vm_badge_bg));
+    try expect(!theme.split_badge_bg.eql(theme.menu_badge_bg));
+    try expect(!theme.split_badge_bg.eql(theme.dialog_badge_bg));
 }
 
 test "TUI-THM-001.I1 all 11 built-in theme identifiers parse and resolve" {

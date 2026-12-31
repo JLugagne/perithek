@@ -37,6 +37,7 @@ pub const Error = error{
     InvalidOverlayFocus,
     ExplicitHostUserActionRequired,
     GuestSpawnFailed,
+    SplitSpawnFailed,
     LifecycleFailed,
 };
 
@@ -69,6 +70,9 @@ pub const LifecycleKind = enum {
     vm_exited,
     vm_failed,
     vm_fallback_started,
+    split_vm_exited,
+    split_vm_failed,
+    split_vm_fallback_started,
 };
 
 /// Lifecycle event kind and process exit code reported by the PTY manager.
@@ -94,6 +98,8 @@ pub const TerminalPort = struct {
         mouse: *const fn (ctx: ?*anyopaque, event: PtyMouseEvent) PortError!MouseResult,
         scrollShortcut: *const fn (ctx: ?*anyopaque, key: ScrollKey, shift: bool) bool,
         toggleGuest: *const fn (ctx: ?*anyopaque) PortError!void,
+        toggleSplit: *const fn (ctx: ?*anyopaque) PortError!void = defaultToggleSplit,
+        splitVisible: *const fn (ctx: ?*anyopaque) bool = defaultSplitVisible,
         syncFocus: *const fn (ctx: ?*anyopaque, view: FocusStateView) PortError!void,
         pollLifecycle: *const fn (ctx: ?*anyopaque) PortError!LifecycleResult,
         hasVm: *const fn (ctx: ?*anyopaque) bool,
@@ -152,17 +158,27 @@ fn mgrToggleGuest(ctx: ?*anyopaque) PortError!void {
     mgrFromCtx(ctx).guestShortcut() catch |err| return mapManagerError(err);
 }
 
+fn mgrToggleSplit(ctx: ?*anyopaque) PortError!void {
+    mgrFromCtx(ctx).toggleSplitVm() catch |err| return mapManagerError(err);
+}
+
+fn mgrSplitVisible(ctx: ?*anyopaque) bool {
+    return mgrFromCtx(ctx).isSplitVisible();
+}
+
 fn mgrSyncFocus(ctx: ?*anyopaque, view: FocusStateView) PortError!void {
     const mgr = mgrFromCtx(ctx);
     mgr.focus = switch (view.mode) {
         .agent => .agent,
         .vm => .vm,
+        .split => .split,
         .menu => .menu,
         .dialog => .dialog,
     };
     mgr.overlay_return = switch (view.return_target) {
         .agent => .agent,
         .vm => .vm,
+        .split => .split,
     };
 }
 
@@ -173,6 +189,13 @@ fn tickManagerLifecycle(mgr: *Manager) LifecycleResult {
             .vm_exited => |info| .{ .kind = .vm_exited, .exit_code = info.code },
             .vm_failed => |info| .{ .kind = .vm_failed, .exit_code = info.code },
             .vm_fallback_started => .{ .kind = .vm_fallback_started, .exit_code = 0 },
+        };
+    }
+    if (mgr.tickSplit()) |split_ev| {
+        return switch (split_ev) {
+            .split_vm_exited => |info| .{ .kind = .split_vm_exited, .exit_code = info.code },
+            .split_vm_failed => |info| .{ .kind = .split_vm_failed, .exit_code = info.code },
+            .split_vm_fallback_started => .{ .kind = .split_vm_fallback_started, .exit_code = 0 },
         };
     }
     return .{};
@@ -196,11 +219,18 @@ const manager_vtable = TerminalPort.VTable{
     .mouse = mgrMouse,
     .scrollShortcut = mgrScrollShortcut,
     .toggleGuest = mgrToggleGuest,
+    .toggleSplit = mgrToggleSplit,
+    .splitVisible = mgrSplitVisible,
     .syncFocus = mgrSyncFocus,
     .pollLifecycle = mgrPollLifecycle,
     .hasVm = mgrHasVm,
     .hasAgent = mgrHasAgent,
 };
+
+fn defaultToggleSplit(_: ?*anyopaque) PortError!void {}
+fn defaultSplitVisible(_: ?*anyopaque) bool {
+    return false;
+}
 
 /// Overlay lifecycle notification kinds delivered to dialog controllers.
 pub const NoticeKind = enum {
@@ -267,6 +297,12 @@ const noop_overlay_vtable = OverlaySink.VTable{
 pub const Options = struct {
     host_shortcut: Chord = config.config.default_host_shortcut,
     guest_shortcut: Chord = config.config.default_guest_shortcut,
+    split_shortcut: Chord = config.config.default_split_shortcut,
+    focus_up_shortcut: Chord = config.config.default_focus_up_shortcut,
+    focus_down_shortcut: Chord = config.config.default_focus_down_shortcut,
+    focus_left_shortcut: Chord = config.config.default_focus_left_shortcut,
+    focus_right_shortcut: Chord = config.config.default_focus_right_shortcut,
+    split_position: config.SplitPosition = config.config.default_split_position,
     terminal: TerminalPort,
     overlay: OverlaySink,
 };
@@ -290,6 +326,11 @@ pub const Outcome = enum {
     sublayer_cancelled,
     guest_switched_vm,
     guest_switched_agent,
+    guest_switched_split,
+    split_opened,
+    split_closed,
+    focus_switched_agent,
+    focus_switched_split,
     overlay_key_ignored,
     dialog_key_consumed,
     recreation_retrying,
@@ -546,6 +587,15 @@ pub fn matchChord(key: vaxis.Key, chord: Chord) bool {
         .ctrl => if (!key.mods.ctrl or key.mods.alt or key.mods.shift) return false,
         .shift => if (!key.mods.shift or key.mods.alt or key.mods.ctrl) return false,
     }
+    if (chord.key.arrow) |arrow| {
+        const expected = switch (arrow) {
+            .up => vaxis.Key.up,
+            .down => vaxis.Key.down,
+            .left => vaxis.Key.left,
+            .right => vaxis.Key.right,
+        };
+        return key.codepoint == expected;
+    }
     return switch (chord.key.kind) {
         .char => key.codepoint < 128 and
             std.ascii.toLower(@intCast(key.codepoint)) == std.ascii.toLower(chord.key.value),
@@ -610,7 +660,7 @@ fn convertMouse(m: vaxis.Mouse) ?PtyMouseEvent {
 }
 
 /// Host-terminal-input ingress router (`TUI-IN-001`, `TUI-NAV-001`, `TUI-NAV-002`).
-/// @implements(TUI-NAV-002#879e53e0)
+/// @implements(TUI-NAV-002#8a0e4af1)
 pub const Router = struct {
     allocator: std.mem.Allocator,
     focus: focus.FocusMachine = .{},
@@ -619,6 +669,12 @@ pub const Router = struct {
     overlay: OverlaySink,
     host_chord: Chord,
     guest_chord: Chord,
+    split_chord: Chord,
+    focus_up_chord: Chord,
+    focus_down_chord: Chord,
+    focus_left_chord: Chord,
+    focus_right_chord: Chord,
+    split_position: config.SplitPosition = config.config.default_split_position,
     parser: vaxis.Parser = .{},
     pending: std.ArrayList(u8) = .empty,
     discard_mode: DiscardMode = .none,
@@ -629,12 +685,26 @@ pub const Router = struct {
 
     agent_write_blocked: bool = false,
     vm_write_blocked: bool = false,
+    split_write_blocked: bool = false,
     pty_write_attempts: usize = 0,
     background_events_handled: usize = 0,
 
-    /// Create a `Router`; rejects duplicate host/guest shortcut chords (`CFG-HST-001.I5`).
+    /// Create a `Router`; rejects duplicate shortcut chords across all seven bindings (`CFG-HST-001.I5`).
     pub fn init(allocator: std.mem.Allocator, options: Options) Error!Router {
-        if (options.host_shortcut.eql(options.guest_shortcut)) return error.DuplicateShortcut;
+        const chords = [_]Chord{
+            options.host_shortcut,
+            options.guest_shortcut,
+            options.split_shortcut,
+            options.focus_up_shortcut,
+            options.focus_down_shortcut,
+            options.focus_left_shortcut,
+            options.focus_right_shortcut,
+        };
+        for (chords, 0..) |a, i| {
+            for (chords[i + 1 ..]) |b| {
+                if (a.eql(b)) return error.DuplicateShortcut;
+            }
+        }
         var self = Router{
             .allocator = allocator,
             .menu_model = menu.MenuModel.init(allocator),
@@ -642,7 +712,14 @@ pub const Router = struct {
             .overlay = options.overlay,
             .host_chord = options.host_shortcut,
             .guest_chord = options.guest_shortcut,
+            .split_chord = options.split_shortcut,
+            .focus_up_chord = options.focus_up_shortcut,
+            .focus_down_chord = options.focus_down_shortcut,
+            .focus_left_chord = options.focus_left_shortcut,
+            .focus_right_chord = options.focus_right_shortcut,
+            .split_position = options.split_position,
         };
+        self.focus.split_position = options.split_position;
         self.parser.paste_limit = parser_paste_limit;
         self.syncPorts() catch |err| {
             self.deinit();
@@ -656,9 +733,66 @@ pub const Router = struct {
         return init(allocator, .{
             .host_shortcut = cfg.host_shortcut,
             .guest_shortcut = cfg.guest_shortcut,
+            .split_shortcut = cfg.split_shortcut,
+            .focus_up_shortcut = cfg.focus_up_shortcut,
+            .focus_down_shortcut = cfg.focus_down_shortcut,
+            .focus_left_shortcut = cfg.focus_left_shortcut,
+            .focus_right_shortcut = cfg.focus_right_shortcut,
+            .split_position = cfg.split_position,
             .terminal = .fromManager(mgr),
             .overlay = overlay,
         });
+    }
+
+    /// Snapshot of the seven live shortcut bindings.
+    pub const ShortcutBindings = struct {
+        host_shortcut: Chord,
+        guest_shortcut: Chord,
+        split_shortcut: Chord,
+        focus_up_shortcut: Chord,
+        focus_down_shortcut: Chord,
+        focus_left_shortcut: Chord,
+        focus_right_shortcut: Chord,
+    };
+
+    /// Read the current live shortcut bindings.
+    pub fn shortcuts(self: *const Router) ShortcutBindings {
+        return .{
+            .host_shortcut = self.host_chord,
+            .guest_shortcut = self.guest_chord,
+            .split_shortcut = self.split_chord,
+            .focus_up_shortcut = self.focus_up_chord,
+            .focus_down_shortcut = self.focus_down_chord,
+            .focus_left_shortcut = self.focus_left_chord,
+            .focus_right_shortcut = self.focus_right_chord,
+        };
+    }
+
+    /// Replace live shortcut bindings and split edge after validation (`[c]` Settings).
+    pub fn updateSettings(self: *Router, bindings: ShortcutBindings, split_position: config.SplitPosition) Error!void {
+        const chords = [_]Chord{
+            bindings.host_shortcut,
+            bindings.guest_shortcut,
+            bindings.split_shortcut,
+            bindings.focus_up_shortcut,
+            bindings.focus_down_shortcut,
+            bindings.focus_left_shortcut,
+            bindings.focus_right_shortcut,
+        };
+        for (chords, 0..) |a, i| {
+            for (chords[i + 1 ..]) |b| {
+                if (a.eql(b)) return error.DuplicateShortcut;
+            }
+        }
+        self.host_chord = bindings.host_shortcut;
+        self.guest_chord = bindings.guest_shortcut;
+        self.split_chord = bindings.split_shortcut;
+        self.focus_up_chord = bindings.focus_up_shortcut;
+        self.focus_down_chord = bindings.focus_down_shortcut;
+        self.focus_left_chord = bindings.focus_left_shortcut;
+        self.focus_right_chord = bindings.focus_right_shortcut;
+        self.split_position = split_position;
+        self.focus.split_position = split_position;
     }
 
     /// Free pending input bytes and release partial sequences held by `vaxis.Parser`.
@@ -677,6 +811,11 @@ pub const Router = struct {
     /// PTY target overlays will return to on close.
     pub fn returnTarget(self: *const Router) focus.PtyTarget {
         return self.focus.returnTarget();
+    }
+
+    /// Current configured split edge used for directional focus routing.
+    pub fn splitPosition(self: *const Router) config.SplitPosition {
+        return self.split_position;
     }
 
     /// True when exit was requested (`q` in recovery error, or agent PTY exit).
@@ -707,9 +846,28 @@ pub const Router = struct {
     fn classifyKey(self: *const Router, key: vaxis.Key) focus.KeyInput {
         if (matchChord(key, self.host_chord)) return .{ .class = .host_shortcut };
         if (matchChord(key, self.guest_chord)) return .{ .class = .guest_shortcut };
+        if (matchChord(key, self.split_chord)) return .{ .class = .split_shortcut };
+        if (matchChord(key, self.focus_up_chord)) return .{ .class = .focus_up };
+        if (matchChord(key, self.focus_down_chord)) return .{ .class = .focus_down };
+        if (matchChord(key, self.focus_left_chord)) return .{ .class = .focus_left };
+        if (matchChord(key, self.focus_right_chord)) return .{ .class = .focus_right };
         if (isPlainEscape(key)) return .{ .class = .escape };
         if (isPlainChar(key)) return .{ .class = .char, .ch = @intCast(key.codepoint) };
         return .{ .class = .other };
+    }
+
+    fn isShortcutClass(class: focus.KeyClass) bool {
+        return switch (class) {
+            .host_shortcut, .guest_shortcut, .split_shortcut, .focus_up, .focus_down, .focus_left, .focus_right => true,
+            .escape, .char, .other => false,
+        };
+    }
+
+    fn isDirectionalClass(class: focus.KeyClass) bool {
+        return switch (class) {
+            .focus_up, .focus_down, .focus_left, .focus_right => true,
+            .host_shortcut, .guest_shortcut, .split_shortcut, .escape, .char, .other => false,
+        };
     }
 
     fn applyDesiredDialogLayer(self: *Router, desired: focus.DialogLayer) void {
@@ -732,25 +890,49 @@ pub const Router = struct {
         }
     }
 
-    /// @implements(TUI-NAV-001.I1#1bb42c6a)
-    /// @implements(TUI-NAV-002.I1#1eae3fe7)
-    /// @implements(TUI-NAV-002.I2#19f791c7)
-    /// @implements(TUI-NAV-002.I3#2a6a8246)
+    /// @implements(TUI-NAV-001.I1#8b86f976)
+    /// @implements(TUI-NAV-002.I1#032452be)
+    /// @implements(TUI-NAV-002.I2#cd081616)
+    /// @implements(TUI-NAV-002.I3#e3286364)
     pub fn handleKey(self: *Router, key: vaxis.Key) Error!Outcome {
         const prev_focus = self.focus;
-        const kinput = self.classifyKey(key);
+        var settings_recording = false;
 
         if (self.focus.mode == .dialog and self.focus.dialog != null) {
+            const dialog_kind = self.focus.dialog.?.kind;
             if (self.overlay.vtable.dialogLayer) |get_layer| {
-                if (get_layer(self.overlay.ctx, self.focus.dialog.?.kind)) |desired| {
+                if (get_layer(self.overlay.ctx, dialog_kind)) |desired| {
                     self.applyDesiredDialogLayer(desired);
+                    if (dialog_kind == .settings and desired == .sub_form) settings_recording = true;
                 }
             }
         }
 
-        // Local VT scrollback interception (only in AGENT/VM, never for shortcuts).
-        if (kinput.class != .host_shortcut and kinput.class != .guest_shortcut and
-            (self.focus.mode == .agent or self.focus.mode == .vm) and isLocalScrollKey(key))
+        // While recording a shortcut inside Settings, every chord (including
+        // configured navigation shortcuts and Esc) goes straight to the modal.
+        if (settings_recording) {
+            self.overlay.vtable.dialogKey(self.overlay.ctx, key);
+            if (self.overlay.vtable.dialogLayer) |get_layer| {
+                if (get_layer(self.overlay.ctx, .settings)) |desired| {
+                    self.applyDesiredDialogLayer(desired);
+                }
+            }
+            return .dialog_key_consumed;
+        }
+
+        var kinput = self.classifyKey(key);
+        if (isDirectionalClass(kinput.class)) {
+            const split_visible = self.terminal.vtable.splitVisible(self.terminal.ctx);
+            const pty_mode = self.focus.mode == .agent or self.focus.mode == .vm or self.focus.mode == .split;
+            if (!(split_visible and pty_mode)) {
+                if (!pty_mode) return .overlay_key_ignored;
+                kinput = .{ .class = .other };
+            }
+        }
+
+        // Local VT scrollback interception (only in AGENT/VM/SPLIT, never for shortcuts).
+        if (!isShortcutClass(kinput.class) and
+            (self.focus.mode == .agent or self.focus.mode == .vm or self.focus.mode == .split) and isLocalScrollKey(key))
         {
             const sk: ScrollKey = if (key.codepoint == vaxis.Key.page_up) .page_up else .page_down;
             if (self.terminal.vtable.scrollShortcut(self.terminal.ctx, sk, true)) {
@@ -761,7 +943,7 @@ pub const Router = struct {
         const decision = self.focus.handleKey(kinput);
         switch (decision) {
             .forward_to_pty => {
-                if (self.focus.mode != .agent and self.focus.mode != .vm) return .overlay_key_ignored;
+                if (self.focus.mode != .agent and self.focus.mode != .vm and self.focus.mode != .split) return .overlay_key_ignored;
                 if (self.focus.session_ended) {
                     try self.pollLifecycleAndApply();
                     return .pty_write_blocked_delegated;
@@ -815,7 +997,7 @@ pub const Router = struct {
                 self.notify(.sub_overlay_cancelled, kind);
                 return .sublayer_cancelled;
             },
-            .guest_to_vm, .guest_to_agent => {
+            .guest_to_vm, .guest_to_agent, .guest_to_split => {
                 self.terminal.vtable.toggleGuest(self.terminal.ctx) catch |err| {
                     self.focus = prev_focus;
                     try self.syncPorts();
@@ -831,7 +1013,35 @@ pub const Router = struct {
                 }
                 self.ensureReturnTargetAlive();
                 try self.syncPorts();
-                return if (decision == .guest_to_vm) .guest_switched_vm else .guest_switched_agent;
+                return switch (decision) {
+                    .guest_to_vm => .guest_switched_vm,
+                    .guest_to_split => .guest_switched_split,
+                    else => .guest_switched_agent,
+                };
+            },
+            .split_to_split, .split_to_agent => {
+                self.terminal.vtable.toggleSplit(self.terminal.ctx) catch |err| {
+                    self.focus = prev_focus;
+                    try self.syncPorts();
+                    try self.pollLifecycleAndApply();
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.SplitSpawnFailed,
+                    };
+                };
+                const visible_after = self.terminal.vtable.splitVisible(self.terminal.ctx);
+                if (!visible_after) {
+                    if (self.focus.mode == .split) self.focus.onSplitExited();
+                } else if (decision == .split_to_split) {
+                    self.split_write_blocked = false;
+                }
+                self.ensureReturnTargetAlive();
+                try self.syncPorts();
+                return if (self.focus.mode == .split and visible_after) .split_opened else .split_closed;
+            },
+            .focus_to_agent, .focus_to_split => {
+                try self.syncPorts();
+                return if (decision == .focus_to_split) .focus_switched_split else .focus_switched_agent;
             },
             .pass_to_dialog => {
                 if (self.focus.mode != .dialog) return .overlay_key_ignored;
@@ -854,10 +1064,10 @@ pub const Router = struct {
     }
 
     /// Verbatim raw key/control-sequence passthrough (already encoded bytes).
-    /// @implements(TUI-NAV-002.I1#1eae3fe7)
+    /// @implements(TUI-NAV-002.I1#032452be)
     pub fn handleRawKeyBytes(self: *Router, bytes: []const u8) Error!Outcome {
         switch (self.focus.mode) {
-            .agent, .vm => {
+            .agent, .vm, .split => {
                 if (bytes.len == 0) return .ignored;
                 if (try self.writeActivePty(bytes)) return .raw_forwarded;
                 return .pty_write_blocked_delegated;
@@ -866,11 +1076,11 @@ pub const Router = struct {
         }
     }
 
-    /// @implements(TUI-NAV-002.I4#49e6ead4)
-    /// @implements(TUI-NAV-002.I5#dbb5f450)
+    /// @implements(TUI-NAV-002.I4#2a2a8183)
+    /// @implements(TUI-NAV-002.I5#9bac963a)
     pub fn handlePaste(self: *Router, text: []const u8) Error!Outcome {
         switch (self.focus.mode) {
-            .agent, .vm => {
+            .agent, .vm, .split => {
                 if (try self.writePasteActive(text)) return .paste_forwarded;
                 return .pty_write_blocked_delegated;
             },
@@ -887,14 +1097,14 @@ pub const Router = struct {
 
     /// Route viewport mouse events in AGENT/VM (VT mouse or local wheel scroll via Manager),
     /// open `[a]` on host status-bar/toast hitboxes, and consume mouse in overlays without touching either PTY.
-    /// @implements(TUI-NAV-002.I4#49e6ead4)
-    /// @implements(TUI-NAV-002.I5#dbb5f450)
+    /// @implements(TUI-NAV-002.I4#2a2a8183)
+    /// @implements(TUI-NAV-002.I5#9bac963a)
     /// @implements(TUI-NAV-001.I4#eb9a6627)
     /// @implements(TUI-BAR-001.I5#7c76be02)
     /// @implements(TUI-NTF-001.I5#4c0ef8a2)
     pub fn handleMouse(self: *Router, event: PtyMouseEvent) Error!Outcome {
         switch (self.focus.mode) {
-            .agent, .vm => {
+            .agent, .vm, .split => {
                 const host_hit = if (self.overlay.vtable.hostHitTest) |hit_test|
                     hit_test(self.overlay.ctx, event.col, event.row)
                 else
@@ -1399,7 +1609,7 @@ pub const Router = struct {
     }
 
     /// Begin hot recreation steps 1..6; only explicit host-user origin is authorized (`SEC-AUT-001.I1`).
-    /// @implements(TUI-NAV-001.I3#ea024270)
+    /// @implements(TUI-NAV-001.I3#d6169625)
     pub fn beginRecreation(self: *Router, origin: security.authz.Origin) Error!void {
         self.focus.beginRecreation(origin) catch |err| return switch (err) {
             error.ExplicitHostUserActionRequired => error.ExplicitHostUserActionRequired,
@@ -1417,6 +1627,7 @@ pub const Router = struct {
         if (outcome == .succeeded) {
             self.agent_write_blocked = false;
             self.vm_write_blocked = false;
+            self.split_write_blocked = false;
         }
         try self.syncPorts();
         self.notify(if (outcome == .succeeded) .recreation_finished else .recreation_failed, kind);
@@ -1445,12 +1656,21 @@ pub const Router = struct {
         {
             self.focus.onVmExited();
         }
+        const split_visible = self.terminal.vtable.splitVisible(self.terminal.ctx);
+        if (self.focus.mode == .split and !split_visible) {
+            self.focus.onSplitExited();
+        } else if ((self.focus.mode == .menu or self.focus.mode == .dialog) and
+            self.focus.return_target == .split and !split_visible)
+        {
+            self.focus.onSplitExited();
+        }
     }
 
     fn isTargetBlocked(self: *const Router, target: focus.PtyTarget) bool {
         return switch (target) {
             .agent => self.agent_write_blocked or self.focus.session_ended,
             .vm => self.vm_write_blocked,
+            .split => self.split_write_blocked,
         };
     }
 
@@ -1458,6 +1678,7 @@ pub const Router = struct {
         switch (target) {
             .agent => self.agent_write_blocked = true,
             .vm => self.vm_write_blocked = true,
+            .split => self.split_write_blocked = true,
         }
     }
 
@@ -1522,6 +1743,15 @@ pub const Router = struct {
                 self.vm_write_blocked = false;
                 try self.syncPorts();
             },
+            .split_vm_exited, .split_vm_failed => {
+                self.split_write_blocked = false;
+                self.focus.onSplitExited();
+                try self.syncPorts();
+            },
+            .split_vm_fallback_started => {
+                self.split_write_blocked = false;
+                try self.syncPorts();
+            },
             .agent_exited => {
                 self.focus.onAgentExited();
                 self.focus.exit_code = res.exit_code;
@@ -1560,8 +1790,16 @@ const FakeTerminal = struct {
     scroll_result: bool = true,
     last_scroll_key: ScrollKey = .page_up,
 
+    split_buf: [BufCap]u8 = @splat(0),
+    split_len: usize = 0,
+    split_write_calls: usize = 0,
+    split_write_attempts: usize = 0,
+
     toggle_calls: usize = 0,
     fail_toggle: bool = false,
+    toggle_split_calls: usize = 0,
+    fail_toggle_split: bool = false,
+    split_present: bool = false,
 
     active_pty: focus.PtyTarget = .agent,
     vm_present: bool = false,
@@ -1579,7 +1817,7 @@ const FakeTerminal = struct {
     last_sync: FocusStateView = .{ .mode = .agent, .return_target = .agent },
 
     fn totalPtyWriteAttempts(self: *const FakeTerminal) usize {
-        return self.agent_write_attempts + self.vm_write_attempts;
+        return self.agent_write_attempts + self.vm_write_attempts + self.split_write_attempts;
     }
 
     fn termPort(self: *FakeTerminal) TerminalPort {
@@ -1602,18 +1840,25 @@ const FakeTerminal = struct {
 
     fn writeInput(ctx: ?*anyopaque, bytes: []const u8) PortError!void {
         const self = from(ctx);
-        if (self.active_pty == .vm) {
-            self.vm_write_attempts += 1;
-        } else {
-            self.agent_write_attempts += 1;
+        switch (self.active_pty) {
+            .vm => self.vm_write_attempts += 1,
+            .split => self.split_write_attempts += 1,
+            .agent => self.agent_write_attempts += 1,
         }
         if (self.fail_writes) return self.fail_err;
-        if (self.active_pty == .vm) {
-            self.vm_write_calls += 1;
-            recordBuf(&self.vm_buf, &self.vm_len, bytes);
-        } else {
-            self.agent_write_calls += 1;
-            recordBuf(&self.agent_buf, &self.agent_len, bytes);
+        switch (self.active_pty) {
+            .vm => {
+                self.vm_write_calls += 1;
+                recordBuf(&self.vm_buf, &self.vm_len, bytes);
+            },
+            .split => {
+                self.split_write_calls += 1;
+                recordBuf(&self.split_buf, &self.split_len, bytes);
+            },
+            .agent => {
+                self.agent_write_calls += 1;
+                recordBuf(&self.agent_buf, &self.agent_len, bytes);
+            },
         }
     }
 
@@ -1643,7 +1888,28 @@ const FakeTerminal = struct {
         if (self.fail_toggle) return error.SpawnFailed;
         self.toggle_calls += 1;
         if (!self.vm_present) self.vm_present = true;
-        self.active_pty = if (self.active_pty == .vm) .agent else .vm;
+        if (self.active_pty == .vm) {
+            self.active_pty = if (self.split_present) .split else .agent;
+        } else {
+            self.active_pty = .vm;
+        }
+    }
+
+    fn toggleSplit(ctx: ?*anyopaque) PortError!void {
+        const self = from(ctx);
+        if (self.fail_toggle_split) return error.SpawnFailed;
+        self.toggle_split_calls += 1;
+        if (!self.split_present) {
+            self.split_present = true;
+            self.active_pty = .split;
+            return;
+        }
+        self.split_present = false;
+        if (self.active_pty == .split) self.active_pty = .agent;
+    }
+
+    fn splitVisible(ctx: ?*anyopaque) bool {
+        return from(ctx).split_present;
     }
 
     fn syncFocus(ctx: ?*anyopaque, view: FocusStateView) PortError!void {
@@ -1653,6 +1919,7 @@ const FakeTerminal = struct {
         switch (view.mode) {
             .agent => self.active_pty = .agent,
             .vm => self.active_pty = .vm,
+            .split => self.active_pty = .split,
             .menu, .dialog => {},
         }
     }
@@ -1666,6 +1933,8 @@ const FakeTerminal = struct {
         switch (res.kind) {
             .vm_exited, .vm_failed => self.vm_present = false,
             .vm_fallback_started => self.vm_present = true,
+            .split_vm_exited, .split_vm_failed => self.split_present = false,
+            .split_vm_fallback_started => self.split_present = true,
             .agent_exited => self.agent_present = false,
             .none => {},
         }
@@ -1686,6 +1955,8 @@ const FakeTerminal = struct {
         .mouse = mouse,
         .scrollShortcut = scrollShortcut,
         .toggleGuest = toggleGuest,
+        .toggleSplit = toggleSplit,
+        .splitVisible = splitVisible,
         .syncFocus = syncFocus,
         .pollLifecycle = pollLifecycle,
         .hasVm = hasVm,
@@ -1707,6 +1978,9 @@ const FakeOverlay = struct {
     host_hit: bool = false,
     host_hit_col: u16 = 0,
     host_hit_row: u16 = 0,
+
+    dialog_layer_kind: ?focus.DialogKind = null,
+    dialog_layer: ?focus.DialogLayer = null,
 
     notice_calls: usize = 0,
     kind_counts: [32]usize = @splat(0),
@@ -1757,6 +2031,14 @@ const FakeOverlay = struct {
         return self.host_hit;
     }
 
+    fn dialogLayer(ctx: ?*anyopaque, kind: focus.DialogKind) ?focus.DialogLayer {
+        const self = from(ctx);
+        if (self.dialog_layer_kind) |k| {
+            if (k == kind) return self.dialog_layer;
+        }
+        return null;
+    }
+
     fn countNotice(self: *const FakeOverlay, kind: NoticeKind) usize {
         return self.kind_counts[@backingInt(kind)];
     }
@@ -1771,6 +2053,7 @@ const FakeOverlay = struct {
         .overlayMouse = overlayMouse,
         .notice = notice,
         .hostHitTest = hostHitTest,
+        .dialogLayer = dialogLayer,
     };
 };
 
@@ -1803,14 +2086,14 @@ fn charByteKey(ch: u21) vaxis.Key {
 }
 
 test "chord matching respects configured chords and modifiers" {
-    // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-002.I2#19f791c7)
+    // @test(TUI-NAV-001.I1#8b86f976)
+    // @test(TUI-NAV-002.I2#cd081616)
     const host = config.config.default_host_shortcut;
     const guest = config.config.default_guest_shortcut;
-    try expect(matchChord(altChar('h'), host));
-    try expect(matchChord(altChar('H'), host));
-    try expect(!matchChord(altChar('g'), host));
-    try expect(matchChord(altChar('g'), guest));
+    try expect(matchChord(altChar('m'), host));
+    try expect(matchChord(altChar('M'), host));
+    try expect(!matchChord(altChar('i'), host));
+    try expect(matchChord(altChar('i'), guest));
     // Extra ctrl or shift must not accidentally trigger Alt+H:
     try expect(!matchChord(.{ .codepoint = 'h', .mods = .{ .alt = true, .ctrl = true } }, host));
     try expect(!matchChord(.{ .codepoint = 'h', .mods = .{ .alt = true, .shift = true } }, host));
@@ -1826,7 +2109,7 @@ test "chord matching respects configured chords and modifiers" {
 }
 
 test "encodeKey encodes keys, control chords, arrows, function keys and text" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I1#032452be)
     var buf: [128]u8 = undefined;
     try expectEqualStrings("\x03", try encodeKey(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, &buf));
     try expectEqualStrings("\x03", try encodeKey(.{ .codepoint = 3 }, &buf));
@@ -1857,7 +2140,7 @@ test "encodeKey encodes keys, control chords, arrows, function keys and text" {
 }
 
 test "TUI-NAV-002.I1 verbatim key passthrough in AGENT and VM, local scrollback exceptions" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I1#032452be)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);
@@ -1883,7 +2166,7 @@ test "TUI-NAV-002.I1 verbatim key passthrough in AGENT and VM, local scrollback 
     try expectEqualStrings("\x1b[5;2~", ft.agent_buf[0..ft.agent_len]);
 
     // Switch to VM via guest shortcut -> passthrough goes only to VM PTY:
-    try expectEqual(Outcome.guest_switched_vm, try r.handleKey(altChar('g')));
+    try expectEqual(Outcome.guest_switched_vm, try r.handleKey(altChar('i')));
     try expectEqual(focus.Focus.vm, r.currentFocus());
     ft.vm_len = 0;
     try expectEqual(Outcome.forwarded_key, try r.handleKey(charByteKey('k')));
@@ -1896,8 +2179,8 @@ test "TUI-NAV-002.I1 verbatim key passthrough in AGENT and VM, local scrollback 
 }
 
 test "TUI-NAV-002.I2 I3 custom shortcuts are honored and never leak to PTY" {
-    // @test(TUI-NAV-002.I2#19f791c7)
-    // @test(TUI-NAV-002.I3#2a6a8246)
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-002.I3#e3286364)
     const allocator = std.testing.allocator;
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
@@ -1912,9 +2195,9 @@ test "TUI-NAV-002.I2 I3 custom shortcuts are honored and never leak to PTY" {
     defer r.deinit();
 
     // Default Alt+H and Alt+G are now ordinary keys and pass through verbatim!
-    try expectEqual(Outcome.forwarded_key, try r.handleKey(altChar('h')));
-    try expectEqual(Outcome.forwarded_key, try r.handleKey(altChar('g')));
-    try expectEqualStrings("\x1bh\x1bg", ft.agent_buf[0..ft.agent_len]);
+    try expectEqual(Outcome.forwarded_key, try r.handleKey(altChar('m')));
+    try expectEqual(Outcome.forwarded_key, try r.handleKey(altChar('i')));
+    try expectEqualStrings("\x1bm\x1bi", ft.agent_buf[0..ft.agent_len]);
     try expectEqual(@as(usize, 0), ft.toggle_calls);
 
     // Custom host shortcut Ctrl+Space opens menu and never forwards its bytes:
@@ -1952,14 +2235,14 @@ test "TUI-NAV-002.I2 I3 custom shortcuts are honored and never leak to PTY" {
 
 test "TUI-NAV-001.E1 and TUI-NAV-002.I4 MENU consumes unassigned keys, mouse, paste; zero PTY bytes" {
     // @test(TUI-NAV-001.E1#6f41801f)
-    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I4#2a2a8183)
     // @test(TUI-NAV-002.S3#91daac4e)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);
     defer r.deinit();
 
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
     const agent_attempts = ft.agent_write_attempts;
 
@@ -2001,14 +2284,14 @@ test "TUI-NAV-001.E1 and TUI-NAV-002.I4 MENU consumes unassigned keys, mouse, pa
 }
 
 test "TUI-NAV-002.I5 DIALOG consumes shortcuts, routes keys/paste/mouse only to dialog" {
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I5#9bac963a)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);
     defer r.deinit();
 
     // Open Secrets dialog via menu 's':
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     _ = try r.handleKey(charByteKey('s'));
     try expectEqual(focus.Focus.dialog, r.currentFocus());
     const dkind = r.focus.dialog.?.kind;
@@ -2021,9 +2304,9 @@ test "TUI-NAV-002.I5 DIALOG consumes shortcuts, routes keys/paste/mouse only to 
     // Host & guest shortcuts ignored in DIALOG (any layer) with zero stray text to dialog sink:
     for ([_]focus.DialogLayer{ .root, .sub_form, .confirm }) |layer| {
         r.focus.dialog.?.layer = layer;
-        try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('h')));
-        try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('g')));
-        try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('H')));
+        try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('m')));
+        try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('i')));
+        try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('M')));
         try expectEqual(focus.Focus.dialog, r.currentFocus());
         try expectEqual(layer, r.focus.dialog.?.layer);
         try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
@@ -2105,7 +2388,7 @@ test "TUI-NAV-001.I4 I5 TUI-BAR-001.I5 S3 TUI-NTF-001.I5 S2 host mouse click ope
     fo.host_hit = true;
 
     // From VM mode the same status-bar hitbox absorbs non-left and opens approvals on left press, returning to VM on close.
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
     try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .right, .action = .press }));
     try expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .release }));
@@ -2117,7 +2400,7 @@ test "TUI-NAV-001.I4 I5 TUI-BAR-001.I5 S3 TUI-NTF-001.I5 S2 host mouse click ope
     try expectEqual(focus.Focus.vm, r.currentFocus());
 
     // From MENU mode a click on status bar/toast hitbox opens approvals directly.
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
     try expectEqual(Outcome.dialog_opened, try r.handleMouse(.{ .col = 10, .row = 20, .button = .left, .action = .press }));
     try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
@@ -2139,9 +2422,9 @@ test "TUI-NAV-002.S2 Secrets masked input bracketed paste via feedHostBytes and 
     defer r.deinit();
 
     // Open Secrets from VM so previous PTY is VM; also spawn VM PTY handle tracking:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     _ = try r.handleKey(charByteKey('s'));
     try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
     try r.enterSubForm();
@@ -2172,13 +2455,13 @@ test "TUI-NAV-002.S2 Secrets masked input bracketed paste via feedHostBytes and 
 }
 
 test "TUI-NAV-001 recreating and recovery-error lock input, Esc and shortcuts disabled at router" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);
     defer r.deinit();
 
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     _ = try r.handleKey(charByteKey('f'));
     try expectEqual(focus.DialogKind.folders, r.focus.dialog.?.kind);
     try r.enterConfirm();
@@ -2192,8 +2475,8 @@ test "TUI-NAV-001 recreating and recovery-error lock input, Esc and shortcuts di
     const agent_before = ft.agent_write_attempts;
     // Esc, host/guest shortcuts, keys, paste, mouse all swallowed without reaching dialog or PTY:
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(charByteKey(vaxis.Key.escape)));
-    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('h')));
-    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('g')));
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('m')));
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('i')));
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(charByteKey('q')));
     try expectEqual(Outcome.paste_discarded, try r.handlePaste("paste-during-recreating"));
     try expectEqual(Outcome.mouse_overlay, try r.handleMouse(.{ .col = 1, .row = 1, .button = .left, .action = .press }));
@@ -2206,7 +2489,7 @@ test "TUI-NAV-001 recreating and recovery-error lock input, Esc and shortcuts di
     try r.finishRecreation(.failed);
     try expectEqual(focus.DialogLayer.recovery_error, r.focus.dialog.?.layer);
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(charByteKey(vaxis.Key.escape)));
-    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('h')));
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('m')));
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(charByteKey('a')));
     try expect(!r.exitRequested());
     try expectEqual(focus.DialogLayer.recovery_error, r.focus.dialog.?.layer);
@@ -2229,7 +2512,7 @@ test "TUI-NAV-001 recreating and recovery-error lock input, Esc and shortcuts di
     var r2 = try makeRouter(&ft, &fo);
     defer r2.deinit();
     ft.agent_write_attempts = 0;
-    _ = try r2.handleKey(altChar('h'));
+    _ = try r2.handleKey(altChar('m'));
     _ = try r2.handleKey(charByteKey('f'));
     try r2.beginRecreation(.host_user_key);
     try r2.finishRecreation(.succeeded);
@@ -2273,7 +2556,7 @@ test "TUI-NAV-002.E1 EPIPE/EIO write failures stop writes to fd and delegate to 
     var fo2 = FakeOverlay{};
     var r2 = try makeRouter(&ft2, &fo2);
     defer r2.deinit();
-    _ = try r2.handleKey(altChar('g'));
+    _ = try r2.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r2.currentFocus());
 
     ft2.fail_writes = true;
@@ -2310,7 +2593,7 @@ test "TUI-IN-001 unit ingress handleEvent and feedHostBytes sequences" {
     defer r.deinit();
 
     // Raw host bytes Alt+H then n -> Network modal:
-    _ = try r.feedHostBytes("\x1bh");
+    _ = try r.feedHostBytes("\x1bm");
     try expectEqual(focus.Focus.menu, r.currentFocus());
     _ = try r.feedHostBytes("n");
     try expectEqual(focus.Focus.dialog, r.currentFocus());
@@ -2371,7 +2654,7 @@ test "TUI-NAV-001.I4 and SEC-AUT-001 background events update badges only, zero 
 
     // Open approvals dialog resets unread count badge immediately:
     r.menu_model.counts.unread_count = 7;
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     _ = try r.handleKey(charByteKey('a'));
     try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
     try expectEqual(@as(u32, 0), r.menu_model.counts.unread_count);
@@ -2389,7 +2672,7 @@ test "router and feedHostBytes OOM safety via checkAllAllocationFailures" {
             });
             defer r.deinit();
 
-            _ = try r.feedHostBytes("\x1bh");
+            _ = try r.feedHostBytes("\x1bm");
             _ = try r.feedHostBytes("s");
             try r.enterSubForm();
             _ = try r.handlePaste("secret-value-payload");
@@ -2463,7 +2746,7 @@ fn initRealManager(allocator: std.mem.Allocator, mgr: *Manager, spawner: *FakeMa
 }
 
 test "TUI-NAV-001.S1 integration: Alt+H then n opens Network modal in DIALOG" {
-    // @integration(TUI-NAV-001.S1#abf58436)
+    // @integration(TUI-NAV-001.S1#eddd4bb7)
     const allocator = std.testing.allocator;
     var spawner = FakeManagerSpawner{};
     var mgr: Manager = undefined;
@@ -2478,7 +2761,7 @@ test "TUI-NAV-001.S1 integration: Alt+H then n opens Network modal in DIALOG" {
     defer r.deinit();
 
     try expectEqual(focus.Focus.agent, r.currentFocus());
-    _ = try r.feedHostBytes("\x1bh");
+    _ = try r.feedHostBytes("\x1bm");
     try expectEqual(focus.Focus.menu, r.currentFocus());
     try expectEqual(terminal.manager.Focus.menu, mgr.currentFocus());
 
@@ -2507,7 +2790,7 @@ test "TUI-NAV-001.S2 S3 integration: Esc from menu returns to previous PTY witho
     defer r.deinit();
 
     // S2: menu opened from AGENT -> Esc -> AGENT, Esc NOT forwarded to PTY.
-    _ = try r.feedHostBytes("\x1bh");
+    _ = try r.feedHostBytes("\x1bm");
     try expectEqual(focus.Focus.menu, r.currentFocus());
     _ = try r.feedHostBytes("\x1b");
     try expectEqual(focus.Focus.agent, r.currentFocus());
@@ -2521,10 +2804,10 @@ test "TUI-NAV-001.S2 S3 integration: Esc from menu returns to previous PTY witho
     try expectEqualStrings("k", agent_h.lastWritten(&lbuf));
 
     // S3: spawn/focus VM via guest shortcut, open menu from VM, Esc -> back to VM:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
     try expectEqual(terminal.manager.Focus.vm, mgr.currentFocus());
-    _ = try r.feedHostBytes("\x1bh");
+    _ = try r.feedHostBytes("\x1bm");
     try expectEqual(focus.Focus.menu, r.currentFocus());
     try expectEqual(focus.PtyTarget.vm, r.returnTarget());
     _ = try r.handleKey(charByteKey(vaxis.Key.escape));
@@ -2539,9 +2822,9 @@ test "TUI-NAV-001.S2 S3 integration: Esc from menu returns to previous PTY witho
     try expectEqual(@as(usize, 1), agent_h.writeCount());
 
     // Also host shortcut in MENU closes back to VM:
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
     try expectEqual(terminal.manager.Focus.vm, mgr.currentFocus());
 }
@@ -2580,8 +2863,8 @@ test "TUI-NAV-001.S4 integration: approval event while typing keeps AGENT focus 
 }
 
 test "VM exit in background during MENU and DIALOG updates return target to AGENT (Manager.tick)" {
-    // @test(TUI-NAV-002.I5#dbb5f450)
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-002.I5#9bac963a)
+    // @test(TUI-NAV-001.I3#d6169625)
     const allocator = std.testing.allocator;
     var spawner = FakeManagerSpawner{};
     var mgr: Manager = undefined;
@@ -2594,9 +2877,9 @@ test "VM exit in background during MENU and DIALOG updates return target to AGEN
     defer r.deinit();
 
     // Open VM, then MENU from VM:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
     try expectEqual(focus.PtyTarget.vm, r.returnTarget());
 
@@ -2613,9 +2896,9 @@ test "VM exit in background during MENU and DIALOG updates return target to AGEN
     try expectEqual(terminal.manager.Focus.agent, mgr.currentFocus());
 
     // Now in DIALOG (sub-form) opened from a second VM: VM exit keeps sub-form, updates return target:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     _ = try r.handleKey(charByteKey('s'));
     try r.enterSubForm();
     try expectEqual(focus.DialogLayer.sub_form, r.focus.dialog.?.layer);
@@ -2638,8 +2921,8 @@ test "VM exit in background during MENU and DIALOG updates return target to AGEN
 }
 
 test "TUI-NAV-002.S1 integration: Ctrl+C Esc Alt+X go verbatim to agent PTY master fd" {
-    // @integration(TUI-NAV-002.S1#ed15be18)
-    // @test(TUI-NAV-002.I3#2a6a8246)
+    // @integration(TUI-NAV-002.S1#c34096e3)
+    // @test(TUI-NAV-002.I3#e3286364)
     const allocator = std.testing.allocator;
     var spawner = FakeManagerSpawner{};
     var mgr: Manager = undefined;
@@ -2652,9 +2935,9 @@ test "TUI-NAV-002.S1 integration: Ctrl+C Esc Alt+X go verbatim to agent PTY mast
     defer r.deinit();
 
     // Spawn VM handle so VM exists, then return to AGENT so we can prove VM gets zero bytes:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.agent, r.currentFocus());
 
     const agent_h = spawner.agent_handles[0].?;
@@ -2676,7 +2959,7 @@ test "TUI-NAV-002.S1 integration: Ctrl+C Esc Alt+X go verbatim to agent PTY mast
     try expectEqual(vm_wc, vm_h.writeCount()); // zero bytes to VM
 
     // Host shortcut Alt+H intercepted (zero PTY bytes) -> MENU:
-    try expectEqual(Outcome.host_menu_opened, try r.handleKey(altChar('h')));
+    try expectEqual(Outcome.host_menu_opened, try r.handleKey(altChar('m')));
     try expectEqual(agent_wc + 3, agent_h.writeCount());
     try expectEqual(focus.Focus.menu, r.currentFocus());
 }
@@ -2695,15 +2978,15 @@ test "TUI-NAV-002.S2 S3 integration: paste routing with both PTYs alive in Manag
     var r = try Router.initForManager(allocator, &mgr, cfg, fo.sink());
     defer r.deinit();
 
-    _ = try r.handleKey(altChar('g')); // VM exists & focused
-    _ = try r.handleKey(altChar('g')); // back to AGENT, VM still alive
+    _ = try r.handleKey(altChar('i')); // VM exists & focused
+    _ = try r.handleKey(altChar('i')); // back to AGENT, VM still alive
     const agent_h = spawner.agent_handles[0].?;
     const vm_h = spawner.vm_handles[0].?;
     const aw = agent_h.writeCount();
     const vw = vm_h.writeCount();
 
     // S3: bracketed paste in MENU -> discarded, both PTYs untouched:
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     const sum_menu = try r.feedHostBytes("\x1b[200~pasted-while-menu-open\x1b[201~");
     try expect(sum_menu.events_handled >= 1);
     try expectEqual(focus.Focus.menu, r.currentFocus());
@@ -2752,7 +3035,7 @@ test "TUI-IN-001 integration: host-terminal-input end-to-end mouse, paste, scrol
     try expectEqual(wc0 + 1, agent_h.writeCount());
 
     // Mouse in MENU goes only to overlay:
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     const wc_menu = agent_h.writeCount();
     _ = try r.feedHostBytes("\x1b[<0;10;5M");
     try expectEqual(wc_menu, agent_h.writeCount());
@@ -2761,7 +3044,7 @@ test "TUI-IN-001 integration: host-terminal-input end-to-end mouse, paste, scrol
 
     // Kitty CSI u encoding of Alt+H: CSI 104;3u (modifier param 3 = alt):
     _ = try r.handleKey(charByteKey(vaxis.Key.escape)); // close menu -> AGENT
-    _ = try r.feedHostBytes("\x1b[104;3u"); // Alt+H via Kitty CSI u
+    _ = try r.feedHostBytes("\x1b[109;3u"); // Alt+H via Kitty CSI u
     try expectEqual(focus.Focus.menu, r.currentFocus());
 
     // Local scrollback with real Manager VT: disable mouse mode, push scrollback lines, Shift+PageUp scrolls locally with zero PTY write:
@@ -2825,7 +3108,7 @@ test "TUI-IN-001 integration: real /bin/cat PTY passthrough end-to-end" {
     try expect(std.mem.indexOf(u8, mgr.agentScreen(&screen_buf), msg) != null);
 
     // While in MENU, keys must NOT reach /bin/cat:
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     _ = try r.handleKey(charByteKey('x'));
     _ = try r.handleKey(charByteKey(vaxis.Key.escape));
     sleepMs(30);
@@ -2928,17 +3211,28 @@ test "TUI-NAV-002.E1 integration: real kernel EPIPE write stops fd writes and de
             self.mgr.guestShortcut() catch return error.SpawnFailed;
         }
 
+        fn toggleSplit(ctx: ?*anyopaque) PortError!void {
+            const self = from(ctx);
+            self.mgr.toggleSplitVm() catch return error.SpawnFailed;
+        }
+
+        fn splitVisible(ctx: ?*anyopaque) bool {
+            return from(ctx).mgr.isSplitVisible();
+        }
+
         fn syncFocus(ctx: ?*anyopaque, view: FocusStateView) PortError!void {
             const self = from(ctx);
             self.mgr.focus = switch (view.mode) {
                 .agent => .agent,
                 .vm => .vm,
+                .split => .split,
                 .menu => .menu,
                 .dialog => .dialog,
             };
             self.mgr.overlay_return = switch (view.return_target) {
                 .agent => .agent,
                 .vm => .vm,
+                .split => .split,
             };
         }
 
@@ -2962,6 +3256,8 @@ test "TUI-NAV-002.E1 integration: real kernel EPIPE write stops fd writes and de
             .mouse = mouse,
             .scrollShortcut = scrollShortcut,
             .toggleGuest = toggleGuest,
+            .toggleSplit = toggleSplit,
+            .splitVisible = splitVisible,
             .syncFocus = syncFocus,
             .pollLifecycle = pollLifecycle,
             .hasVm = hasVm,
@@ -2983,7 +3279,7 @@ test "TUI-NAV-002.E1 integration: real kernel EPIPE write stops fd writes and de
     defer r.deinit();
 
     // Switch to VM so VM is active target:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
     const vm_h = spawner.vm_handles[0].?;
 
@@ -3019,9 +3315,9 @@ test "TUI-NAV-002.E1 integration: real kernel EPIPE write stops fd writes and de
 // ============================================================================
 
 test "TUI-NAV-002.I1 I2 I3 property: random key/modifier routing never crosses PTY or leaks shortcuts" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
-    // @test(TUI-NAV-002.I2#19f791c7)
-    // @test(TUI-NAV-002.I3#2a6a8246)
+    // @test(TUI-NAV-002.I1#032452be)
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-002.I3#e3286364)
     const testutil = @import("testutil");
     const Runner = struct {
         fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
@@ -3042,10 +3338,10 @@ test "TUI-NAV-002.I1 I2 I3 property: random key/modifier routing never crosses P
                 }
                 const in_vm = rng.uintLessThan(u8, 2) == 1;
                 if (in_vm and r.currentFocus() != .vm) {
-                    _ = try r.handleKey(altChar('g'));
+                    _ = try r.handleKey(altChar('i'));
                     try expectEqual(focus.Focus.vm, r.currentFocus());
                 } else if (!in_vm and r.currentFocus() == .vm) {
-                    _ = try r.handleKey(altChar('g'));
+                    _ = try r.handleKey(altChar('i'));
                     try expectEqual(focus.Focus.agent, r.currentFocus());
                 }
 
@@ -3058,8 +3354,8 @@ test "TUI-NAV-002.I1 I2 I3 property: random key/modifier routing never crosses P
                 var k: vaxis.Key = .{ .codepoint = 'a' };
                 const kind_choice = rng.uintLessThan(u8, 8);
                 switch (kind_choice) {
-                    0 => k = altChar('h'),
-                    1 => k = altChar('g'),
+                    0 => k = altChar('m'),
+                    1 => k = altChar('i'),
                     2 => k = .{ .codepoint = vaxis.Key.page_up, .mods = .{ .shift = true } },
                     3 => k = .{ .codepoint = 'c', .mods = .{ .ctrl = true } },
                     4 => k = altChar('x'),
@@ -3122,8 +3418,8 @@ test "TUI-NAV-002.I1 I2 I3 property: random key/modifier routing never crosses P
 }
 
 test "TUI-NAV-002.I4 I5 S2 S3 property: adversarial paste/key/mouse streams never reach PTY in overlays" {
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
     // @test(TUI-NAV-002.S2#bce8b03b)
     // @test(TUI-NAV-002.S3#91daac4e)
     const testutil = @import("testutil");
@@ -3141,11 +3437,11 @@ test "TUI-NAV-002.I4 I5 S2 S3 property: adversarial paste/key/mouse streams neve
             defer allocator.free(sample);
 
             // MENU: paste and mouse and shortcuts never touch PTYs and paste is discarded:
-            _ = try r.handleKey(altChar('h'));
+            _ = try r.handleKey(altChar('m'));
             try expectEqual(focus.Focus.menu, r.currentFocus());
             for (0..4) |_| {
                 _ = try r.handlePaste(sample);
-                _ = try r.handleKey(altChar('g'));
+                _ = try r.handleKey(altChar('i'));
                 _ = try r.handleKey(.{ .codepoint = 'c', .mods = .{ .ctrl = true } });
                 _ = try r.handleMouse(.{
                     .col = rng.uintLessThan(u16, 200),
@@ -3185,8 +3481,8 @@ test "TUI-NAV-002.I4 I5 S2 S3 property: adversarial paste/key/mouse streams neve
             // Shortcuts in DIALOG never switch PTY, open menu, or inject text into dialog:
             const keys_before = fo.key_calls;
             const toggles_before = ft.toggle_calls;
-            _ = try r.handleKey(altChar('h'));
-            _ = try r.handleKey(altChar('g'));
+            _ = try r.handleKey(altChar('m'));
+            _ = try r.handleKey(altChar('i'));
             try expectEqual(focus.Focus.dialog, r.currentFocus());
             try expectEqual(keys_before, fo.key_calls);
             try expectEqual(toggles_before, ft.toggle_calls);
@@ -3212,20 +3508,20 @@ test "TUI-NAV-001.I4 SEC-AUT-001 property: background event bursts never mutate 
             const setup = rng.uintLessThan(u8, 6);
             switch (setup) {
                 0 => {},
-                1 => _ = try r.handleKey(altChar('g')),
-                2 => _ = try r.handleKey(altChar('h')),
+                1 => _ = try r.handleKey(altChar('i')),
+                2 => _ = try r.handleKey(altChar('m')),
                 3 => {
-                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(altChar('m'));
                     _ = try r.handleKey(charByteKey('s'));
                     try r.enterSubForm();
                 },
                 4 => {
-                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(altChar('m'));
                     _ = try r.handleKey(charByteKey('f'));
                     try r.beginRecreation(.host_user_key);
                 },
                 else => {
-                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(altChar('m'));
                     _ = try r.handleKey(charByteKey('f'));
                     try r.beginRecreation(.host_user_key);
                     try r.finishRecreation(.failed);
@@ -3278,7 +3574,7 @@ test "TUI-NAV-001.I4 SEC-AUT-001 property: background event bursts never mutate 
 // ============================================================================
 
 test "matchChord exhaustive modifiers and named key kinds" {
-    // @test(TUI-NAV-002.I2#19f791c7)
+    // @test(TUI-NAV-002.I2#cd081616)
     const ctrl_sp = Chord.parse("Ctrl+Space") catch unreachable;
     try expect(!matchChord(.{ .codepoint = ' ', .mods = .{ .ctrl = true, .shift = true } }, ctrl_sp));
     try expect(!matchChord(.{ .codepoint = ' ', .mods = .{ .ctrl = true, .alt = true } }, ctrl_sp));
@@ -3304,7 +3600,7 @@ test "matchChord exhaustive modifiers and named key kinds" {
 }
 
 test "local scrollback and plain-key modifiers edge cases kill negation mutants" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I1#032452be)
     // @test(TUI-NAV-001.E1#6f41801f)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
@@ -3330,24 +3626,25 @@ test "local scrollback and plain-key modifiers edge cases kill negation mutants"
     try expectEqual(Outcome.forwarded_key, try r.handleKey(.{ .codepoint = vaxis.Key.escape, .mods = .{ .alt = true } }));
     try expectEqualStrings("\x1b\x1b", ft.agent_buf[0..ft.agent_len]);
 
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = vaxis.Key.escape, .mods = .{ .alt = true } }));
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = vaxis.Key.escape, .mods = .{ .ctrl = true } }));
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = 'a', .mods = .{ .shift = true } }));
     try expectEqual(focus.Focus.menu, r.currentFocus());
 
-    // Multi-event chunk in feedHostBytes: `ab` reaches agent, Alt+H opens menu, trailing `c` stays in menu:
+    // Multi-event chunk in feedHostBytes: `ab` reaches agent, Alt+M opens menu, trailing `c` opens Settings:
     var r2 = try makeRouter(&ft, &fo);
     defer r2.deinit();
     ft.agent_len = 0;
-    _ = try r2.feedHostBytes("ab\x1bhc");
+    _ = try r2.feedHostBytes("ab\x1bmc");
     try expectEqualStrings("ab", ft.agent_buf[0..ft.agent_len]);
-    try expectEqual(focus.Focus.menu, r2.currentFocus());
+    try expectEqual(focus.Focus.dialog, r2.currentFocus());
+    try expectEqual(focus.DialogKind.settings, r2.focus.dialog.?.kind);
 }
 
 test "encodeKey additional branches and convertMouse bounds" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I1#032452be)
     var buf: [64]u8 = undefined;
     try expectEqualStrings("\x1b\r", try encodeKey(.{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } }, &buf));
     try expectEqualStrings("\x1b\t", try encodeKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .alt = true } }, &buf));
@@ -3387,8 +3684,8 @@ test "encodeKey additional branches and convertMouse bounds" {
 
 test "Router error propagation for non-EPIPE write errors, guest spawn rollback and pending cap" {
     // @test(TUI-NAV-002.E1#ed144acb)
-    // @test(TUI-NAV-002.I2#19f791c7)
-    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-002.I4#2a2a8183)
     // Non-EPIPE unexpected port write errors are surfaced via typed Error (never silently swallowed):
     {
         var ft = FakeTerminal{};
@@ -3412,7 +3709,7 @@ test "Router error propagation for non-EPIPE write errors, guest spawn rollback 
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
         ft.fail_toggle = true;
-        try expectError(error.GuestSpawnFailed, r.handleKey(altChar('g')));
+        try expectError(error.GuestSpawnFailed, r.handleKey(altChar('i')));
         try expectEqual(focus.Focus.agent, r.currentFocus());
         try expectEqual(focus.Focus.agent, ft.last_sync.mode);
         try expectEqual(@as(usize, 0), ft.agent_len);
@@ -3492,8 +3789,8 @@ test "handleBackgroundEvent counter arithmetic exact and saturating" {
 }
 
 test "integration: real Manager paste DEC 2004 wrapping and mouse wheel scrollback across AGENT and VM" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
-    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I1#032452be)
+    // @test(TUI-NAV-002.I4#2a2a8183)
     const allocator = std.testing.allocator;
     var spawner = FakeManagerSpawner{};
     var mgr: Manager = undefined;
@@ -3512,7 +3809,7 @@ test "integration: real Manager paste DEC 2004 wrapping and mouse wheel scrollba
     try expectEqualStrings("\x1b[200~agent paste\nline2\x1b[201~", agent_h.lastWritten(&abuf));
 
     // Switch to VM -> paste goes only to VM PTY with its own bracketed-paste encoding:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.vm, r.currentFocus());
     const vm_h = spawner.vm_handles[0].?;
     const ag_wc = agent_h.writeCount();
@@ -3523,7 +3820,7 @@ test "integration: real Manager paste DEC 2004 wrapping and mouse wheel scrollba
     try expectEqual(ag_wc, agent_h.writeCount());
 
     // Switch back to AGENT; VM exits in background while in AGENT -> stays AGENT:
-    _ = try r.handleKey(altChar('g'));
+    _ = try r.handleKey(altChar('i'));
     try expectEqual(focus.Focus.agent, r.currentFocus());
     vm_h.simulateExit(.{ .code = 0 });
     try r.pollTick();
@@ -3551,8 +3848,8 @@ test "integration: real Manager paste DEC 2004 wrapping and mouse wheel scrollba
 }
 
 test "encodeKey modified Tab Enter keypad Enter PUA functional keys and Shift+Esc" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-002.I1#032452be)
+    // @test(TUI-NAV-001.I3#d6169625)
     // @test(TUI-NAV-001.E1#6f41801f)
     var buf: [64]u8 = undefined;
 
@@ -3617,7 +3914,7 @@ test "encodeKey modified Tab Enter keypad Enter PUA functional keys and Shift+Es
     try expect(isPlainEscape(.{ .codepoint = vaxis.Key.escape }));
 
     // Shift+Esc in MENU must not dismiss menu:
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
     try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = vaxis.Key.escape, .mods = .{ .shift = true } }));
     try expectEqual(focus.Focus.menu, r.currentFocus());
@@ -3633,7 +3930,7 @@ test "encodeKey modified Tab Enter keypad Enter PUA functional keys and Shift+Es
 
     // Plain Esc in MENU still closes menu:
     _ = try r.handleKey(charByteKey(vaxis.Key.escape)); // close dialog
-    _ = try r.handleKey(altChar('h'));
+    _ = try r.handleKey(altChar('m'));
     try expectEqual(focus.Focus.menu, r.currentFocus());
     _ = try r.handleKey(.{ .codepoint = vaxis.Key.escape });
     try expectEqual(focus.Focus.agent, r.currentFocus());
@@ -3653,11 +3950,11 @@ fn makeAdversarialOversizedPayload(allocator: std.mem.Allocator) ![]u8 {
 }
 
 test "TUI-NAV-002 oversized bracketed pastes in MENU and Secrets DIALOG never leak bytes or break overlays" {
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
     // @test(TUI-NAV-002.S3#91daac4e)
     // @test(TUI-NAV-002.S2#bce8b03b)
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     const allocator = std.testing.allocator;
     const payload = try makeAdversarialOversizedPayload(allocator);
     defer allocator.free(payload);
@@ -3676,7 +3973,7 @@ test "TUI-NAV-002 oversized bracketed pastes in MENU and Secrets DIALOG never le
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         try expectEqual(focus.Focus.menu, r.currentFocus());
 
         const sum = try r.feedHostBytes(framed.items);
@@ -3705,7 +4002,7 @@ test "TUI-NAV-002 oversized bracketed pastes in MENU and Secrets DIALOG never le
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
 
         var stream: std.ArrayList(u8) = .empty;
         defer stream.deinit(allocator);
@@ -3752,7 +4049,7 @@ test "TUI-NAV-002 oversized bracketed pastes in MENU and Secrets DIALOG never le
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         _ = try r.handleKey(charByteKey('s'));
         try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
         if (with_subform) try r.enterSubForm();
@@ -3780,9 +4077,9 @@ test "TUI-NAV-002 oversized bracketed pastes in MENU and Secrets DIALOG never le
 }
 
 test "TUI-NAV-002 oversized OSC CSI DCS drain to real terminator and >64KiB valid streams preserve framing" {
-    // @test(TUI-NAV-002.I1#1eae3fe7)
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I1#032452be)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
     const allocator = std.testing.allocator;
 
     // Oversized unterminated OSC in MENU with bare ESC inside: never emits keystrokes, menu stays open:
@@ -3791,7 +4088,7 @@ test "TUI-NAV-002 oversized OSC CSI DCS drain to real terminator and >64KiB vali
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
 
         var osc: std.ArrayList(u8) = .empty;
         defer osc.deinit(allocator);
@@ -3956,7 +4253,7 @@ test "TUI-NAV-002 oversized OSC CSI DCS drain to real terminator and >64KiB vali
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         var sum_events: usize = 0;
         const chunks = [_][]const u8{ "\x1b[", "20", "0~" };
         for (chunks) |c| sum_events += (try r.feedHostBytes(c)).events_handled;
@@ -3994,8 +4291,8 @@ test "TUI-NAV-002 oversized OSC CSI DCS drain to real terminator and >64KiB vali
 }
 
 test "TUI-NAV-002 property: oversized adversarial paste chunks and near-miss markers never inject across 2000 runs" {
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
     const testutil = @import("testutil");
     const Runner = struct {
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
@@ -4014,9 +4311,9 @@ test "TUI-NAV-002 property: oversized adversarial paste chunks and near-miss mar
                 else => .agent,
             };
             switch (mode_choice) {
-                0 => _ = try r.handleKey(altChar('h')),
+                0 => _ = try r.handleKey(altChar('m')),
                 1 => {
-                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(altChar('m'));
                     _ = try r.handleKey(charByteKey('s'));
                     if (rng.uintLessThan(u8, 2) == 0) try r.enterSubForm();
                 },
@@ -4064,9 +4361,9 @@ test "TUI-NAV-002 property: oversized adversarial paste chunks and near-miss mar
 }
 
 test "TUI-NAV-002 paste limit exact boundary and normal OSC framing remain faithful" {
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I5#9bac963a)
     // @test(TUI-NAV-002.S2#bce8b03b)
-    // @test(TUI-NAV-002.I4#49e6ead4)
+    // @test(TUI-NAV-002.I4#2a2a8183)
     const allocator = std.testing.allocator;
 
     // Exactly parser_paste_limit bytes delivered whole (1 event, 1 paste delivery, no splitting);
@@ -4076,7 +4373,7 @@ test "TUI-NAV-002 paste limit exact boundary and normal OSC framing remain faith
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         _ = try r.handleKey(charByteKey('s'));
         try expectEqual(focus.Focus.dialog, r.currentFocus());
 
@@ -4136,13 +4433,13 @@ test "TUI-NAV-002 paste limit exact boundary and normal OSC framing remain faith
 }
 
 test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Left sequences" {
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
+    // @test(TUI-NAV-002.I1#032452be)
     // @test(TUI-NAV-002.S2#bce8b03b)
     // @test(TUI-NAV-002.S3#91daac4e)
-    // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I2#4309952b)
+    // @test(TUI-NAV-001.I1#8b86f976)
+    // @test(TUI-NAV-001.I2#45fa698d)
     const allocator = std.testing.allocator;
 
     // 1) 65535 bytes + "\x1b[200~SECRET_TOKEN\x1b[201~" in MENU (single feedHostBytes call):
@@ -4159,7 +4456,7 @@ test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Le
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         try expectEqual(focus.Focus.menu, r.currentFocus());
 
         _ = try r.feedHostBytes(stream.items);
@@ -4192,7 +4489,7 @@ test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Le
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         _ = try r.handleKey(charByteKey('s'));
         if (with_subform) try r.enterSubForm();
         const expected_layer = r.focus.dialog.?.layer;
@@ -4210,12 +4507,12 @@ test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Le
         try expect(r.pending.capacity <= max_paste_collect_bytes * 2);
     }
 
-    // 3) 65535 bytes + "\x1bh" in AGENT: menu opens and 'h' (or split Esc) is NOT leaked to PTY:
+    // 3) 65535 bytes + "\x1bm" in AGENT: menu opens and 'h' (or split Esc) is NOT leaked to PTY:
     {
         var stream: std.ArrayList(u8) = .empty;
         defer stream.deinit(allocator);
         try stream.appendNTimes(allocator, 'k', max_pending_bytes - 1);
-        try stream.appendSlice(allocator, "\x1bh");
+        try stream.appendSlice(allocator, "\x1bm");
         try expectEqual(@as(usize, 0x1b), stream.items[max_pending_bytes - 1]);
 
         var ft = FakeTerminal{};
@@ -4300,12 +4597,12 @@ test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Le
 }
 
 test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste or injects into overlays" {
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
+    // @test(TUI-NAV-002.I1#032452be)
     // @test(TUI-NAV-002.S2#bce8b03b)
     // @test(TUI-NAV-002.S3#91daac4e)
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     const allocator = std.testing.allocator;
     const payload = try makeAdversarialOversizedPayload(allocator);
     defer allocator.free(payload);
@@ -4329,11 +4626,11 @@ test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste 
 
             switch (mc) {
                 .menu => {
-                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(altChar('m'));
                     try expectEqual(focus.Focus.menu, r.currentFocus());
                 },
                 .dialog_root, .dialog_sub => {
-                    _ = try r.handleKey(altChar('h'));
+                    _ = try r.handleKey(altChar('m'));
                     _ = try r.handleKey(charByteKey('s'));
                     if (mc == .dialog_sub) try r.enterSubForm();
                     try expectEqual(focus.Focus.dialog, r.currentFocus());
@@ -4386,7 +4683,7 @@ test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste 
                 .menu => {
                     try expectEqual(focus.Focus.menu, r.currentFocus());
                     // Subsequent Alt+H closes menu cleanly (not wedged); typing then reaches PTY:
-                    _ = try r.feedHostBytes("\x1bh");
+                    _ = try r.feedHostBytes("\x1bm");
                     try expectEqual(focus.Focus.agent, r.currentFocus());
                     _ = try r.feedHostBytes("a");
                     try expectEqualStrings("a", ft.agent_buf[0..ft.agent_len]);
@@ -4400,7 +4697,7 @@ test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste 
                     _ = try r.feedHostBytes("a");
                     try expectEqual(@as(usize, 1), fo.key_calls);
                     try expectEqual(@as(u21, 'a'), fo.last_key_code);
-                    _ = try r.feedHostBytes("\x1bh");
+                    _ = try r.feedHostBytes("\x1bm");
                     try expectEqual(@as(usize, 1), fo.key_calls);
                     try expectEqual(focus.Focus.dialog, r.currentFocus());
                     try expectEqual(expected_layer.?, r.focus.dialog.?.layer);
@@ -4419,7 +4716,7 @@ test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste 
                     try expectEqualStrings("ok", ft.agent_buf[0..ft.agent_len]);
                     try expectEqual(@as(usize, 2), ft.agent_write_calls);
                     try expectEqual(@as(usize, 0), ft.paste_calls);
-                    _ = try r.feedHostBytes("\x1bh");
+                    _ = try r.feedHostBytes("\x1bm");
                     try expectEqual(focus.Focus.menu, r.currentFocus());
                     try expect(r.parser.paste == null);
                 },
@@ -4429,9 +4726,9 @@ test "TUI-NAV-002 double-ESC bracketed paste never activates vaxis parser.paste 
 }
 
 test "TUI-NAV-002 double-ESC nested paste start followed by ok parses cleanly and never wedges" {
-    // @test(TUI-NAV-002.I4#49e6ead4)
-    // @test(TUI-NAV-002.I5#dbb5f450)
-    // @test(TUI-NAV-002.I1#1eae3fe7)
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-NAV-002.I5#9bac963a)
+    // @test(TUI-NAV-002.I1#032452be)
     const adversarial = "\x1b\x1b[200~\x1b[200~nested\x1b[201~";
     const expected_inner_payload = "\x1b[200~nested";
 
@@ -4480,7 +4777,7 @@ test "TUI-NAV-002 double-ESC nested paste start followed by ok parses cleanly an
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
         _ = try r.handleKey(charByteKey('s'));
 
         _ = try r.feedHostBytes(adversarial ++ "ok");
@@ -4500,7 +4797,7 @@ test "TUI-NAV-002 double-ESC nested paste start followed by ok parses cleanly an
         var fo = FakeOverlay{};
         var r = try makeRouter(&ft, &fo);
         defer r.deinit();
-        _ = try r.handleKey(altChar('h'));
+        _ = try r.handleKey(altChar('m'));
 
         _ = try r.feedHostBytes(adversarial ++ "ox");
         try expect(r.parser.paste == null);
@@ -4515,4 +4812,271 @@ test "TUI-NAV-002 double-ESC nested paste start followed by ok parses cleanly an
         try expectEqual(focus.DialogKind.secrets, r.focus.dialog.?.kind);
         try expect(r.parser.paste == null);
     }
+}
+
+test "TUI-NAV-002 arrow chord matching and Router live settings update validation" {
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-002.I3#e3286364)
+    // @test(TUI-NAV-002.I1#032452be)
+    const chords = [_]struct { text: []const u8, cp: u21, mods: vaxis.Key.Modifiers }{
+        .{ .text = "Alt+Up", .cp = vaxis.Key.up, .mods = .{ .alt = true } },
+        .{ .text = "Alt+Down", .cp = vaxis.Key.down, .mods = .{ .alt = true } },
+        .{ .text = "Alt+Left", .cp = vaxis.Key.left, .mods = .{ .alt = true } },
+        .{ .text = "Alt+Right", .cp = vaxis.Key.right, .mods = .{ .alt = true } },
+        .{ .text = "Ctrl+Left", .cp = vaxis.Key.left, .mods = .{ .ctrl = true } },
+        .{ .text = "Shift+Right", .cp = vaxis.Key.right, .mods = .{ .shift = true } },
+    };
+    for (chords) |case| {
+        const chord = try Chord.parse(case.text);
+        try expect(matchChord(.{ .codepoint = case.cp, .mods = case.mods }, chord));
+        try expect(!matchChord(.{ .codepoint = case.cp, .mods = .{} }, chord));
+    }
+    const alt_up = try Chord.parse("Alt+Up");
+    try expect(!matchChord(.{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true, .ctrl = true } }, alt_up));
+    try expect(!matchChord(.{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } }, alt_up));
+
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+    const defaults = r.shortcuts();
+    try expect(defaults.host_shortcut.eql(try Chord.parse("Alt+M")));
+    try expect(defaults.guest_shortcut.eql(try Chord.parse("Alt+I")));
+    try expect(defaults.split_shortcut.eql(try Chord.parse("Alt+H")));
+    try expect(defaults.focus_up_shortcut.eql(try Chord.parse("Alt+Up")));
+    try expect(defaults.focus_down_shortcut.eql(try Chord.parse("Alt+Down")));
+    try expect(defaults.focus_left_shortcut.eql(try Chord.parse("Alt+Left")));
+    try expect(defaults.focus_right_shortcut.eql(try Chord.parse("Alt+Right")));
+    try expectEqual(config.SplitPosition.bottom, r.splitPosition());
+
+    var updated = defaults;
+    updated.host_shortcut = try Chord.parse("Alt+Z");
+    updated.guest_shortcut = try Chord.parse("Alt+J");
+    updated.split_shortcut = try Chord.parse("Alt+K");
+    updated.focus_up_shortcut = try Chord.parse("Alt+W");
+    updated.focus_down_shortcut = try Chord.parse("Alt+S");
+    updated.focus_left_shortcut = try Chord.parse("Alt+A");
+    updated.focus_right_shortcut = try Chord.parse("Alt+D");
+    try r.updateSettings(updated, .right);
+    try expect(r.shortcuts().host_shortcut.eql(updated.host_shortcut));
+    try expectEqual(config.SplitPosition.right, r.splitPosition());
+    try expectEqual(config.SplitPosition.right, r.focus.split_position);
+
+    // New host shortcut opens the menu; the old default chord now passes to the PTY.
+    try expectEqual(Outcome.host_menu_opened, try r.handleKey(altChar('z')));
+    try expectEqual(Outcome.host_menu_closed, try r.handleKey(altChar('z')));
+    _ = try r.handleKey(altChar('m'));
+    try expectEqualStrings("\x1bm", ft.agent_buf[0..ft.agent_len]);
+
+    // Duplicate bindings are rejected without mutating live settings.
+    const before_dup = r.shortcuts();
+    var dup = before_dup;
+    dup.focus_left_shortcut = dup.focus_right_shortcut;
+    try expectError(error.DuplicateShortcut, r.updateSettings(dup, .top));
+    try expect(r.shortcuts().host_shortcut.eql(before_dup.host_shortcut));
+    try expectEqual(config.SplitPosition.right, r.splitPosition());
+}
+
+test "TUI-NAV-002 split shortcut, directional focus edges, zero PTY passthrough" {
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-002.I3#e3286364)
+    // @test(TUI-NAV-002.S4#7413b8ac)
+    // @test(TUI-NAV-002.I1#032452be)
+    const allocator = std.testing.allocator;
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+
+    // Default Alt+H opens the lazy split console, focuses SPLIT, forwards zero bytes.
+    try expectEqual(Outcome.split_opened, try r.handleKey(altChar('h')));
+    try expectEqual(focus.Focus.split, r.currentFocus());
+    try expectEqual(@as(usize, 1), ft.toggle_split_calls);
+    try expect(ft.split_present);
+    try expectEqual(FocusStateView{ .mode = .split, .return_target = .agent }, ft.last_sync);
+    try expectEqual(@as(usize, 0), ft.agent_write_attempts);
+
+    // Input in SPLIT goes to the split PTY only.
+    try expectEqual(Outcome.forwarded_key, try r.handleKey(charByteKey('s')));
+    try expectEqualStrings("s", ft.split_buf[0..ft.split_len]);
+    try expectEqual(@as(usize, 0), ft.agent_len);
+    ft.split_len = 0;
+    ft.split_write_attempts = 0;
+
+    // SPLIT focus mouse: interior events forward to PTY, host hitboxes open approvals (return to SPLIT).
+    fo.host_hit = false;
+    try expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{
+        .col = 10,
+        .row = 5,
+        .button = .left,
+        .action = .press,
+        .mods = .{},
+    }));
+    try expectEqual(@as(usize, 1), ft.mouse_calls);
+    fo.host_hit = true;
+    try expectEqual(Outcome.dialog_opened, try r.handleMouse(.{
+        .col = 100,
+        .row = 23,
+        .button = .left,
+        .action = .press,
+        .mods = .{},
+    }));
+    try expectEqual(focus.Focus.dialog, r.currentFocus());
+    try expectEqual(focus.PtyTarget.split, r.returnTarget());
+    try expectEqual(Outcome.dialog_closed, try r.handleKey(charByteKey(vaxis.Key.escape)));
+    try expectEqual(focus.Focus.split, r.currentFocus());
+    fo.host_hit = false;
+
+    // Bottom split: Alt+Down -> SPLIT, Alt+Up -> AGENT, orthogonal directions consumed.
+    try expectEqual(Outcome.focus_switched_agent, try r.handleKey(.{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } }));
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expectEqual(Outcome.focus_switched_split, try r.handleKey(.{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } }));
+    try expectEqual(focus.Focus.split, r.currentFocus());
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = vaxis.Key.left, .mods = .{ .alt = true } }));
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = vaxis.Key.right, .mods = .{ .alt = true } }));
+    try expectEqual(focus.Focus.split, r.currentFocus());
+    try expectEqual(@as(usize, 0), ft.agent_write_attempts);
+    try expectEqual(@as(usize, 0), ft.split_write_attempts);
+
+    // S4 sequence: split bottom focused, Alt+Down then Alt+Up with zero bytes forwarded.
+    // Already on SPLIT; verify two-step toggle from AGENT back to SPLIT and AGENT.
+    try expectEqual(Outcome.focus_switched_agent, try r.handleKey(.{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } }));
+    try expectEqual(Outcome.focus_switched_split, try r.handleKey(.{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } }));
+    try expectEqual(Outcome.focus_switched_agent, try r.handleKey(.{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } }));
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+
+    // Docked split hides again on Alt+H and returns focus to AGENT.
+    try expectEqual(Outcome.split_closed, try r.handleKey(altChar('h')));
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expect(!ft.split_present);
+    try expectEqual(@as(usize, 2), ft.toggle_split_calls);
+
+    // With split hidden, directional shortcuts are ordinary PTY input.
+    try expectEqual(Outcome.forwarded_key, try r.handleKey(.{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } }));
+    try expectEqualStrings("\x1b[1;3B", ft.agent_buf[0..ft.agent_len]);
+    try expectEqual(@as(usize, 0), ft.split_write_attempts);
+
+    // Every split edge routes toward/away and consumes orthogonal directions.
+    const edges = [_]struct {
+        pos: config.SplitPosition,
+        toward: u21,
+        away: u21,
+        ortho: [2]u21,
+    }{
+        .{ .pos = .bottom, .toward = vaxis.Key.down, .away = vaxis.Key.up, .ortho = .{ vaxis.Key.left, vaxis.Key.right } },
+        .{ .pos = .top, .toward = vaxis.Key.up, .away = vaxis.Key.down, .ortho = .{ vaxis.Key.left, vaxis.Key.right } },
+        .{ .pos = .left, .toward = vaxis.Key.left, .away = vaxis.Key.right, .ortho = .{ vaxis.Key.up, vaxis.Key.down } },
+        .{ .pos = .right, .toward = vaxis.Key.right, .away = vaxis.Key.left, .ortho = .{ vaxis.Key.up, vaxis.Key.down } },
+    };
+    for (edges) |edge| {
+        var eft = FakeTerminal{ .split_present = true };
+        var efo = FakeOverlay{};
+        var er = try Router.init(allocator, .{
+            .split_position = edge.pos,
+            .terminal = eft.termPort(),
+            .overlay = efo.sink(),
+        });
+        defer er.deinit();
+        try expectEqual(Outcome.focus_switched_split, try er.handleKey(.{ .codepoint = edge.toward, .mods = .{ .alt = true } }));
+        try expectEqual(focus.Focus.split, er.currentFocus());
+        try expectEqual(Outcome.focus_switched_agent, try er.handleKey(.{ .codepoint = edge.away, .mods = .{ .alt = true } }));
+        try expectEqual(focus.Focus.agent, er.currentFocus());
+        for (edge.ortho) |cp| {
+            try expectEqual(Outcome.overlay_key_ignored, try er.handleKey(.{ .codepoint = cp, .mods = .{ .alt = true } }));
+            try expectEqual(focus.Focus.agent, er.currentFocus());
+        }
+        try expectEqual(@as(usize, 0), eft.totalPtyWriteAttempts());
+    }
+
+    // Split spawn failure restores focus and maps to explicit error.
+    var fail_t = FakeTerminal{ .fail_toggle_split = true };
+    var fail_o = FakeOverlay{};
+    var fail_r = try makeRouter(&fail_t, &fail_o);
+    defer fail_r.deinit();
+    try expectError(error.SplitSpawnFailed, fail_r.handleKey(altChar('h')));
+    try expectEqual(focus.Focus.agent, fail_r.currentFocus());
+}
+
+test "TUI-NAV-002 Settings recording passes configured chords to the dialog instead of navigating" {
+    // @test(TUI-NAV-002.I5#9bac963a)
+    // @test(TUI-NAV-002.I3#e3286364)
+    // @test(TUI-NAV-001.I2#45fa698d)
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+
+    try r.openDialogForHost(.settings);
+    try expectEqual(focus.Focus.dialog, r.currentFocus());
+    const sync_before_recording = ft.sync_calls;
+    fo.dialog_layer_kind = .settings;
+    fo.dialog_layer = .sub_form;
+
+    // Host shortcut during recording reaches dialogKey, never opens menu or PTY.
+    try expectEqual(Outcome.dialog_key_consumed, try r.handleKey(altChar('m')));
+    try expectEqual(@as(usize, 1), fo.key_calls);
+    try expectEqual(@as(u21, 'm'), fo.last_key_code);
+    try expectEqual(focus.Focus.dialog, r.currentFocus());
+
+    // Split shortcut during recording reaches dialogKey, never toggles split.
+    try expectEqual(Outcome.dialog_key_consumed, try r.handleKey(altChar('h')));
+    try expectEqual(@as(usize, 2), fo.key_calls);
+    try expectEqual(@as(usize, 0), ft.toggle_split_calls);
+
+    // Directional shortcut during recording reaches dialogKey, never switches focus.
+    try expectEqual(Outcome.dialog_key_consumed, try r.handleKey(.{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } }));
+    try expectEqual(@as(usize, 3), fo.key_calls);
+    try expectEqual(@as(u21, vaxis.Key.down), fo.last_key_code);
+    try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+    try expectEqual(sync_before_recording, ft.sync_calls);
+
+    // Escape while recording also reaches the dialog to cancel recording.
+    try expectEqual(Outcome.dialog_key_consumed, try r.handleKey(charByteKey(vaxis.Key.escape)));
+    try expectEqual(@as(usize, 4), fo.key_calls);
+    try expectEqual(focus.Focus.dialog, r.currentFocus());
+
+    // At root layer, configured navigation shortcuts are consumed without reaching PTY/dialog text.
+    fo.dialog_layer = .root;
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(.{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } }));
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('m')));
+    try expectEqual(Outcome.overlay_key_ignored, try r.handleKey(altChar('h')));
+    try expectEqual(@as(usize, 4), fo.key_calls);
+    try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+    try expectEqual(@as(usize, 0), ft.toggle_split_calls);
+
+    // Esc at root closes DIALOG and returns focus to AGENT without PTY bytes.
+    try expectEqual(Outcome.dialog_closed, try r.handleKey(charByteKey(vaxis.Key.escape)));
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+}
+
+test "TUI-NAV-002 split shell lifecycle retargets overlays and returns focus to AGENT" {
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-001.I3#d6169625)
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+
+    // Exit of active split returns focus to AGENT.
+    try expectEqual(Outcome.split_opened, try r.handleKey(altChar('h')));
+    try expectEqual(focus.Focus.split, r.currentFocus());
+    ft.script[0] = .{ .kind = .split_vm_exited, .exit_code = 0 };
+    ft.script_len = 1;
+    try r.pollTick();
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expect(!ft.split_present);
+    try expectEqual(focus.Focus.agent, ft.last_sync.mode);
+
+    // Exit of split while MENU is open preserves MENU and retargets return target to AGENT.
+    try expectEqual(Outcome.split_opened, try r.handleKey(altChar('h')));
+    try expectEqual(Outcome.host_menu_opened, try r.handleKey(altChar('m')));
+    try expectEqual(focus.PtyTarget.split, r.returnTarget());
+    ft.script[1] = .{ .kind = .split_vm_failed, .exit_code = 125 };
+    ft.script_len = 2;
+    try r.pollTick();
+    try expectEqual(focus.Focus.menu, r.currentFocus());
+    try expectEqual(focus.PtyTarget.agent, r.returnTarget());
+    try expectEqual(Outcome.host_menu_closed, try r.handleKey(charByteKey(vaxis.Key.escape)));
+    try expectEqual(focus.Focus.agent, r.currentFocus());
 }

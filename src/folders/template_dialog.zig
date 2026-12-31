@@ -399,7 +399,7 @@ pub const Dialog = struct {
 
     /// Renders the two-pane startup dialog into `win` using sanitized display width.
     /// @implements(FLD-TPL-001.E2#319b78e3)
-    /// @implements(TUI-NAV-001.I7#458bca78)
+    /// @implements(TUI-NAV-001.I7#ac3ac8ac)
     pub fn renderIntoWindow(self: *Dialog, win: vaxis.Window) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.render_arena.reset(.retain_capacity);
@@ -1671,7 +1671,7 @@ test "FLD-TPL-001.E1 startup template header failure exits non-zero without fall
 }
 
 test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog PageUp/PageDown moves by page, parses CSI 5~/6~, and enforces host authz" {
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1725,7 +1725,7 @@ test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog PageUp/PageDown move
 
 test "FLD-TPL-001.I3 TUI-NAV-001.I7 KeyParser parses PageUp/PageDown CSI first parameter and rejects F-keys" {
     // @test(FLD-TPL-001.I3#a7990dc2)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     const Case = struct { bytes: []const u8, expected: ?Key };
     const cases = [_]Case{
@@ -1754,7 +1754,7 @@ test "FLD-TPL-001.I3 TUI-NAV-001.I7 KeyParser parses PageUp/PageDown CSI first p
 
 test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog rendered window advances on PageUp/PageDown" {
     // @test(FLD-TPL-001.I3#a7990dc2)
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1886,7 +1886,7 @@ test "FLD-TPL-001.E2 Startup template dialog renders active light theme surfaces
 }
 
 test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog page keys and renderer pass checkAllAllocationFailures" {
-    // @test(TUI-NAV-001.I7#458bca78)
+    // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -81,6 +81,7 @@ pub const StatusBarState = struct {
     unread_count: u32 = 0,
     host_shortcut: config.shortcut.Chord = config.config.default_host_shortcut,
     guest_shortcut: config.shortcut.Chord = config.config.default_guest_shortcut,
+    split_shortcut: config.shortcut.Chord = config.config.default_split_shortcut,
     vm_stats: ?VmStats = null,
 };
 
@@ -248,6 +249,7 @@ fn badgeLabel(mode: focus.Focus) []const u8 {
     return switch (mode) {
         .agent => "AGENT",
         .vm => "VM",
+        .split => "SPLIT",
         .menu => "MENU",
         .dialog => "DIALOG",
     };
@@ -258,6 +260,7 @@ fn badgeStyle(mode: focus.Focus) BadgeStyle {
     return switch (mode) {
         .agent => .{ .fg = theme.agent_badge_fg, .bg = theme.agent_badge_bg },
         .vm => .{ .fg = theme.vm_badge_fg, .bg = theme.vm_badge_bg },
+        .split => .{ .fg = theme.split_badge_fg, .bg = theme.split_badge_bg },
         .menu => .{ .fg = theme.menu_badge_fg, .bg = theme.menu_badge_bg },
         .dialog => .{ .fg = theme.dialog_badge_fg, .bg = theme.dialog_badge_bg },
     };
@@ -495,10 +498,12 @@ fn renderStandard(
     var rc: usize = 0;
     var apr_idx: usize = 0;
     var unread_idx: usize = 0;
+    // Reserve enough room for the focus badge and sandbox/agent labels before
+    // deciding whether lower-priority hints/metrics fit (layout-and-tokens §3).
+    const min_left: usize = 22;
 
     if (stats_seg) |stat| {
         // Drop hints before VM metrics; keep metrics only when sandbox/counters still fit.
-        const min_left: usize = 22;
         var probe: [4]Seg = undefined;
         var pc: usize = 0;
         if (state.offline) {
@@ -548,7 +553,9 @@ fn renderStandard(
         right_buf[rc] = unread_seg;
         rc += 1;
         right_buf[rc] = hints_seg;
-        rc += 1;
+        const include_hints = width >= min_standard_width and
+            segsWidth(right_buf[0 .. rc + 1]) + min_left <= width;
+        if (include_hints) rc += 1;
     }
     const right_segs = right_buf[0..rc];
     const right_width = segsWidth(right_segs);
@@ -680,13 +687,17 @@ fn fillRow(
     const guest_canon = state.guest_shortcut.canonical(&guest_buf);
     const guest_clean = security.display.sanitizeUiText(outer_allocator, guest_canon) catch return error.OutOfMemory;
     defer outer_allocator.free(guest_clean);
+    var split_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
+    const split_canon = state.split_shortcut.canonical(&split_buf);
+    const split_clean = security.display.sanitizeUiText(outer_allocator, split_canon) catch return error.OutOfMemory;
+    defer outer_allocator.free(split_clean);
 
-    // Exact "host menu · guest <target>" layout from layout-and-tokens.md §3.
-    var hint_buf: [192]u8 = undefined;
+    // Exact "host menu · guest <target> · split split" layout from layout-and-tokens.md §3.
+    var hint_buf: [256]u8 = undefined;
     const final_hints = std.fmt.bufPrint(
         &hint_buf,
-        "{s} menu{s}{s} {s}",
-        .{ host_clean, hint_separator, guest_clean, guestTargetLabel(state.focus) },
+        "{s} menu{s}{s} {s}{s}{s} split",
+        .{ host_clean, hint_separator, guest_clean, guestTargetLabel(state.focus), hint_separator, split_clean },
     ) catch "";
 
     var apr_buf: [64]u8 = undefined;
@@ -723,11 +734,11 @@ fn fillRow(
 }
 
 /// Render one sanitized, truecolor status bar row of exact width `width`.
-/// @implements(TUI-BAR-001#e555c415)
+/// @implements(TUI-BAR-001#b5874d76)
 /// @implements(TUI-BAR-001.I5#7c76be02)
 /// @implements(TUI-BAR-001.I1#58e6563a)
-/// @implements(TUI-BAR-001.I2#1d411c0a)
-/// @implements(TUI-BAR-001.I3#91f3e156)
+/// @implements(TUI-BAR-001.I2#7d6534ea)
+/// @implements(TUI-BAR-001.I3#e7d8a4f3)
 /// @implements(TUI-BAR-001.I4#42ff08dd)
 /// @implements(TUI-BAR-001.S1#68b98bfe)
 /// @implements(TUI-BAR-001.S2#ae4afd0f)
@@ -811,16 +822,17 @@ test "TUI-BAR-001.I1 status bar draws into bottom row H-1 of a vaxis window" {
 }
 
 test "TUI-BAR-001.I2 badges are explicit with distinct dedicated truecolor tokens" {
-    // @test(TUI-BAR-001.I2#1d411c0a)
+    // @test(TUI-BAR-001.I2#7d6534ea)
     const allocator = std.testing.allocator;
     const Case = struct { mode: focus.Focus, label: []const u8, fg: Rgb, bg: Rgb };
     const cases = [_]Case{
         .{ .mode = .agent, .label = "AGENT", .fg = tokens.agent_badge_fg, .bg = tokens.agent_badge_bg },
         .{ .mode = .vm, .label = "VM", .fg = tokens.vm_badge_fg, .bg = tokens.vm_badge_bg },
+        .{ .mode = .split, .label = "SPLIT", .fg = tokens.split_badge_fg, .bg = tokens.split_badge_bg },
         .{ .mode = .menu, .label = "MENU", .fg = tokens.menu_badge_fg, .bg = tokens.menu_badge_bg },
         .{ .mode = .dialog, .label = "DIALOG", .fg = tokens.dialog_badge_fg, .bg = tokens.dialog_badge_bg },
     };
-    var backgrounds: [4]Rgb = undefined;
+    var backgrounds: [5]Rgb = undefined;
     for (cases, 0..) |case, idx| {
         const state = StatusBarState{ .focus = case.mode, .sandbox_name = "claude-demo", .agent_name = "claude" };
         var row = try renderRow(allocator, &state, 80);
@@ -842,7 +854,7 @@ test "TUI-BAR-001.I2 badges are explicit with distinct dedicated truecolor token
 }
 
 test "TUI-BAR-001.I3 standard layout shows sanitized labels, template, counters, offline and dynamic shortcuts" {
-    // @test(TUI-BAR-001.I3#91f3e156)
+    // @test(TUI-BAR-001.I3#e7d8a4f3)
     const allocator = std.testing.allocator;
     var state = StatusBarState{
         .focus = .agent,
@@ -853,7 +865,7 @@ test "TUI-BAR-001.I3 standard layout shows sanitized labels, template, counters,
         .open_approvals = 2,
         .unread_count = 5,
     };
-    var row = try renderRow(allocator, &state, 100);
+    var row = try renderRow(allocator, &state, 140);
     defer row.deinit(allocator);
     var buf: [1024]u8 = undefined;
     const text = row.rowText(&buf);
@@ -865,19 +877,21 @@ test "TUI-BAR-001.I3 standard layout shows sanitized labels, template, counters,
     try expect(std.mem.indexOf(u8, text, "OFFLINE") != null);
     try expect(std.mem.indexOf(u8, text, "▲ 2 apr") != null);
     try expect(std.mem.indexOf(u8, text, "✕ 5 unread") != null);
-    try expect(std.mem.indexOf(u8, text, "Alt+H menu · Alt+G vm") != null);
+    try expect(std.mem.indexOf(u8, text, "Alt+M menu · Alt+I vm · Alt+H split") != null);
 
     // Configured shortcuts are rendered dynamically and VM focus flips the guest label.
     state.focus = .vm;
     state.offline = false;
     state.host_shortcut = try config.shortcut.Chord.parse("Ctrl+Space");
     state.guest_shortcut = try config.shortcut.Chord.parse("Alt+V");
-    var row2 = try renderRow(allocator, &state, 110);
+    state.split_shortcut = try config.shortcut.Chord.parse("Ctrl+F1");
+    var row2 = try renderRow(allocator, &state, 140);
     defer row2.deinit(allocator);
     var buf2: [1024]u8 = undefined;
     const text2 = row2.rowText(&buf2);
     try expectSafeDisplay(text2);
     try expect(std.mem.indexOf(u8, text2, "Ctrl+Space menu · Alt+V agent") != null);
+    try expect(std.mem.indexOf(u8, text2, "Ctrl+F1 split") != null);
     try expect(std.mem.indexOf(u8, text2, "OFFLINE") == null);
 }
 
@@ -892,7 +906,7 @@ test "TUI-BAR-001.S1 S2 agent and VM scenario badges, counts and colors" {
         .open_approvals = 2,
         .unread_count = 5,
     };
-    var row = try renderRow(allocator, &state, 80);
+    var row = try renderRow(allocator, &state, 120);
     defer row.deinit(allocator);
     var buf: [1024]u8 = undefined;
     const text = row.rowText(&buf);
@@ -904,13 +918,24 @@ test "TUI-BAR-001.S1 S2 agent and VM scenario badges, counts and colors" {
     try expect(row.at(2).?.bg.eql(tokens.agent_badge_bg));
 
     state.focus = .vm;
-    var row2 = try renderRow(allocator, &state, 80);
+    var row2 = try renderRow(allocator, &state, 120);
     defer row2.deinit(allocator);
     var buf2: [1024]u8 = undefined;
     const text2 = row2.rowText(&buf2);
     try expect(std.mem.indexOf(u8, text2, "[  VM   ]") != null);
     try expect(row2.at(2).?.bg.eql(tokens.vm_badge_bg));
-    try expect(std.mem.indexOf(u8, text2, "Alt+G agent") != null);
+    try expect(std.mem.indexOf(u8, text2, "Alt+I agent · Alt+H split") != null);
+
+    // SPLIT focus uses the dedicated SPLIT badge label/color and full shortcut hints.
+    state.focus = .split;
+    var row3 = try renderRow(allocator, &state, 100);
+    defer row3.deinit(allocator);
+    var buf3: [1024]u8 = undefined;
+    const text3 = row3.rowText(&buf3);
+    try expect(std.mem.indexOf(u8, text3, "[ SPLIT ]") != null);
+    try expect(row3.at(2).?.bg.eql(tokens.split_badge_bg));
+    try expect(row3.at(2).?.fg.eql(tokens.split_badge_fg));
+    try expect(std.mem.indexOf(u8, text3, "Alt+M menu · Alt+I vm · Alt+H split") != null);
 }
 
 test "TUI-BAR-001.E1 narrow layout keeps priority segments, hides secondary and truncates with ellipsis" {
@@ -951,7 +976,7 @@ test "TUI-BAR-001.I4 SEC-DSP-001 sentinel sequences are stripped from rendered s
         .agent_name = "agent\x1bPdcs\x1b\\ok",
         .template_name = "tpl\x1b]2;X\xc2\x9c.yaml",
     };
-    var row = try renderRow(allocator, &state, 100);
+    var row = try renderRow(allocator, &state, 120);
     defer row.deinit(allocator);
     var buf: [1024]u8 = undefined;
     const text = row.rowText(&buf);
@@ -964,11 +989,11 @@ test "TUI-BAR-001.I4 SEC-DSP-001 sentinel sequences are stripped from rendered s
 
 test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render safely with zero overflow" {
     // @test(TUI-BAR-001.I4#42ff08dd)
-    // @test(TUI-BAR-001.I3#91f3e156)
+    // @test(TUI-BAR-001.I3#e7d8a4f3)
     // @test(TUI-BAR-001.E1#181c5201)
     const testutil = @import("testutil");
     const Runner = struct {
-        const modes = [_]focus.Focus{ .agent, .vm, .menu, .dialog };
+        const modes = [_]focus.Focus{ .agent, .vm, .split, .menu, .dialog };
         const chords = [_]config.shortcut.Chord{
             config.config.default_host_shortcut,
             .{ .modifier = .ctrl, .key = .{ .kind = .space } },
@@ -978,6 +1003,11 @@ test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render 
             config.config.default_guest_shortcut,
             .{ .modifier = .alt, .key = .{ .kind = .char, .value = 'V' } },
             .{ .modifier = .shift, .key = .{ .kind = .function, .value = 1 } },
+        };
+        const split_chords = [_]config.shortcut.Chord{
+            config.config.default_split_shortcut,
+            .{ .modifier = .alt, .key = .{ .kind = .char, .value = 'S' } },
+            .{ .modifier = .ctrl, .key = .{ .kind = .space } },
         };
 
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
@@ -1001,6 +1031,7 @@ test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render 
                 .unread_count = if (huge) std.math.maxInt(u32) else rng.intRangeAtMost(u32, 0, 100_000),
                 .host_shortcut = chords[rng.uintLessThan(usize, chords.len)],
                 .guest_shortcut = guest_chords[rng.uintLessThan(usize, guest_chords.len)],
+                .split_shortcut = split_chords[rng.uintLessThan(usize, split_chords.len)],
             };
 
             var row = try renderRow(allocator, &state, width);
@@ -1016,6 +1047,7 @@ test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render 
             const badge_label = switch (state.focus) {
                 .agent => "AGENT",
                 .vm => "VM",
+                .split => "SPLIT",
                 .menu => "MENU",
                 .dialog => "DIALOG",
             };
@@ -1025,7 +1057,9 @@ test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render 
             if (width >= 80) {
                 try expect(std.mem.indexOf(u8, text, " apr") != null);
                 try expect(std.mem.indexOf(u8, text, " unread") != null);
-                try expect(std.mem.indexOf(u8, text, " menu · ") != null);
+                if (width >= 120) {
+                    try expect(std.mem.indexOf(u8, text, " menu · ") != null);
+                }
                 if (state.open_approvals == 0) {
                     try expect(std.mem.indexOf(u8, text, "✓ 0 apr") != null);
                 } else {
@@ -1090,7 +1124,7 @@ fn findGrapheme(cells: []const Cell, needle: []const u8) ?usize {
 }
 
 test "TUI-BAR-001.I3 I4 UTF-8, CJK/emoji and combining marks render with real display columns" {
-    // @test(TUI-BAR-001.I3#91f3e156)
+    // @test(TUI-BAR-001.I3#e7d8a4f3)
     // @test(TUI-BAR-001.I4#42ff08dd)
     const allocator = std.testing.allocator;
     const state = StatusBarState{
@@ -1226,7 +1260,7 @@ test "TUI-BAR-001.E1 I4 wide glyph truncation never splits or overflows at narro
 }
 
 test "TUI-BAR-001.I3 template label is omitted when empty or sanitizes to empty" {
-    // @test(TUI-BAR-001.I3#91f3e156)
+    // @test(TUI-BAR-001.I3#e7d8a4f3)
     const allocator = std.testing.allocator;
     const empty = StatusBarState{ .sandbox_name = "box", .agent_name = "agent", .template_name = "" };
     var row1 = try renderRow(allocator, &empty, 100);
@@ -1525,7 +1559,7 @@ test "TUI-BAR-001.S4 I6 responsive VM CPU/MEM metrics show wide, hide narrow/off
 }
 
 test "TUI-BAR-001.TUI-THM-001 status bar follows active light theme surfaces and badges" {
-    // @test(TUI-BAR-001.I2#1d411c0a)
+    // @test(TUI-BAR-001.I2#7d6534ea)
     // @test(TUI-THM-001.I3#ef739505)
     const allocator = std.testing.allocator;
     const previous = tokens.activeTheme();
@@ -1605,4 +1639,49 @@ test "TUI-BAR-001 status bar render and draw are OOM safe" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "TUI-BAR-001.I2 SPLIT badge renders active theme tokens into vaxis across dark and light" {
+    // @test(TUI-BAR-001.I2#7d6534ea)
+    // @test(TUI-BAR-001.I3#e7d8a4f3)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+
+    const themes = [_]tokens.Theme{ tokens.dark_theme, tokens.light_theme };
+    for (themes) |theme| {
+        tokens.setActiveTheme(theme);
+        const state = StatusBarState{
+            .focus = .split,
+            .sandbox_name = "claude-demo",
+            .agent_name = "claude",
+            .open_approvals = 0,
+            .unread_count = 0,
+        };
+        var screen = try vaxis.Screen.init(allocator, .{ .rows = 4, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(allocator);
+        var renderer = StatusBarRenderer.init(allocator);
+        defer renderer.deinit();
+        try renderer.drawIntoWindow(rootWindow(&screen), &state);
+
+        const row: u16 = screen.height - 1;
+        var buf: [4096]u8 = undefined;
+        var used: usize = 0;
+        var col: u16 = 0;
+        while (col < screen.width) : (col += 1) {
+            const g = screen.readCell(col, row).?.char.grapheme;
+            if (used + g.len <= buf.len) {
+                @memcpy(buf[used..][0..g.len], g);
+                used += g.len;
+            }
+        }
+        const text = buf[0..used];
+        try expect(std.mem.indexOf(u8, text, "[ SPLIT ]") != null);
+        try expect(std.mem.indexOf(u8, text, "Alt+M menu · Alt+I vm · Alt+H split") != null);
+        const badge_cell = screen.readCell(1, row).?;
+        try expect(badge_cell.style.fg.eql(theme.split_badge_fg.toVaxis()));
+        try expect(badge_cell.style.bg.eql(theme.split_badge_bg.toVaxis()));
+        try expect(badge_cell.style.bold);
+        try expect(screen.readCell(99, row).?.style.bg.eql(theme.surface_bar.toVaxis()));
+    }
 }

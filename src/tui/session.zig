@@ -12,6 +12,7 @@ const status_bar = @import("status_bar.zig");
 const toast = @import("toast.zig");
 const osc2 = @import("osc2.zig");
 const theme_dialog = @import("theme_dialog.zig");
+const settings_dialog = @import("settings_dialog.zig");
 const tokens = @import("tokens.zig");
 
 const VmSpinLock = struct {
@@ -613,11 +614,15 @@ pub const OverlayState = struct {
     detected_scheme: tokens.ColorScheme = .dark,
     /// Built-in `[t]` Theme modal controller, owned while open.
     theme_dialog: ?theme_dialog.ThemeDialog = null,
+    /// Built-in `[c]` Settings modal controller, owned while open.
+    settings_dialog: ?settings_dialog.SettingsDialog = null,
 
     /// Release built-in modal state (safe to call once at session teardown).
     pub fn deinit(self: *OverlayState) void {
         if (self.theme_dialog) |*dialog| dialog.deinit();
         self.theme_dialog = null;
+        if (self.settings_dialog) |*dialog| dialog.deinit();
+        self.settings_dialog = null;
     }
 
     fn ensureThemeDialog(self: *OverlayState, host: *DialogHost) void {
@@ -629,6 +634,50 @@ pub const OverlayState = struct {
             self.configured_theme,
             self.detected_scheme,
         );
+    }
+
+    fn ensureSettingsDialog(self: *OverlayState, host: *DialogHost) void {
+        if (self.settings_dialog != null) return;
+        const bindings = host.router.shortcuts();
+        const size_percent = if (host.manager) |mgr|
+            mgr.options.split_size_percent
+        else
+            config.config.default_split_size_percent;
+        self.settings_dialog = settings_dialog.SettingsDialog.init(
+            host.allocator,
+            host.io,
+            host.config_path,
+            .{
+                .split_position = host.router.splitPosition(),
+                .split_size_percent = size_percent,
+                .host_shortcut = bindings.host_shortcut,
+                .guest_shortcut = bindings.guest_shortcut,
+                .split_shortcut = bindings.split_shortcut,
+                .focus_up_shortcut = bindings.focus_up_shortcut,
+                .focus_down_shortcut = bindings.focus_down_shortcut,
+                .focus_left_shortcut = bindings.focus_left_shortcut,
+                .focus_right_shortcut = bindings.focus_right_shortcut,
+            },
+        );
+    }
+
+    fn applyLiveSettings(host: *DialogHost, draft: settings_dialog.Draft) void {
+        host.router.updateSettings(.{
+            .host_shortcut = draft.host_shortcut,
+            .guest_shortcut = draft.guest_shortcut,
+            .split_shortcut = draft.split_shortcut,
+            .focus_up_shortcut = draft.focus_up_shortcut,
+            .focus_down_shortcut = draft.focus_down_shortcut,
+            .focus_left_shortcut = draft.focus_left_shortcut,
+            .focus_right_shortcut = draft.focus_right_shortcut,
+        }, draft.split_position) catch {};
+        if (host.manager) |mgr| {
+            mgr.setSplitSettings(draft.split_position, draft.split_size_percent) catch {};
+            mgr.resizeAll() catch {};
+        }
+        host.status_bar.host_shortcut = draft.host_shortcut;
+        host.status_bar.guest_shortcut = draft.guest_shortcut;
+        host.status_bar.split_shortcut = draft.split_shortcut;
     }
 
     fn applyDetectedScheme(self: *OverlayState, scheme: tokens.ColorScheme) void {
@@ -677,6 +726,22 @@ pub const OverlayState = struct {
         return false;
     }
 
+    /// Draw the built-in Settings modal; returns true when this state handled it.
+    pub fn drawSettingsDialog(
+        self: *OverlayState,
+        host: *DialogHost,
+        win: vaxis.Window,
+        kind: focus.DialogKind,
+    ) bool {
+        if (kind != .settings) return false;
+        self.ensureSettingsDialog(host);
+        if (self.settings_dialog) |*dialog| {
+            dialog.drawIntoWindow(win) catch {};
+            return true;
+        }
+        return false;
+    }
+
     /// Build the `Router` overlay sink backed by this state.
     pub fn sink(self: *OverlayState) router_mod.OverlaySink {
         return .{ .ctx = self, .vtable = &overlay_vtable };
@@ -685,17 +750,32 @@ pub const OverlayState = struct {
     fn dialogLayer(ctx: ?*anyopaque, kind: focus.DialogKind) ?focus.DialogLayer {
         const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
         if (kind == .theme) return null;
+        if (kind == .settings) {
+            if (self.settings_dialog) |*dialog| {
+                return if (dialog.isRecording()) .sub_form else .root;
+            }
+            return .root;
+        }
         const provider = self.provider orelse return null;
         const get_layer = provider.vtable.layer orelse return null;
         return get_layer(provider.ctx, kind);
     }
 
     fn syncDialogLayer(self: *OverlayState) void {
-        const provider = self.provider orelse return;
         const host = self.dialog_host orelse return;
         if (host.router.currentFocus() != .dialog) return;
         const dlg = host.router.focus.dialog orelse return;
         if (dlg.kind == .theme) return;
+        if (dlg.kind == .settings) {
+            if (dlg.layer == .recreating or dlg.layer == .recovery_error) return;
+            const desired: focus.DialogLayer = if (self.settings_dialog) |*dialog|
+                (if (dialog.isRecording()) .sub_form else .root)
+            else
+                .root;
+            host.router.focus.dialog.?.layer = desired;
+            return;
+        }
+        const provider = self.provider orelse return;
         const get_layer = provider.vtable.layer orelse return;
         const desired = get_layer(provider.ctx, dlg.kind);
         if (desired == dlg.layer) return;
@@ -744,6 +824,18 @@ pub const OverlayState = struct {
             }
             return;
         }
+        if (kind == .settings) {
+            self.ensureSettingsDialog(host);
+            if (self.settings_dialog) |*dialog| {
+                dialog.handleVaxisKey(key, .host_user_key) catch {};
+                if (dialog.takeChanged()) applyLiveSettings(host, dialog.currentDraft());
+                self.syncDialogLayer();
+                if (dialog.close_requested) {
+                    host.router.closeDialog() catch {};
+                }
+            }
+            return;
+        }
         const provider = self.provider orelse return;
         const caller = provider.vtable.key orelse return;
         caller(provider.ctx, host, kind, key);
@@ -755,7 +847,7 @@ pub const OverlayState = struct {
         const host = self.dialog_host orelse return;
         if (host.router.currentFocus() != .dialog) return;
         const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
-        if (kind == .theme) return;
+        if (kind == .theme or kind == .settings) return;
         const provider = self.provider orelse return;
         const caller = provider.vtable.paste orelse return;
         caller(provider.ctx, host, kind, text);
@@ -793,6 +885,10 @@ pub const OverlayState = struct {
                         if (self.dialog_host) |host| self.ensureThemeDialog(host);
                         return;
                     }
+                    if (kind == .settings) {
+                        if (self.dialog_host) |host| self.ensureSettingsDialog(host);
+                        return;
+                    }
                     if (self.provider) |provider| {
                         if (self.dialog_host) |host| {
                             if (provider.vtable.open) |open_fn| open_fn(provider.ctx, host, kind);
@@ -821,6 +917,17 @@ pub const OverlayState = struct {
                         }
                         return;
                     }
+                    if (kind == .settings) {
+                        if (self.settings_dialog) |*dialog| {
+                            if (!dialog.committed) {
+                                dialog.cancel();
+                                if (self.dialog_host) |host| applyLiveSettings(host, dialog.currentDraft());
+                            }
+                            dialog.deinit();
+                            self.settings_dialog = null;
+                        }
+                        return;
+                    }
                     if (self.provider) |provider| {
                         if (provider.vtable.close) |close_fn| close_fn(provider.ctx, kind);
                     }
@@ -828,6 +935,17 @@ pub const OverlayState = struct {
             },
             .sub_overlay_cancelled => {
                 if (note.dialog_kind) |kind| {
+                    if (kind == .settings) {
+                        if (self.settings_dialog) |*dialog| {
+                            if (dialog.isRecording()) {
+                                dialog.handleKey(.escape, .host_user_key) catch {};
+                                if (dialog.takeChanged()) {
+                                    if (self.dialog_host) |host| applyLiveSettings(host, dialog.currentDraft());
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if (self.provider) |provider| {
                         if (self.dialog_host) |host| {
                             if (provider.vtable.escapeSublayer) |escape_fn| escape_fn(provider.ctx, host, kind);
@@ -923,6 +1041,16 @@ const SessionTerminal = struct {
         return self.inner.vtable.toggleGuest(self.inner.ctx);
     }
 
+    fn toggleSplit(ctx: ?*anyopaque) router_mod.PortError!void {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.toggleSplit(self.inner.ctx);
+    }
+
+    fn splitVisible(ctx: ?*anyopaque) bool {
+        const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
+        return self.inner.vtable.splitVisible(self.inner.ctx);
+    }
+
     fn syncFocus(ctx: ?*anyopaque, view: router_mod.FocusStateView) router_mod.PortError!void {
         const self: *SessionTerminal = @ptrCast(@alignCast(ctx.?));
         return self.inner.vtable.syncFocus(self.inner.ctx, view);
@@ -953,6 +1081,8 @@ const SessionTerminal = struct {
         .mouse = mouse,
         .scrollShortcut = scrollShortcut,
         .toggleGuest = toggleGuest,
+        .toggleSplit = toggleSplit,
+        .splitVisible = splitVisible,
         .syncFocus = syncFocus,
         .pollLifecycle = pollLifecycle,
         .hasVm = hasVm,
@@ -1031,9 +1161,11 @@ fn drawPausedNotice(win: vaxis.Window) void {
 fn displayVt(mgr: *terminal.manager.Manager, router: *router_mod.Router) ?*terminal.vt.VtState {
     return switch (router.currentFocus()) {
         .vm => mgr.vmVt(),
+        .split => mgr.splitVt(),
         .agent => mgr.agentVt(),
         .menu, .dialog => switch (router.returnTarget()) {
             .vm => mgr.vmVt() orelse mgr.agentVt(),
+            .split => mgr.splitVt() orelse mgr.agentVt(),
             .agent => mgr.agentVt() orelse mgr.vmVt(),
         },
     };
@@ -1205,6 +1337,8 @@ fn runSessionLoop(
         .spawner = request.spawner,
         .hooks = .{ .host_terminal = host_terminal },
         .stderr_fd = request.streams.stderr_fd,
+        .split_position = request.host_config.split_position,
+        .split_size_percent = request.host_config.split_size_percent,
     });
     defer mgr.deinit();
 
@@ -1304,6 +1438,12 @@ fn runSessionLoop(
     var router = router_mod.Router.init(allocator, .{
         .host_shortcut = request.host_config.host_shortcut,
         .guest_shortcut = request.host_config.guest_shortcut,
+        .split_shortcut = request.host_config.split_shortcut,
+        .focus_up_shortcut = request.host_config.focus_up_shortcut,
+        .focus_down_shortcut = request.host_config.focus_down_shortcut,
+        .focus_left_shortcut = request.host_config.focus_left_shortcut,
+        .focus_right_shortcut = request.host_config.focus_right_shortcut,
+        .split_position = request.host_config.split_position,
         .terminal = session_terminal.port(),
         .overlay = overlay_state.sink(),
     }) catch |err| return mapRouterError(err);
@@ -1315,17 +1455,13 @@ fn runSessionLoop(
     overlay_state.toast_stack = &toast_stack;
     overlay_state.bar_renderer = &bar_renderer;
 
-    var guest_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
-    const guest_label = request.host_config.guest_shortcut.canonical(&guest_label_buf);
-    var host_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
-    const host_label = request.host_config.host_shortcut.canonical(&host_label_buf);
-
     var bar_state = status_bar.StatusBarState{
         .sandbox_name = request.plan.resolved_name.slice(),
         .agent_name = request.plan.resolved_agent,
         .template_name = null,
         .host_shortcut = request.host_config.host_shortcut,
         .guest_shortcut = request.host_config.guest_shortcut,
+        .split_shortcut = request.host_config.split_shortcut,
     };
     const local_sbxenv_path = resolveLocalSbxenvPath(
         request.plan.snapshot.env_paths,
@@ -1520,6 +1656,10 @@ fn runSessionLoop(
         bar_state.offline = sum.offline;
         bar_state.vm_stats = stats_poller.update(now_ms, sum.offline, routerIsRecreating(&router));
         dialog_host.applyLiveCounters(sum);
+        var guest_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
+        const guest_label = bar_state.guest_shortcut.canonical(&guest_label_buf);
+        var host_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
+        const host_label = bar_state.host_shortcut.canonical(&host_label_buf);
         router.menu_model.setContext(.{
             .sandbox_name = request.plan.resolved_name.slice(),
             .host_shortcut_label = host_label,
@@ -1531,10 +1671,56 @@ fn runSessionLoop(
         const vp_win = if (vp.layout.paused) root_win else root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
         const agent_has_output = mgr.agentHasOutput();
         const vm_has_output = mgr.vmHasOutput();
+        const split_visible = mgr.isSplitVisible();
+        const split_has_output = mgr.splitHasOutput();
         const show_vm = (mode == .vm or ((mode == .menu or mode == .dialog) and router.returnTarget() == .vm)) and
             mgr.vmVt() != null;
+        const return_from_split = (mode == .menu or mode == .dialog) and router.returnTarget() == .split;
+        const split_focus: terminal.viewport.SplitFocus = if (mode == .split or return_from_split) .split else .agent;
         if (vp.layout.paused) {
             drawPausedNotice(vp_win);
+        } else if (split_visible) {
+            const position = mgr.options.split_position;
+            const size = mgr.options.split_size_percent;
+            const agent_splash: ?*terminal.splash.SplashRenderer = if (agent_has_output) null else &splash_renderer;
+            const split_splash: ?*terminal.splash.SplashRenderer = if (split_has_output) null else &splash_renderer;
+            const vm_splash: ?*terminal.splash.SplashRenderer = if (vm_has_output) null else &splash_renderer;
+            if (show_vm) {
+                vp.drawSplitWithFloatingVmFrameWithSplashForAgent(
+                    vp_win,
+                    mgr.agentVt(),
+                    mgr.splitVt(),
+                    mgr.vmVt(),
+                    position,
+                    size,
+                    split_focus,
+                    request.plan.resolved_agent,
+                    request.plan.resolved_name.slice(),
+                    guest_label,
+                    agent_splash,
+                    split_splash,
+                    vm_splash,
+                ) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Failed,
+                };
+            } else {
+                vp.drawSplitFrameWithSplashForAgent(
+                    vp_win,
+                    mgr.agentVt(),
+                    mgr.splitVt(),
+                    position,
+                    size,
+                    split_focus,
+                    request.plan.resolved_agent,
+                    request.plan.resolved_name.slice(),
+                    agent_splash,
+                    split_splash,
+                ) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Failed,
+                };
+            }
         } else if (show_vm) {
             vp.drawFloatingVmFrameWithSplash(
                 vp_win,
@@ -1579,6 +1765,8 @@ fn runSessionLoop(
                     const kind = if (router.focus.dialog) |dlg| dlg.kind else .approvals;
                     if (kind == .theme) {
                         drew = overlay_state.drawThemeDialog(&dialog_host, child, kind);
+                    } else if (kind == .settings) {
+                        drew = overlay_state.drawSettingsDialog(&dialog_host, child, kind);
                     } else if (dialog_provider) |provider| {
                         if (provider.vtable.draw) |draw_fn| {
                             drew = draw_fn(provider.ctx, &dialog_host, child, kind);
@@ -3098,7 +3286,7 @@ test "TUI-THM-001.I5 S2 S3 Alt+H t live-previews, Enter persists, Esc reverts wi
     overlay.dialog_host = &host;
 
     // Alt+H then t opens the Theme modal.
-    _ = try router.handleKey(.{ .codepoint = 'h', .mods = .{ .alt = true } });
+    _ = try router.handleKey(.{ .codepoint = 'm', .mods = .{ .alt = true } });
     try expect(router.currentFocus() == .menu);
     _ = try router.handleKey(.{ .codepoint = 't' });
     try expect(router.currentFocus() == .dialog);
@@ -3140,9 +3328,9 @@ test "TUI-THM-001.I5 S2 S3 Alt+H t live-previews, Enter persists, Esc reverts wi
     try expect(parsed.value.object.get("bell_alert").?.bool);
 
     // Open from VM, preview another theme, Esc reverts and returns focus to VM.
-    _ = try router.handleKey(.{ .codepoint = 'g', .mods = .{ .alt = true } });
+    _ = try router.handleKey(.{ .codepoint = 'i', .mods = .{ .alt = true } });
     try expect(router.currentFocus() == .vm);
-    _ = try router.handleKey(.{ .codepoint = 'h', .mods = .{ .alt = true } });
+    _ = try router.handleKey(.{ .codepoint = 'm', .mods = .{ .alt = true } });
     _ = try router.handleKey(.{ .codepoint = 't' });
     try expect(router.currentFocus() == .dialog);
     _ = try router.handleKey(.{ .codepoint = 'j' });

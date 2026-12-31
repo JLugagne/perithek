@@ -24,7 +24,8 @@ const VaxisWindow = @typeInfo(DrawArgs).@"struct".field_types[2];
 /// Composition-root dialog provider routing `[a]`/`[n]` to the network
 /// controller, `[s]` to the sandbox-scoped secrets dialog, `[f]` to the
 /// Folders dialog, `[e]` to the WYSIWYG editor, and `[k]` to the Skills store
-/// (`FLD-IN-001`, `TUI-NAV-001.I2`, `SKL-IN-001`).
+/// (`FLD-IN-001`, `TUI-NAV-001.I2`, `SKL-IN-001`). Built-in `[t]` Theme and
+/// `[c]` Settings modals are handled by the TUI session overlay state.
 const CompositeDialogProvider = struct {
     network: tui.session.DialogProvider,
     secrets: tui.session.DialogProvider,
@@ -38,7 +39,7 @@ const CompositeDialogProvider = struct {
             .folders => self.folders,
             .editor => self.editor,
             .skills => self.skills,
-            else => self.network,
+            .approvals, .network, .theme, .settings => self.network,
         };
     }
 

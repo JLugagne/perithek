@@ -1,19 +1,25 @@
 const std = @import("std");
 const security = @import("security");
+const config = @import("config");
 
 /// Focus modes for keyboard destination (TUI-NAV-001, TUI-NAV-002).
-pub const Focus = enum { agent, vm, menu, dialog };
+pub const Focus = enum { agent, vm, split, menu, dialog };
+
+/// Directional focus shortcut direction (`focus_{up,down,left,right}_shortcut`).
+pub const FocusDirection = enum { up, down, left, right };
 
 /// A real PTY focus destination (never an overlay).
 pub const PtyTarget = enum {
     agent,
     vm,
+    split,
 
     /// Convert a PTY target into its corresponding focus mode.
     pub fn toFocus(self: PtyTarget) Focus {
         return switch (self) {
             .agent => .agent,
             .vm => .vm,
+            .split => .split,
         };
     }
 
@@ -22,12 +28,13 @@ pub const PtyTarget = enum {
         return switch (mode) {
             .agent => .agent,
             .vm => .vm,
+            .split => .split,
             .menu, .dialog => null,
         };
     }
 };
 
-/// Modal dialogs reachable from the host action menu (`a`, `n`, `s`, `f`, `t`).
+/// Modal dialogs reachable from the host action menu (`a`, `n`, `s`, `f`, `e`, `k`, `t`, `c`).
 pub const DialogKind = enum {
     approvals,
     network,
@@ -36,8 +43,9 @@ pub const DialogKind = enum {
     editor,
     skills,
     theme,
+    settings,
 
-    /// Map single-key menu dispatch chars (`a`, `n`, `s`, `f`, `e`, `k`, `t`) to their dialog kind.
+    /// Map single-key menu dispatch chars (`a`, `n`, `s`, `f`, `e`, `k`, `t`, `c`) to their dialog kind.
     pub fn fromMenuChar(ch: u8) ?DialogKind {
         return switch (ch) {
             'a' => .approvals,
@@ -47,6 +55,7 @@ pub const DialogKind = enum {
             'e' => .editor,
             'k' => .skills,
             't' => .theme,
+            'c' => .settings,
             else => null,
         };
     }
@@ -61,6 +70,7 @@ pub const DialogKind = enum {
             .editor => 'e',
             .skills => 'k',
             .theme => 't',
+            .settings => 'c',
         };
     }
 };
@@ -98,6 +108,11 @@ pub const Error = error{
 pub const KeyClass = enum {
     host_shortcut,
     guest_shortcut,
+    split_shortcut,
+    focus_up,
+    focus_down,
+    focus_left,
+    focus_right,
     escape,
     char,
     other,
@@ -120,6 +135,11 @@ pub const Decision = enum {
     cancel_sublayer,
     guest_to_vm,
     guest_to_agent,
+    guest_to_split,
+    split_to_split,
+    split_to_agent,
+    focus_to_agent,
+    focus_to_split,
     retry_recreation,
     exit_nonzero,
     pass_to_dialog,
@@ -127,11 +147,15 @@ pub const Decision = enum {
 };
 
 /// Pure, allocation-free focus state machine for TUI-NAV-001 and TUI-NAV-002.
-/// @implements(TUI-NAV-001#b0fd9944)
+/// @implements(TUI-NAV-001#83abcb64)
 pub const FocusMachine = struct {
     mode: Focus = .agent,
     return_target: PtyTarget = .agent,
     last_pty: PtyTarget = .agent,
+    /// Background PTY to restore when toggling off the floating VM console.
+    vm_return_target: PtyTarget = .agent,
+    /// Configured docked split edge used by directional focus shortcuts.
+    split_position: config.SplitPosition = .bottom,
     dialog: ?DialogState = null,
     exit_requested: bool = false,
     exit_code: u8 = 0,
@@ -157,12 +181,12 @@ pub const FocusMachine = struct {
         return PtyTarget.fromFocus(self.mode);
     }
 
-    /// @implements(TUI-NAV-001.I1#1bb42c6a)
-    /// @implements(TUI-NAV-002.I3#2a6a8246)
+    /// @implements(TUI-NAV-001.I1#8b86f976)
+    /// @implements(TUI-NAV-002.I3#e3286364)
     pub fn hostShortcut(self: *FocusMachine) Decision {
         if (self.exit_requested or self.session_ended) return .ignore;
         switch (self.mode) {
-            .agent, .vm => {
+            .agent, .vm, .split => {
                 self.return_target = PtyTarget.fromFocus(self.mode).?;
                 self.last_pty = self.return_target;
                 self.mode = .menu;
@@ -178,29 +202,92 @@ pub const FocusMachine = struct {
         }
     }
 
-    /// @implements(TUI-NAV-002.I2#19f791c7)
+    /// @implements(TUI-NAV-002.I2#cd081616)
     pub fn guestShortcut(self: *FocusMachine) Decision {
         if (self.exit_requested or self.session_ended) return .ignore;
         return switch (self.mode) {
-            .agent => blk: {
+            .agent, .split => blk: {
+                self.vm_return_target = PtyTarget.fromFocus(self.mode).?;
                 self.mode = .vm;
                 self.last_pty = .vm;
                 break :blk .guest_to_vm;
             },
             .vm => blk: {
-                self.mode = .agent;
-                self.last_pty = .agent;
-                break :blk .guest_to_agent;
+                const target = self.vm_return_target;
+                self.mode = target.toFocus();
+                self.last_pty = target;
+                self.vm_return_target = .agent;
+                break :blk if (target == .split) .guest_to_split else .guest_to_agent;
             },
             .menu, .dialog => .ignore,
         };
     }
 
-    /// @implements(TUI-NAV-001.I3#ea024270)
+    /// Toggle the docked split console focus (`Alt+H` by default):
+    /// AGENT/VM -> SPLIT, SPLIT -> AGENT; ignored inside overlays/latches.
+    /// @implements(TUI-NAV-002.I2#cd081616)
+    pub fn toggleSplit(self: *FocusMachine) Decision {
+        if (self.exit_requested or self.session_ended) return .ignore;
+        return switch (self.mode) {
+            .agent, .vm => blk: {
+                self.mode = .split;
+                self.last_pty = .split;
+                break :blk .split_to_split;
+            },
+            .split => blk: {
+                self.mode = .agent;
+                self.last_pty = .agent;
+                if (self.vm_return_target == .split) self.vm_return_target = .agent;
+                break :blk .split_to_agent;
+            },
+            .menu, .dialog => .ignore,
+        };
+    }
+
+    /// Directional focus routing between AGENT and SPLIT according to the
+    /// configured split edge (`bottom`/`top`/`left`/`right`).
+    /// @implements(TUI-NAV-002.I3#e3286364)
+    pub fn focusDirection(
+        self: *FocusMachine,
+        direction: FocusDirection,
+        split_position: config.SplitPosition,
+    ) Decision {
+        if (self.exit_requested or self.session_ended) return .ignore;
+        if (self.mode != .agent and self.mode != .split) return .ignore;
+        const wants_split = switch (split_position) {
+            .bottom => switch (direction) {
+                .down => true,
+                .up => false,
+                .left, .right => return .ignore,
+            },
+            .top => switch (direction) {
+                .up => true,
+                .down => false,
+                .left, .right => return .ignore,
+            },
+            .left => switch (direction) {
+                .left => true,
+                .right => false,
+                .up, .down => return .ignore,
+            },
+            .right => switch (direction) {
+                .right => true,
+                .left => false,
+                .up, .down => return .ignore,
+            },
+        };
+        const target: PtyTarget = if (wants_split) .split else .agent;
+        if (self.mode == target.toFocus()) return .ignore;
+        self.mode = target.toFocus();
+        self.last_pty = target;
+        return if (target == .split) .focus_to_split else .focus_to_agent;
+    }
+
+    /// @implements(TUI-NAV-001.I3#d6169625)
     pub fn escape(self: *FocusMachine) Decision {
         if (self.exit_requested or self.session_ended) return .ignore;
         switch (self.mode) {
-            .agent, .vm => return .forward_to_pty,
+            .agent, .vm, .split => return .forward_to_pty,
             .menu => {
                 self.mode = self.return_target.toFocus();
                 self.last_pty = self.return_target;
@@ -225,12 +312,17 @@ pub const FocusMachine = struct {
         }
     }
 
-    /// @implements(TUI-NAV-001.I2#4309952b)
-    /// @implements(TUI-NAV-002.I5#dbb5f450)
+    /// @implements(TUI-NAV-001.I2#45fa698d)
+    /// @implements(TUI-NAV-002.I5#9bac963a)
     pub fn handleKey(self: *FocusMachine, input: KeyInput) Decision {
         switch (input.class) {
             .host_shortcut => return self.hostShortcut(),
             .guest_shortcut => return self.guestShortcut(),
+            .split_shortcut => return self.toggleSplit(),
+            .focus_up => return self.focusDirection(.up, self.split_position),
+            .focus_down => return self.focusDirection(.down, self.split_position),
+            .focus_left => return self.focusDirection(.left, self.split_position),
+            .focus_right => return self.focusDirection(.right, self.split_position),
             .escape => return self.escape(),
             .char => return self.handleChar(input.ch),
             .other => return self.handleOther(),
@@ -240,7 +332,7 @@ pub const FocusMachine = struct {
     fn handleChar(self: *FocusMachine, ch: u8) Decision {
         if (self.exit_requested or self.session_ended) return .ignore;
         switch (self.mode) {
-            .agent, .vm => return .forward_to_pty,
+            .agent, .vm, .split => return .forward_to_pty,
             .menu => {
                 if (DialogKind.fromMenuChar(ch)) |kind| {
                     self.mode = .dialog;
@@ -271,7 +363,7 @@ pub const FocusMachine = struct {
     fn handleOther(self: *FocusMachine) Decision {
         if (self.exit_requested or self.session_ended) return .ignore;
         switch (self.mode) {
-            .agent, .vm => return .forward_to_pty,
+            .agent, .vm, .split => return .forward_to_pty,
             .menu => return .ignore,
             .dialog => switch (self.dialog.?.layer) {
                 .recreating, .recovery_error => return .ignore,
@@ -286,6 +378,7 @@ pub const FocusMachine = struct {
         switch (self.mode) {
             .agent => self.return_target = .agent,
             .vm => self.return_target = .vm,
+            .split => self.return_target = .split,
             .menu => {},
             .dialog => return error.InvalidOverlayFocus,
         }
@@ -325,7 +418,7 @@ pub const FocusMachine = struct {
         }
     }
 
-    /// @implements(TUI-NAV-001.I3#ea024270)
+    /// @implements(TUI-NAV-001.I3#d6169625)
     pub fn beginRecreation(self: *FocusMachine, origin: security.authz.Origin) Error!void {
         _ = security.authz.authorize(origin, .sandbox_recreation) catch {
             return error.ExplicitHostUserActionRequired;
@@ -357,6 +450,7 @@ pub const FocusMachine = struct {
 
     /// VM shell exit (`TRM-PTY-002.I5`): return to AGENT from VM, or update overlay return target.
     pub fn onVmExited(self: *FocusMachine) void {
+        self.vm_return_target = .agent;
         switch (self.mode) {
             .vm => {
                 self.mode = .agent;
@@ -364,10 +458,32 @@ pub const FocusMachine = struct {
                 self.return_target = .agent;
             },
             .menu, .dialog => {
-                self.return_target = .agent;
-                self.last_pty = .agent;
+                if (self.return_target == .vm) {
+                    self.return_target = .agent;
+                    self.last_pty = .agent;
+                }
             },
-            .agent => {},
+            .agent, .split => {},
+        }
+    }
+
+    /// Docked split shell exit (`TRM-PTY-002.I5`): return to AGENT from SPLIT,
+    /// preserve overlays and only retarget overlays previously opened from SPLIT.
+    pub fn onSplitExited(self: *FocusMachine) void {
+        if (self.vm_return_target == .split) self.vm_return_target = .agent;
+        switch (self.mode) {
+            .split => {
+                self.mode = .agent;
+                self.last_pty = .agent;
+                self.return_target = .agent;
+            },
+            .menu, .dialog => {
+                if (self.return_target == .split) {
+                    self.return_target = .agent;
+                    self.last_pty = .agent;
+                }
+            },
+            .agent, .vm => {},
         }
     }
 
@@ -407,8 +523,8 @@ fn expectSameState(a: FocusMachine, b: FocusMachine) !void {
     try expect(std.meta.eql(a, b));
 }
 
-test "FocusMachine menu char mapping round-trips only a/n/s/f" {
-    // @test(TUI-NAV-001.I2#4309952b)
+test "FocusMachine menu char mapping round-trips a/n/s/f/e/k/t/c" {
+    // @test(TUI-NAV-001.I2#45fa698d)
     try expectEqual(DialogKind.approvals, DialogKind.fromMenuChar('a').?);
     try expectEqual(DialogKind.network, DialogKind.fromMenuChar('n').?);
     try expectEqual(DialogKind.secrets, DialogKind.fromMenuChar('s').?);
@@ -416,6 +532,7 @@ test "FocusMachine menu char mapping round-trips only a/n/s/f" {
     try expectEqual(DialogKind.editor, DialogKind.fromMenuChar('e').?);
     try expectEqual(DialogKind.skills, DialogKind.fromMenuChar('k').?);
     try expectEqual(DialogKind.theme, DialogKind.fromMenuChar('t').?);
+    try expectEqual(DialogKind.settings, DialogKind.fromMenuChar('c').?);
     try expect(DialogKind.fromMenuChar('A') == null);
     try expect(DialogKind.fromMenuChar('x') == null);
     try expect(DialogKind.fromMenuChar('r') == null);
@@ -430,6 +547,7 @@ test "FocusMachine menu char mapping round-trips only a/n/s/f" {
         .{ DialogKind.editor, @as(u8, 'e') },
         .{ DialogKind.skills, @as(u8, 'k') },
         .{ DialogKind.theme, @as(u8, 't') },
+        .{ DialogKind.settings, @as(u8, 'c') },
     }) |pair| {
         try expectEqual(pair[1], pair[0].menuChar());
         try expectEqual(pair[0], DialogKind.fromMenuChar(pair[1]).?);
@@ -437,11 +555,11 @@ test "FocusMachine menu char mapping round-trips only a/n/s/f" {
 }
 
 test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inputs" {
-    // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I2#4309952b)
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I1#8b86f976)
+    // @test(TUI-NAV-001.I2#45fa698d)
+    // @test(TUI-NAV-001.I3#d6169625)
     // @test(TUI-NAV-001.E1#6f41801f)
-    // @test(TUI-NAV-002.I5#dbb5f450)
+    // @test(TUI-NAV-002.I5#9bac963a)
     const Group = enum {
         agent,
         vm,
@@ -482,7 +600,7 @@ test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inp
         .{ .label = "other_tab", .input = .{ .class = .other } },
     };
 
-    const kinds = [_]DialogKind{ .approvals, .network, .secrets, .folders, .editor, .skills, .theme };
+    const kinds = [_]DialogKind{ .approvals, .network, .secrets, .folders, .editor, .skills, .theme, .settings };
 
     var bases: std.ArrayList(Base) = .empty;
     defer bases.deinit(std.testing.allocator);
@@ -545,6 +663,7 @@ test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inp
                             'e' => .editor,
                             'k' => .skills,
                             't' => .theme,
+                            'c' => .settings,
                             else => null,
                         };
                         if (dk) |kind| {
@@ -616,7 +735,7 @@ test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inp
 }
 
 test "TUI-NAV-001 S1 S2 S3 S4 and I4 background events never steal focus" {
-    // @test(TUI-NAV-001.S1#abf58436)
+    // @test(TUI-NAV-001.S1#eddd4bb7)
     // @test(TUI-NAV-001.S2#8f3d718e)
     // @test(TUI-NAV-001.S3#921a7cc2)
     // @test(TUI-NAV-001.S4#67768b88)
@@ -682,7 +801,7 @@ test "TUI-NAV-001 S1 S2 S3 S4 and I4 background events never steal focus" {
 }
 
 test "TUI-NAV-001 recreation locks Esc and shortcuts, recovery-error only r/q, VM exit return target" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     var fm = makeDialogState(.folders, .root, .vm);
     try fm.pushConfirm();
     try expectEqual(DialogLayer.confirm, fm.dialog.?.layer);
@@ -733,7 +852,7 @@ test "TUI-NAV-001 recreation locks Esc and shortcuts, recovery-error only r/q, V
 }
 
 test "TUI-NAV-001 VM exit return-target updates across modes and property random walks" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     // @test(TUI-NAV-001.I4#eb9a6627)
     const testutil = @import("testutil");
 
@@ -978,7 +1097,7 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
 }
 
 test "FocusMachine exit-requested and session-ended latches independently block input and programmatic opens" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     // exit_requested without session_ended (recovery-error `q` path):
     var qfm = makeDialogState(.folders, .recovery_error, .agent);
     try expectEqual(Decision.exit_nonzero, qfm.handleKey(.{ .class = .char, .ch = 'q' }));
@@ -1040,7 +1159,7 @@ test "FocusMachine exit-requested and session-ended latches independently block 
 }
 
 test "FocusMachine closeDialog refuses unlocked dialogs when exit or session latches are set" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     // Agent exit while a .root dialog is still open must refuse programmatic closeDialog:
     var aex = FocusMachine.init();
     try aex.openDialog(.secrets);
@@ -1083,7 +1202,7 @@ test "FocusMachine closeDialog refuses unlocked dialogs when exit or session lat
 }
 
 test "FocusMachine invalid layer operations are refused with typed errors" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     var m = FocusMachine.init();
     try expectError(error.InvalidOverlayFocus, m.pushSubForm());
     try expectError(error.InvalidOverlayFocus, m.pushConfirm());
@@ -1100,12 +1219,107 @@ test "FocusMachine invalid layer operations are refused with typed errors" {
 }
 
 test "PtyTarget conversions never map overlays to PTYs" {
-    // @test(TUI-NAV-001.I3#ea024270)
+    // @test(TUI-NAV-001.I3#d6169625)
     std.testing.refAllDecls(FocusMachine);
     try expectEqual(Focus.agent, PtyTarget.agent.toFocus());
     try expectEqual(Focus.vm, PtyTarget.vm.toFocus());
+    try expectEqual(Focus.split, PtyTarget.split.toFocus());
     try expectEqual(PtyTarget.agent, PtyTarget.fromFocus(.agent).?);
     try expectEqual(PtyTarget.vm, PtyTarget.fromFocus(.vm).?);
+    try expectEqual(PtyTarget.split, PtyTarget.fromFocus(.split).?);
     try expect(PtyTarget.fromFocus(.menu) == null);
     try expect(PtyTarget.fromFocus(.dialog) == null);
+}
+
+test "TUI-NAV-002 split toggle, directional focus edges, overlay return targets and guest round-trip" {
+    // @test(TUI-NAV-001.I1#8b86f976)
+    // @test(TUI-NAV-001.I3#d6169625)
+    // @test(TUI-NAV-002.I2#cd081616)
+    // @test(TUI-NAV-002.I3#e3286364)
+    // @test(TUI-NAV-002.S4#7413b8ac)
+    var fm = FocusMachine.init();
+    try expectEqual(Decision.split_to_split, fm.toggleSplit());
+    try expectEqual(Focus.split, fm.mode);
+    try expectEqual(PtyTarget.split, fm.last_pty);
+
+    // Overlay opened from SPLIT returns to SPLIT on Esc and host shortcut close.
+    try expectEqual(Decision.open_menu, fm.hostShortcut());
+    try expectEqual(PtyTarget.split, fm.returnTarget());
+    try expectEqual(Decision.open_dialog, fm.handleKey(.{ .class = .char, .ch = 'c' }));
+    try expectEqual(DialogKind.settings, fm.dialog.?.kind);
+    try expectEqual(Decision.close_dialog, fm.escape());
+    try expectEqual(Focus.split, fm.mode);
+    _ = fm.hostShortcut();
+    try expectEqual(Decision.close_menu, fm.escape());
+    try expectEqual(Focus.split, fm.mode);
+
+    // Split shortcut closes back to AGENT.
+    try expectEqual(Decision.split_to_agent, fm.toggleSplit());
+    try expectEqual(Focus.agent, fm.mode);
+    try expectEqual(Focus.agent, fm.last_pty.toFocus());
+
+    // Guest VM round-trips back to SPLIT when opened from SPLIT.
+    var g = FocusMachine{ .mode = .split, .last_pty = .split };
+    try expectEqual(Decision.guest_to_vm, g.guestShortcut());
+    try expectEqual(Focus.vm, g.mode);
+    try expectEqual(Decision.guest_to_split, g.guestShortcut());
+    try expectEqual(Focus.split, g.mode);
+
+    // Directional focus for every split edge:
+    const cases = [_]struct {
+        edge: config.SplitPosition,
+        toward: FocusDirection,
+        away: FocusDirection,
+        ortho: [2]FocusDirection,
+    }{
+        .{ .edge = .bottom, .toward = .down, .away = .up, .ortho = .{ .left, .right } },
+        .{ .edge = .top, .toward = .up, .away = .down, .ortho = .{ .left, .right } },
+        .{ .edge = .left, .toward = .left, .away = .right, .ortho = .{ .up, .down } },
+        .{ .edge = .right, .toward = .right, .away = .left, .ortho = .{ .up, .down } },
+    };
+    for (cases) |case| {
+        var f = FocusMachine{ .split_position = case.edge };
+        try expectEqual(Decision.focus_to_split, f.focusDirection(case.toward, case.edge));
+        try expectEqual(Focus.split, f.mode);
+        // Already on split edge: pressing toward split is a no-op.
+        try expectEqual(Decision.ignore, f.focusDirection(case.toward, case.edge));
+        try expectEqual(Focus.split, f.mode);
+        try expectEqual(Decision.focus_to_agent, f.focusDirection(case.away, case.edge));
+        try expectEqual(Focus.agent, f.mode);
+        // Already on agent: pressing away from split is a no-op.
+        try expectEqual(Decision.ignore, f.focusDirection(case.away, case.edge));
+        for (case.ortho) |dir| {
+            try expectEqual(Decision.ignore, f.focusDirection(dir, case.edge));
+            try expectEqual(Focus.agent, f.mode);
+        }
+        // handleKey uses the stored split_position field.
+        try expectEqual(Decision.focus_to_split, f.handleKey(.{ .class = switch (case.toward) {
+            .up => .focus_up,
+            .down => .focus_down,
+            .left => .focus_left,
+            .right => .focus_right,
+        } }));
+        try expectEqual(Focus.split, f.mode);
+    }
+
+    // Split shell exit preserves overlays opened from VM, retargets SPLIT overlays, resets VM return to AGENT.
+    var sx = FocusMachine{ .mode = .menu, .return_target = .split, .vm_return_target = .split };
+    sx.onSplitExited();
+    try expectEqual(PtyTarget.agent, sx.returnTarget());
+    try expectEqual(PtyTarget.agent, sx.vm_return_target);
+    try expectEqual(Focus.menu, sx.mode);
+
+    var sv = FocusMachine{ .mode = .menu, .return_target = .vm, .vm_return_target = .vm };
+    sv.onSplitExited();
+    try expectEqual(PtyTarget.vm, sv.returnTarget());
+
+    var s_focus = FocusMachine{ .mode = .split, .last_pty = .split };
+    s_focus.onSplitExited();
+    try expectEqual(Focus.agent, s_focus.mode);
+
+    // Latches block split/directional transitions.
+    var locked = FocusMachine{ .exit_requested = true };
+    try expectEqual(Decision.ignore, locked.toggleSplit());
+    try expectEqual(Decision.ignore, locked.focusDirection(.down, .bottom));
+    try expectEqual(Focus.agent, locked.mode);
 }
