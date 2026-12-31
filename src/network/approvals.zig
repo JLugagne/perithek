@@ -653,6 +653,17 @@ pub const ApprovalStore = struct {
         if (self.selected + 1 < self.items.items.len) self.selected += 1;
     }
 
+    /// Move approval selection by `delta` rows, clamped to valid bounds.
+    pub fn moveBy(self: *ApprovalStore, delta: isize) void {
+        if (self.items.items.len == 0) {
+            self.selected = 0;
+            return;
+        }
+        const last: isize = @intCast(self.items.items.len - 1);
+        const current: isize = @intCast(self.selected);
+        self.selected = @intCast(std.math.clamp(current + delta, 0, last));
+    }
+
     /// Selected grant option for the selected approval, or null.
     pub fn selectedGrantOption(self: *const ApprovalStore) ?*const sandbox.backend.ApprovalOption {
         const item = self.selectedItem() orelse return null;

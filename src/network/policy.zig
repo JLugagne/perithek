@@ -563,7 +563,7 @@ pub fn resolveConflictByResourceAndRetryNoRefreshWithMessage(
 }
 
 /// Remove a confirmed removable sandbox network rule inline.
-/// @implements(NET-POL-001.I8#dd84c5e2)
+/// @implements(NET-POL-001.I8#e9c74b12)
 /// @implements(NET-POL-001.I5#5f8c6eb9)
 pub fn removeRule(
     allocator: std.mem.Allocator,
@@ -736,7 +736,7 @@ fn readFixture(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 
 test "NET-POL-001.I4 ground-truth policy ls classifies scopes and removable sandbox rules" {
     // @test(NET-POL-001.I4#a3e5e0fb)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     const json = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_ls.json");
     defer allocator.free(json);
@@ -794,7 +794,7 @@ test "NET-POL-001.I4 legacy policy ls fixture classifies sandbox and global rule
 
 test "NET-POL-001.I4 org/kit/http/filesystem scope rejection and wildcard shadow matching" {
     // @test(NET-POL-001.I4#a3e5e0fb)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     const fixtures = [_]struct {
         scope: []const u8,
@@ -980,7 +980,7 @@ test "NET-POL-001.I5 resolveConflictAndRetry requires validation of every rule i
 }
 
 test "NET-POL-001.I8 removeRule refuses non-removable inline and removes removable by id" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I5#5f8c6eb9)
     const allocator = std.testing.allocator;
     const json = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_ls.json");
@@ -1244,7 +1244,7 @@ test "NET-POL-001.I5 falls back to resource selector when opposite rule has no i
 }
 
 test "NET-POL-001.I8 removeRule validates rule id before backend call" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     var backend = SelectorBackend{};
     var rule = sandbox.backend.PolicyRule{
@@ -1258,6 +1258,11 @@ test "NET-POL-001.I8 removeRule validates rule id before backend call" {
     rule.id = @constCast("--bad");
     try std.testing.expectError(
         error.InitialHyphen,
+        removeRule(allocator, backend.asBackend(), "claude-demo", &rule, .host_user_key),
+    );
+    rule.id = @constCast("");
+    try std.testing.expectError(
+        error.Empty,
         removeRule(allocator, backend.asBackend(), "claude-demo", &rule, .host_user_key),
     );
     try std.testing.expectEqual(@as(usize, 0), backend.removed_count);
@@ -1448,7 +1453,7 @@ test "NET-POL-001.I5 findOppositeSandboxRules skips disabled and non-exact decis
 
 test "NET-POL-001.I5 resolveConflictAndRetry refuses non-removable rules with zero removals" {
     // @test(NET-POL-001.I5#5f8c6eb9)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     var res = [1][]u8{@constCast("api.example.com")};
 

@@ -15,6 +15,8 @@ const max_path_bytes: usize = std.fs.max_path_bytes;
 pub const Key = union(enum) {
     up,
     down,
+    page_up,
+    page_down,
     tab,
     escape,
     enter,
@@ -29,13 +31,14 @@ pub const AddField = enum { host_path, target_path, read_only };
 pub const Layer = enum {
     root,
     add_form,
+    edit_form,
     confirm_recreate,
     recreating,
     recovery_error,
 };
 
 /// Pending mount edit awaiting destructive confirmation.
-pub const PendingAction = enum { add, remove, toggle };
+pub const PendingAction = enum { add, edit, remove, toggle };
 
 /// Explicit error set for Folders dialog public operations.
 pub const Error = error{
@@ -201,8 +204,8 @@ const LoadError = error{
 const CheckError = error{ OutOfMemory, SecretListFailed };
 
 /// Folders modal state machine and hot recreation controller (`FLD-REC-001`).
-/// @implements(FLD-REC-001#7e773712)
-/// @implements(FLD-REC-001.I1#730e44be)
+/// @implements(FLD-REC-001#d70ea160)
+/// @implements(FLD-REC-001.I1#22e1bafe)
 /// @implements(SEC-AUT-001.I1#84559aa1)
 pub const FoldersDialog = struct {
     allocator: std.mem.Allocator,
@@ -217,6 +220,7 @@ pub const FoldersDialog = struct {
     inherited_mounts: []yaml_codec.Mount = &.{},
     merged_doc: ?yaml_codec.Document = null,
     form: AddForm = .{},
+    edit_index: ?usize = null,
     pending_mounts: ?[]yaml_codec.Mount = null,
     pending_action: ?PendingAction = null,
     error_text: ?[]u8 = null,
@@ -224,6 +228,7 @@ pub const FoldersDialog = struct {
     recreate_state: recreate.State,
     write_hooks: branch_store.Hooks = .{},
     spinner_frame: usize = 0,
+    visible_rows: usize = 1,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -281,6 +286,7 @@ pub const FoldersDialog = struct {
             self.pending_mounts = null;
         }
         self.pending_action = null;
+        self.edit_index = null;
     }
 
     fn clearError(self: *FoldersDialog) void {
@@ -335,6 +341,7 @@ pub const FoldersDialog = struct {
         self.freePending();
         self.clearFeedback();
         self.form.reset();
+        self.edit_index = null;
         self.recreate_state.reset();
         self.layer = .root;
         self.selected = 0;
@@ -450,7 +457,35 @@ pub const FoldersDialog = struct {
     }
 
     pub fn totalRows(self: *const FoldersDialog) usize {
-        return 1 + self.inherited_mounts.len + self.local_mounts.len;
+        return 1 + self.inherited_mounts.len + self.effectiveMounts().len;
+    }
+
+    /// Current working mount list: staged changes when present, else disk state.
+    fn effectiveMounts(self: *const FoldersDialog) []const yaml_codec.Mount {
+        return self.pending_mounts orelse self.local_mounts;
+    }
+
+    fn hasStagedChanges(self: *const FoldersDialog) bool {
+        return self.pending_mounts != null;
+    }
+
+    /// Page size for PageUp/PageDown: `max(1, visible_rows - 1)`.
+    pub fn pageSize(self: *const FoldersDialog) usize {
+        if (self.visible_rows <= 1) return 1;
+        return self.visible_rows - 1;
+    }
+
+    fn movePage(self: *FoldersDialog, forward: bool) void {
+        const total = self.totalRows();
+        if (total == 0) {
+            self.selected = 0;
+            return;
+        }
+        const step: isize = @intCast(self.pageSize());
+        const delta: isize = if (forward) step else -step;
+        const last: isize = @intCast(total - 1);
+        const current: isize = @intCast(self.selected);
+        self.selected = @intCast(std.math.clamp(current + delta, 0, last));
     }
 
     fn clampSelected(self: *FoldersDialog) void {
@@ -466,14 +501,46 @@ pub const FoldersDialog = struct {
         const base = 1 + self.inherited_mounts.len;
         if (row < base) return null;
         const idx = row - base;
-        if (idx >= self.local_mounts.len) return null;
+        if (idx >= self.effectiveMounts().len) return null;
         return idx;
     }
 
     fn openAddForm(self: *FoldersDialog) void {
         self.clearFeedback();
         self.form.reset();
+        self.edit_index = null;
         self.layer = .add_form;
+    }
+
+    fn openEditForm(self: *FoldersDialog) Error!void {
+        self.clearFeedback();
+        if (self.selected == 0) {
+            try self.setError("refused: primary workspace mount cannot be edited");
+            return;
+        }
+        const local_index = self.localIndexForRow(self.selected) orelse {
+            try self.setError("refused: inherited template mount cannot be edited from local sbxenv.yaml");
+            return;
+        };
+        const mounts = self.effectiveMounts();
+        const mount = mounts[local_index];
+        if (mount.path.len > self.form.host_buf.len or
+            (mount.target != null and mount.target.?.len > self.form.target_buf.len))
+        {
+            try self.setError("path input exceeds maximum length");
+            return;
+        }
+        self.form.reset();
+        @memcpy(self.form.host_buf[0..mount.path.len], mount.path);
+        self.form.host_len = mount.path.len;
+        if (mount.target) |target| {
+            @memcpy(self.form.target_buf[0..target.len], target);
+            self.form.target_len = target.len;
+        }
+        self.form.read_only = mount.read_only;
+        self.form.field = .host_path;
+        self.edit_index = local_index;
+        self.layer = .edit_form;
     }
 
     fn openConfirmPending(self: *FoldersDialog, pending: []yaml_codec.Mount, action: PendingAction) void {
@@ -528,14 +595,15 @@ pub const FoldersDialog = struct {
         return std.fs.path.resolveAlloc(self.allocator, &.{resolved}) catch error.OutOfMemory;
     }
 
-    fn isDuplicateMount(self: *FoldersDialog, canonical_path: []const u8, target: ?[]const u8) Error!bool {
+    fn isDuplicateMount(self: *FoldersDialog, canonical_path: []const u8, target: ?[]const u8, skip_local_index: ?usize) Error!bool {
         const candidate = stripTrailingSlash(canonical_path);
         if (self.primary_workspace) |primary| {
             const normalized = self.normalizedExistingPath(primary) catch return error.OutOfMemory;
             defer self.allocator.free(normalized);
             if (std.mem.eql(u8, candidate, stripTrailingSlash(normalized))) return true;
         }
-        for (self.local_mounts) |mount| {
+        for (self.effectiveMounts(), 0..) |mount, index| {
+            if (skip_local_index != null and skip_local_index.? == index) continue;
             const normalized = self.normalizedExistingPath(mount.path) catch return error.OutOfMemory;
             defer self.allocator.free(normalized);
             if (std.mem.eql(u8, candidate, stripTrailingSlash(normalized))) return true;
@@ -650,7 +718,7 @@ pub const FoldersDialog = struct {
         return false;
     }
 
-    fn submitAdd(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
+    fn submitMountForm(self: *FoldersDialog, host: *tui.session.DialogHost, editing_index: ?usize) Error!void {
         self.clearFeedback();
         const raw_host = self.form.host();
         security.input.validateCliFolderMountHostPath(raw_host) catch {
@@ -677,7 +745,13 @@ pub const FoldersDialog = struct {
             target = raw_target;
         }
 
-        if (try self.isDuplicateMount(canonical, target)) {
+        if (editing_index) |idx| {
+            if (idx >= self.effectiveMounts().len) {
+                try self.setError("refused: mount no longer exists");
+                return;
+            }
+        }
+        if (try self.isDuplicateMount(canonical, target, editing_index)) {
             try self.setError("refused: duplicate mount");
             return;
         }
@@ -685,40 +759,85 @@ pub const FoldersDialog = struct {
             if (try self.rejectWritableEnclosure(host, canonical)) return;
         }
 
-        const new_list = self.allocator.alloc(yaml_codec.Mount, self.local_mounts.len + 1) catch return error.OutOfMemory;
+        const existing = self.effectiveMounts();
+        const new_len = if (editing_index != null) existing.len else existing.len + 1;
+        const new_list = self.allocator.alloc(yaml_codec.Mount, new_len) catch return error.OutOfMemory;
         var filled: usize = 0;
         errdefer {
             for (new_list[0..filled]) |*mount| mount.deinit(self.allocator);
             if (new_list.len > 0) self.allocator.free(new_list);
         }
-        for (self.local_mounts) |mount| {
-            const path = self.allocator.dupe(u8, mount.path) catch return error.OutOfMemory;
-            errdefer self.allocator.free(path);
-            const mount_target: ?[]u8 = if (mount.target) |t|
-                (self.allocator.dupe(u8, t) catch return error.OutOfMemory)
+        if (editing_index) |idx| {
+            for (0..new_len) |index| {
+                if (index == idx) {
+                    const new_path = self.allocator.dupe(u8, canonical) catch return error.OutOfMemory;
+                    const new_target: ?[]u8 = if (target) |t|
+                        (self.allocator.dupe(u8, t) catch {
+                            self.allocator.free(new_path);
+                            return error.OutOfMemory;
+                        })
+                    else
+                        null;
+                    new_list[filled] = .{ .path = new_path, .target = new_target, .read_only = self.form.read_only };
+                    filled += 1;
+                    continue;
+                }
+                const mount = existing[index];
+                const path = self.allocator.dupe(u8, mount.path) catch return error.OutOfMemory;
+                errdefer self.allocator.free(path);
+                const mount_target: ?[]u8 = if (mount.target) |t|
+                    (self.allocator.dupe(u8, t) catch return error.OutOfMemory)
+                else
+                    null;
+                new_list[filled] = .{ .path = path, .target = mount_target, .read_only = mount.read_only };
+                filled += 1;
+            }
+        } else {
+            for (existing) |mount| {
+                const path = self.allocator.dupe(u8, mount.path) catch return error.OutOfMemory;
+                errdefer self.allocator.free(path);
+                const mount_target: ?[]u8 = if (mount.target) |t|
+                    (self.allocator.dupe(u8, t) catch return error.OutOfMemory)
+                else
+                    null;
+                new_list[filled] = .{ .path = path, .target = mount_target, .read_only = mount.read_only };
+                filled += 1;
+            }
+            const new_path = self.allocator.dupe(u8, canonical) catch return error.OutOfMemory;
+            const new_target: ?[]u8 = if (target) |t|
+                (self.allocator.dupe(u8, t) catch {
+                    self.allocator.free(new_path);
+                    return error.OutOfMemory;
+                })
             else
                 null;
-            new_list[filled] = .{ .path = path, .target = mount_target, .read_only = mount.read_only };
+            new_list[filled] = .{ .path = new_path, .target = new_target, .read_only = self.form.read_only };
             filled += 1;
         }
-        const new_path = self.allocator.dupe(u8, canonical) catch return error.OutOfMemory;
-        errdefer self.allocator.free(new_path);
-        const new_target: ?[]u8 = if (target) |t|
-            (self.allocator.dupe(u8, t) catch return error.OutOfMemory)
-        else
-            null;
-        new_list[filled] = .{ .path = new_path, .target = new_target, .read_only = self.form.read_only };
-        filled += 1;
-        self.openConfirmPending(new_list, .add);
+        self.openConfirmPending(new_list, if (editing_index != null) .edit else .add);
         self.form.reset();
+        self.edit_index = null;
+    }
+
+    fn submitAdd(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
+        try self.submitMountForm(host, null);
+    }
+
+    fn submitEdit(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
+        const idx = self.edit_index orelse {
+            try self.setError("refused: no mount selected for edit");
+            return;
+        };
+        try self.submitMountForm(host, idx);
     }
 
     fn handleAddFormKey(self: *FoldersDialog, key: Key, host: *tui.session.DialogHost) Error!void {
+        const is_edit = self.layer == .edit_form;
         switch (key) {
             .escape => self.cancelSublayer(),
             .tab => self.form.advanceField(),
             .backspace => self.form.backspace(),
-            .enter => try self.submitAdd(host),
+            .enter => if (is_edit) try self.submitEdit(host) else try self.submitAdd(host),
             .char => |ch| {
                 if (ch == ' ') {
                     self.form.toggleReadOnly();
@@ -730,7 +849,7 @@ pub const FoldersDialog = struct {
                     error.NotEditable => {},
                 };
             },
-            .up, .down => {},
+            .up, .down, .page_up, .page_down => {},
         }
     }
 
@@ -744,6 +863,14 @@ pub const FoldersDialog = struct {
                 if (self.selected + 1 < self.totalRows()) self.selected += 1;
                 self.clearError();
             },
+            .page_up => {
+                self.movePage(false);
+                self.clearError();
+            },
+            .page_down => {
+                self.movePage(true);
+                self.clearError();
+            },
             .char => |ch| switch (ch) {
                 'k' => {
                     if (self.selected > 0) self.selected -= 1;
@@ -754,6 +881,7 @@ pub const FoldersDialog = struct {
                     self.clearError();
                 },
                 'a' => self.openAddForm(),
+                'e' => try self.openEditForm(),
                 'r' => try self.toggleSelected(host),
                 'd' => try self.removeSelected(host),
                 else => {},
@@ -772,7 +900,7 @@ pub const FoldersDialog = struct {
             try self.setError("refused: inherited template mount cannot be toggled from local sbxenv.yaml");
             return;
         };
-        const pending = cloneMounts(self.allocator, self.local_mounts) catch return error.OutOfMemory;
+        const pending = cloneMounts(self.allocator, self.effectiveMounts()) catch return error.OutOfMemory;
         errdefer freeMounts(self.allocator, pending);
         pending[local_index].read_only = !pending[local_index].read_only;
         if (!pending[local_index].read_only) {
@@ -795,14 +923,15 @@ pub const FoldersDialog = struct {
             try self.setError("refused: inherited template mount cannot be removed from local sbxenv.yaml");
             return;
         };
-        const new_len = self.local_mounts.len - 1;
+        const existing = self.effectiveMounts();
+        const new_len = existing.len - 1;
         const pending = self.allocator.alloc(yaml_codec.Mount, new_len) catch return error.OutOfMemory;
         var filled: usize = 0;
         errdefer {
             for (pending[0..filled]) |*mount| mount.deinit(self.allocator);
             if (pending.len > 0) self.allocator.free(pending);
         }
-        for (self.local_mounts, 0..) |mount, index| {
+        for (existing, 0..) |mount, index| {
             if (index == local_index) continue;
             const path = self.allocator.dupe(u8, mount.path) catch return error.OutOfMemory;
             errdefer self.allocator.free(path);
@@ -934,12 +1063,30 @@ pub const FoldersDialog = struct {
         switch (key) {
             .enter => try self.beginRecreation(host),
             .escape => self.cancelPendingConfirm(),
+            .up => if (self.selected > 0) {
+                self.selected -= 1;
+            },
+            .down => if (self.selected + 1 < self.totalRows()) {
+                self.selected += 1;
+            },
             .char => |ch| switch (ch) {
                 'y', 'Y' => try self.beginRecreation(host),
                 'n', 'N' => self.cancelPendingConfirm(),
+                'k' => if (self.selected > 0) {
+                    self.selected -= 1;
+                },
+                'j' => if (self.selected + 1 < self.totalRows()) {
+                    self.selected += 1;
+                },
+                // Stage additional local mount changes through the same
+                // confirmation modal before committing once.
+                'a' => self.openAddForm(),
+                'e' => try self.openEditForm(),
+                'r' => try self.toggleSelected(host),
+                'd' => try self.removeSelected(host),
                 else => {},
             },
-            .up, .down, .tab, .backspace => {},
+            .page_up, .page_down, .tab, .backspace => {},
         }
     }
 
@@ -955,7 +1102,7 @@ pub const FoldersDialog = struct {
         if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
         switch (self.layer) {
             .root => try self.handleRootKey(key, host),
-            .add_form => try self.handleAddFormKey(key, host),
+            .add_form, .edit_form => try self.handleAddFormKey(key, host),
             .confirm_recreate => try self.handleConfirmKey(key, host),
             .recreating, .recovery_error => {},
         }
@@ -969,7 +1116,7 @@ pub const FoldersDialog = struct {
         origin: security.authz.Origin,
     ) Error!void {
         if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
-        if (self.layer != .add_form) return;
+        if (self.layer != .add_form and self.layer != .edit_form) return;
         if (self.form.field == .read_only) return;
         for (text) |ch| {
             if (ch < 0x20 or ch > 0x7e) continue;
@@ -986,10 +1133,11 @@ pub const FoldersDialog = struct {
     /// Cancel the active sub-form or confirmation layer.
     pub fn cancelSublayer(self: *FoldersDialog) void {
         switch (self.layer) {
-            .add_form => {
+            .add_form, .edit_form => {
                 self.form.reset();
+                self.edit_index = null;
                 self.clearFeedback();
-                self.layer = .root;
+                self.layer = if (self.pending_mounts != null) .confirm_recreate else .root;
             },
             .confirm_recreate => self.cancelPendingConfirm(),
             else => {},
@@ -1095,21 +1243,22 @@ pub const FoldersDialogRenderer = struct {
     }
 
     /// Draw the active Folders modal layer into `win`.
-    pub fn drawIntoWindow(self: *FoldersDialogRenderer, win: vaxis.Window, dialog: *const FoldersDialog) Error!void {
+    pub fn drawIntoWindow(self: *FoldersDialogRenderer, win: vaxis.Window, dialog: *FoldersDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const bg = tui.tokens.dialog_bg_color;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        const fg = theme.text_primary;
 
         win.fill(.{
             .char = .{ .grapheme = " ", .width = 1 },
             .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() },
         });
         const boundary = switch (dialog.layer) {
-            .confirm_recreate, .recovery_error => tui.tokens.danger_color,
-            .recreating => tui.tokens.warning_color,
-            else => tui.tokens.dialog_border_color,
+            .confirm_recreate, .recovery_error => theme.border_danger,
+            .recreating => theme.warning,
+            else => theme.border_dialog,
         };
         drawBorder(win, boundary, bg);
         if (win.width < 6 or win.height < 4) return;
@@ -1119,7 +1268,7 @@ pub const FoldersDialogRenderer = struct {
         if (inner_w == 0) return;
         switch (dialog.layer) {
             .root => try self.drawRoot(win, arena, dialog, inner_x, inner_w, bg),
-            .add_form => try self.drawAddForm(win, arena, dialog, inner_x, inner_w, bg),
+            .add_form, .edit_form => try self.drawAddForm(win, arena, dialog, inner_x, inner_w, bg),
             .confirm_recreate => try self.drawConfirm(win, arena, dialog, inner_x, inner_w, bg),
             .recreating => try self.drawRecreating(win, arena, dialog, inner_x, inner_w, bg),
             .recovery_error => try self.drawRecovery(win, arena, dialog, inner_x, inner_w, bg),
@@ -1130,31 +1279,48 @@ pub const FoldersDialogRenderer = struct {
         self: *FoldersDialogRenderer,
         win: vaxis.Window,
         arena: std.mem.Allocator,
-        dialog: *const FoldersDialog,
+        dialog: *FoldersDialog,
         inner_x: u16,
         inner_w: u16,
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const fg = theme.text_primary;
         const clean_sandbox = try cleanField(arena, dialog.sandbox_name);
         const has_footer = win.height >= 6;
         const has_status = win.height >= 7;
         const content_top: u16 = 2;
         const content_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
         const rows: usize = if (content_bottom > content_top) content_bottom - content_top else 0;
+        dialog.visible_rows = if (rows > 0) rows else 1;
         const total = dialog.totalRows();
         const start = scrollStart(dialog.selected, total, rows);
         const title = if (total > rows and rows > 0) blk: {
             const end = @min(start + rows, total);
             break :blk std.fmt.allocPrint(arena, "Folders [sandbox: {s}] {d}-{d} / {d}", .{ clean_sandbox, start + 1, end, total }) catch return error.OutOfMemory;
-        } else std.fmt.allocPrint(arena, "Folders [sandbox: {s}]", .{clean_sandbox}) catch return error.OutOfMemory;
+        } else if (dialog.hasStagedChanges())
+            std.fmt.allocPrint(arena, "Folders [sandbox: {s}] (staged)", .{clean_sandbox}) catch return error.OutOfMemory
+        else
+            std.fmt.allocPrint(arena, "Folders [sandbox: {s}]", .{clean_sandbox}) catch return error.OutOfMemory;
         _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
         if (content_top >= content_bottom) return;
         const visible = @min(rows, total - start);
+        const effective_mounts = dialog.effectiveMounts();
         for (0..visible) |offset| {
             const index = start + offset;
             const selected = index == dialog.selected;
+            const row: u16 = content_top + @as(u16, @intCast(offset));
+            const row_bg = if (selected) theme.surface_selection else bg;
+            if (selected) {
+                var paint_x: u16 = 1;
+                while (paint_x + 1 < win.width) : (paint_x += 1) {
+                    win.writeCell(paint_x, row, .{
+                        .char = .{ .grapheme = " ", .width = 1 },
+                        .style = .{ .bg = row_bg.toVaxis() },
+                    });
+                }
+            }
             var line: []const u8 = "";
             if (index == 0) {
                 const raw_primary = dialog.primary_workspace orelse ".";
@@ -1183,7 +1349,7 @@ pub const FoldersDialogRenderer = struct {
                 }
             } else {
                 const local_index = index - 1 - dialog.inherited_mounts.len;
-                const mount = dialog.local_mounts[local_index];
+                const mount = effective_mounts[local_index];
                 const clean_path = try cleanField(arena, mount.path);
                 if (mount.target) |target| {
                     const clean_target = try cleanField(arena, target);
@@ -1201,16 +1367,16 @@ pub const FoldersDialogRenderer = struct {
                     }) catch return error.OutOfMemory;
                 }
             }
-            _ = drawCleanText(win, inner_x, content_top + @as(u16, @intCast(offset)), line, inner_w, fg, bg, selected);
+            _ = drawCleanText(win, inner_x, row, line, inner_w, fg, row_bg, selected);
         }
         if (has_status) {
             const status_row: u16 = win.height - 3;
             if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.danger, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.warning, bg, false);
             }
         }
         if (has_footer) {
@@ -1219,9 +1385,9 @@ pub const FoldersDialogRenderer = struct {
                 win,
                 inner_x,
                 footer_row,
-                "j/k move  a add  r toggle RO/RW  d remove  Esc close",
+                "j/k PgUp/PgDn move  a add  e edit  r toggle RO/RW  d remove  Enter confirm  Esc close",
                 inner_w,
-                tui.tokens.text_secondary,
+                theme.text_secondary,
                 bg,
                 false,
             );
@@ -1232,14 +1398,15 @@ pub const FoldersDialogRenderer = struct {
         self: *FoldersDialogRenderer,
         win: vaxis.Window,
         arena: std.mem.Allocator,
-        dialog: *const FoldersDialog,
+        dialog: *FoldersDialog,
         inner_x: u16,
         inner_w: u16,
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        const fg = tui.tokens.text_primary;
-        _ = drawCleanText(win, inner_x, 1, "Add Mount", inner_w, fg, bg, true);
+        const theme = tui.tokens.activeTheme();
+        const fg = theme.text_primary;
+        _ = drawCleanText(win, inner_x, 1, if (dialog.layer == .edit_form) "Edit Mount" else "Add Mount", inner_w, fg, bg, true);
         var row: u16 = 2;
         const clean_host = try cleanField(arena, dialog.form.host());
         const host_line = std.fmt.allocPrint(arena, "{s}Host path: {s}", .{
@@ -1268,7 +1435,7 @@ pub const FoldersDialogRenderer = struct {
                 const status_row: u16 = win.height - 3;
                 if (dialog.inlineError()) |text| {
                     const clean = try cleanField(arena, text);
-                    _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                    _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.danger, bg, true);
                 }
             }
             _ = drawCleanText(
@@ -1277,7 +1444,7 @@ pub const FoldersDialogRenderer = struct {
                 footer_row,
                 "Tab next field  Space toggle :ro  Enter submit  Esc cancel",
                 inner_w,
-                tui.tokens.text_secondary,
+                theme.text_secondary,
                 bg,
                 false,
             );
@@ -1288,28 +1455,33 @@ pub const FoldersDialogRenderer = struct {
         self: *FoldersDialogRenderer,
         win: vaxis.Window,
         arena: std.mem.Allocator,
-        dialog: *const FoldersDialog,
+        dialog: *FoldersDialog,
         inner_x: u16,
         inner_w: u16,
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        _ = arena;
-        _ = dialog;
-        const danger = tui.tokens.danger_color;
+        const theme = tui.tokens.activeTheme();
+        const danger = theme.danger;
         _ = drawCleanText(win, inner_x, 1, "Confirm Sandbox Recreation", inner_w, danger, bg, true);
         var row: u16 = 2;
         if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Lost: ephemeral container state, current agent session, any active VM console PTY", inner_w, tui.tokens.text_primary, bg, false);
+        _ = drawCleanText(win, inner_x, row, "Lost: ephemeral container state, current agent session, any active VM console PTY", inner_w, theme.text_primary, bg, false);
         row += 1;
         if (row >= win.height - 1) return;
         _ = drawCleanText(win, inner_x, row, "Lost: static sandbox secrets are deleted by sbx env rm", inner_w, danger, bg, false);
         row += 1;
         if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Preserved: host files, # perithek-template header, other ./sbxenv.yaml sections", inner_w, tui.tokens.text_secondary, bg, false);
+        _ = drawCleanText(win, inner_x, row, "Preserved: host files, # perithek-template header, other ./sbxenv.yaml sections", inner_w, theme.text_secondary, bg, false);
         row += 1;
         if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Preserved: command secrets in ./sbxenv.yaml re-provision", inner_w, tui.tokens.text_secondary, bg, false);
+        _ = drawCleanText(win, inner_x, row, "Preserved: command secrets in ./sbxenv.yaml re-provision", inner_w, theme.text_secondary, bg, false);
+        row += 1;
+        if (row < win.height - 1 and dialog.pending_mounts != null) {
+            const staged_count = dialog.pending_mounts.?.len;
+            const staged_line = std.fmt.allocPrint(arena, "Staged local mounts: {d} (a/e/r/d stage more)", .{staged_count}) catch return error.OutOfMemory;
+            _ = drawCleanText(win, inner_x, row, staged_line, inner_w, theme.text_secondary, bg, false);
+        }
         if (win.height >= 6) {
             _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, danger, bg, true);
         }
@@ -1325,7 +1497,8 @@ pub const FoldersDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        _ = drawCleanText(win, inner_x, 1, "Recreating Sandbox (non-dismissible)", inner_w, tui.tokens.warning_color, bg, true);
+        const theme = tui.tokens.activeTheme();
+        _ = drawCleanText(win, inner_x, 1, "Recreating Sandbox (non-dismissible)", inner_w, theme.warning, bg, true);
         const current = dialog.recreate_state.nextStep();
         const last_done = dialog.recreate_state.last_completed_step;
         var row: u16 = 2;
@@ -1346,12 +1519,12 @@ pub const FoldersDialogRenderer = struct {
                 std.fmt.allocPrint(arena, "{s} {s}  {s}", .{ marker, step.label(), tui.loader.glyphForFrame(dialog.spinner_frame) }) catch return error.OutOfMemory
             else
                 std.fmt.allocPrint(arena, "{s} {s}", .{ marker, step.label() }) catch return error.OutOfMemory;
-            const color = if (active) tui.tokens.warning_color else tui.tokens.text_primary;
+            const color = if (active) theme.warning else theme.text_primary;
             _ = drawCleanText(win, inner_x, row, line, inner_w, color, bg, active);
             row += 1;
         }
         if (win.height >= 6) {
-            _ = drawCleanText(win, inner_x, win.height - 2, "Esc and shortcuts are disabled while recreation is running", inner_w, tui.tokens.text_secondary, bg, false);
+            _ = drawCleanText(win, inner_x, win.height - 2, "Esc and shortcuts are disabled while recreation is running", inner_w, theme.text_secondary, bg, false);
         }
     }
 
@@ -1365,21 +1538,22 @@ pub const FoldersDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        const danger = tui.tokens.danger_color;
+        const theme = tui.tokens.activeTheme();
+        const danger = theme.danger;
         _ = drawCleanText(win, inner_x, 1, "Recreation Failed", inner_w, danger, bg, true);
         var row: u16 = 2;
         if (row < win.height - 1) {
             const failed_label = if (dialog.recreate_state.failed_step) |step| step.label() else "recreation step";
             const detail = try cleanField(arena, dialog.recreate_state.error_text orelse "recreation failed");
             const line = std.fmt.allocPrint(arena, "{s}: {s}", .{ failed_label, detail }) catch return error.OutOfMemory;
-            _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+            _ = drawCleanText(win, inner_x, row, line, inner_w, theme.text_primary, bg, false);
             row += 1;
         }
         if (row < win.height - 1) {
             _ = drawCleanText(win, inner_x, row, "Retry (r)   Exit (q)", inner_w, danger, bg, true);
         }
         if (win.height >= 6) {
-            _ = drawCleanText(win, inner_x, win.height - 2, "Esc is disabled; only Retry (r) or Exit (q) is accepted", inner_w, tui.tokens.text_secondary, bg, false);
+            _ = drawCleanText(win, inner_x, win.height - 2, "Esc is disabled; only Retry (r) or Exit (q) is accepted", inner_w, theme.text_secondary, bg, false);
         }
     }
 };
@@ -1528,7 +1702,7 @@ pub const SessionFoldersDialog = struct {
         const dialog = if (self.dialog) |*d| d else return .root;
         return switch (dialog.layer) {
             .root => .root,
-            .add_form => .sub_form,
+            .add_form, .edit_form => .sub_form,
             .confirm_recreate => .confirm,
             .recreating => .recreating,
             .recovery_error => .recovery_error,
@@ -1642,6 +1816,8 @@ fn plainChar(vkey: vaxis.Key) ?u8 {
 fn mapKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.up) return .up;
     if (vkey.codepoint == vaxis.Key.down) return .down;
+    if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
+    if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
     if (vkey.codepoint == vaxis.Key.tab) return .tab;
     if (vkey.codepoint == vaxis.Key.escape) return .escape;
     if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
@@ -2064,7 +2240,7 @@ test "FLD-REC-001.S2 I4 I2 I3 confirmation cancel keeps mounts, file, backend an
 }
 
 test "FLD-REC-001.I1 Folders dialog displays primary/inherited/local mounts and refuses locked rows" {
-    // @test(FLD-REC-001.I1#730e44be)
+    // @test(FLD-REC-001.I1#22e1bafe)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2184,7 +2360,7 @@ test "FLD-REC-001.I1 Folders dialog displays primary/inherited/local mounts and 
 
 test "FLD-REC-001.E1 I1 add form rejects invalid, absent, duplicate, bad target, and duplicate mount; Esc cancels" {
     // @test(FLD-REC-001.E1#d773eb01)
-    // @test(FLD-REC-001.I1#730e44be)
+    // @test(FLD-REC-001.I1#22e1bafe)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3007,7 +3183,7 @@ test "FLD-REC-001.E2 I8 Router to OverlayState SessionFoldersDialog step ticks r
 }
 
 test "FLD-REC-001.I1 I6 toggle and removal persist into sbxenv.yaml preserving template header and inherited mounts" {
-    // @test(FLD-REC-001.I1#730e44be)
+    // @test(FLD-REC-001.I1#22e1bafe)
     // @test(FLD-REC-001.I6#38d831ed)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3148,7 +3324,7 @@ test "FLD-REC-001.I1 I6 toggle and removal persist into sbxenv.yaml preserving t
 }
 
 test "FLD-REC-001.I1 I8 SessionFoldersDialog provider opens, forwards keys, draws, and handles retry notice" {
-    // @test(FLD-REC-001.I1#730e44be)
+    // @test(FLD-REC-001.I1#22e1bafe)
     // @test(FLD-REC-001.I8#f2f9eda7)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3262,7 +3438,7 @@ test "FLD-REC-001.E2 property: sanitized recreation errors contain no controls o
 }
 
 test "FLD-REC-001.I1 property: FoldersDialog renderer output is always control-free for adversarial fields" {
-    // @property(FLD-REC-001.I1#730e44be)
+    // @property(FLD-REC-001.I1#22e1bafe)
     const testutil = @import("testutil");
     const Runner = struct {
         fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
@@ -3287,7 +3463,7 @@ test "FLD-REC-001.I1 property: FoldersDialog renderer output is always control-f
 }
 
 test "FLD-REC-001.I1 FoldersDialog renderer and modal state are OOM-safe under checkAllAllocationFailures" {
-    // @test(FLD-REC-001.I1#730e44be)
+    // @test(FLD-REC-001.I1#22e1bafe)
     var screen = try vaxis.Screen.init(std.testing.allocator, .{ .rows = 12, .cols = 60, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(std.testing.allocator);
     const Runner = struct {
@@ -3329,4 +3505,402 @@ test "FoldersDialogRenderer draws animated spinner glyph on active recreating st
     const frame4 = try screenText(allocator, &screen);
     defer allocator.free(frame4);
     try std.testing.expect(std.mem.indexOf(u8, frame4, tui.loader.spinner_frames[4]) != null);
+}
+
+test "FLD-REC-001.I1 TUI-NAV-001.I7 FoldersDialog PageUp/PageDown moves mount selection by one page with authz" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var yaml_buf: std.ArrayList(u8) = .empty;
+    defer yaml_buf.deinit(allocator);
+    try yaml_buf.appendSlice(allocator, "schemaVersion: 1\nname: claude-demo\nagent: claude\nworkspace: .\nadditionalWorkspaces:\n");
+    for (0..8) |i| {
+        const name = try std.fmt.allocPrint(allocator, "mount-{d}", .{i});
+        defer allocator.free(name);
+        try tmp.dir.createDirPath(std.testing.io, name);
+        const path = try testAbsPath(&tmp, allocator, name);
+        defer allocator.free(path);
+        const line = try std.fmt.allocPrint(allocator, "  - path: {s}\n    readOnly: true\n", .{path});
+        defer allocator.free(line);
+        try yaml_buf.appendSlice(allocator, line);
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_buf.items });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    try std.testing.expectEqual(@as(usize, 9), dialog.totalRows());
+    dialog.visible_rows = 4; // page size = 3
+
+    try std.testing.expectEqual(Key.page_down, mapKey(.{ .codepoint = vaxis.Key.page_down }).?);
+    try std.testing.expectEqual(Key.page_up, mapKey(.{ .codepoint = vaxis.Key.page_up }).?);
+    try dialog.handleKey(.page_down, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected);
+    try dialog.handleKey(.page_down, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected);
+    try dialog.handleKey(.page_down, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 8), dialog.selected);
+    try dialog.handleKey(.page_up, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+    try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.page_down, .daemon_event, &rig.host));
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+    try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.page_up, .automatic_timer, &rig.host));
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+}
+
+test "FLD-REC-001.I1 edit in place and staged multi-folder changes commit through one recreation confirmation" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    // @test(FLD-REC-001.I4#307404c8)
+    // @test(FLD-REC-001.I6#38d831ed)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const dir_a = try testAbsPath(&tmp, allocator, "m-a");
+    defer allocator.free(dir_a);
+    const dir_b = try testAbsPath(&tmp, allocator, "m-b");
+    defer allocator.free(dir_b);
+    const dir_c = try testAbsPath(&tmp, allocator, "m-c");
+    defer allocator.free(dir_c);
+    const dir_d = try testAbsPath(&tmp, allocator, "m-d");
+    defer allocator.free(dir_d);
+    try tmp.dir.createDirPath(std.testing.io, "m-a");
+    try tmp.dir.createDirPath(std.testing.io, "m-b");
+    try tmp.dir.createDirPath(std.testing.io, "m-c");
+    try tmp.dir.createDirPath(std.testing.io, "m-d");
+    const original = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    target: /workspace/a
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    target: /workspace/b
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    target: /workspace/c
+        \\    readOnly: true
+        \\
+    , .{ dir_a, dir_b, dir_c });
+    defer allocator.free(original);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.env_paths = &.{local_path};
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    try std.testing.expectEqual(@as(usize, 3), dialog.local_mounts.len);
+
+    // Primary mount cannot be edited.
+    dialog.selected = 0;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "primary") != null);
+
+    // Edit A in place: prefill path/target/RO, change target and RO.
+    dialog.selected = 1;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try std.testing.expectEqualStrings(dir_a, dialog.form.host());
+    try std.testing.expectEqualStrings("/workspace/a", dialog.form.target());
+    try std.testing.expect(dialog.form.read_only);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    while (dialog.form.target_len > 0) try dialog.handleKey(.backspace, .host_user_key, &rig.host);
+    try typeText(&dialog, &rig.host, "/workspace/a-edited");
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, &rig.host);
+    try std.testing.expect(!dialog.form.read_only);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 3), dialog.pending_mounts.?.len);
+    try std.testing.expectEqualStrings("/workspace/a-edited", dialog.pending_mounts.?[0].target.?);
+    try std.testing.expect(!dialog.pending_mounts.?[0].read_only);
+
+    // Stage removal of B from within the same confirmation modal.
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 2), dialog.pending_mounts.?.len);
+    try std.testing.expectEqualStrings(dir_a, dialog.pending_mounts.?[0].path);
+    try std.testing.expectEqualStrings(dir_c, dialog.pending_mounts.?[1].path);
+
+    // Stage addition of D through the same confirmation; Esc from the form
+    // returns to confirmation with prior staged edits preserved.
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+    try dialog.handlePaste(dir_d, .host_user_key);
+    try dialog.handleKey(.escape, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 2), dialog.pending_mounts.?.len);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
+    try dialog.handlePaste(dir_d, .host_user_key);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 3), dialog.pending_mounts.?.len);
+    try std.testing.expectEqualStrings(dir_d, dialog.pending_mounts.?[2].path);
+
+    // Stage an in-place edit of C while still in confirmation.
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try std.testing.expectEqualStrings(dir_c, dialog.form.host());
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    while (dialog.form.target_len > 0) try dialog.handleKey(.backspace, .host_user_key, &rig.host);
+    try typeText(&dialog, &rig.host, "/workspace/c-edited");
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 3), dialog.pending_mounts.?.len);
+    try std.testing.expectEqualStrings("/workspace/c-edited", dialog.pending_mounts.?[1].target.?);
+
+    // A single confirmation commits all staged adds/edits/removals together.
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.recreating, dialog.layer);
+    try dialog.runRecreationToCompletion(&rig.host);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), rig.fake.environment_removals);
+    const written = try readFile(allocator, local_path);
+    defer allocator.free(written);
+    var doc = try yaml_codec.Document.parse(allocator, written);
+    defer doc.deinit(allocator);
+    const mounts = try doc.additionalWorkspaces(allocator);
+    defer {
+        for (mounts) |*m| m.deinit(allocator);
+        if (mounts.len > 0) allocator.free(mounts);
+    }
+    try std.testing.expectEqual(@as(usize, 3), mounts.len);
+    try std.testing.expectEqualStrings(dir_a, mounts[0].path);
+    try std.testing.expectEqualStrings("/workspace/a-edited", mounts[0].target.?);
+    try std.testing.expect(!mounts[0].read_only);
+    try std.testing.expectEqualStrings(dir_c, mounts[1].path);
+    try std.testing.expectEqualStrings("/workspace/c-edited", mounts[1].target.?);
+    try std.testing.expectEqualStrings(dir_d, mounts[2].path);
+    try std.testing.expect(std.mem.indexOf(u8, written, dir_b) == null);
+}
+
+test "FLD-REC-001.E1 edit rejects primary, inherited, duplicate path, and writable command-secret enclosure" {
+    // @test(FLD-REC-001.E1#d773eb01)
+    // @test(FLD-REC-001.I1#22e1bafe)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const inherited_dir = try testAbsPath(&tmp, allocator, "inherited");
+    defer allocator.free(inherited_dir);
+    const dir_a = try testAbsPath(&tmp, allocator, "a");
+    defer allocator.free(dir_a);
+    const dir_b = try testAbsPath(&tmp, allocator, "b");
+    defer allocator.free(dir_b);
+    try tmp.dir.createDirPath(std.testing.io, "inherited");
+    try tmp.dir.createDirPath(std.testing.io, "a");
+    try tmp.dir.createDirPath(std.testing.io, "b");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a/secret-bin", .data = "#!/bin/sh\n" });
+    const template_yaml = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\secrets:
+        \\  declared:
+        \\    command: {s}/secret-bin arg
+        \\    refresh: 30m
+        \\
+    , .{ inherited_dir, dir_a });
+    defer allocator.free(template_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/team.yaml", .data = template_yaml });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const local_yaml = try std.fmt.allocPrint(allocator,
+        \\# perithek-template: team.yaml
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{ dir_a, dir_b });
+    defer allocator.free(local_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.templates_dir = templates_dir;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+    });
+    defer dialog.deinit();
+    try dialog.refresh();
+
+    // Inherited row cannot be edited.
+    dialog.selected = 1;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "inherited") != null);
+
+    // Invalid container target rejected inline.
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try typeText(&dialog, &rig.host, "/workspace/../etc");
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "target") != null);
+    try dialog.handleKey(.escape, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+
+    // Duplicate host path (same as second local mount) rejected.
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    while (dialog.form.host_len > 0) try dialog.handleKey(.backspace, .host_user_key, &rig.host);
+    try typeText(&dialog, &rig.host, dir_b);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "duplicate") != null);
+    try dialog.handleKey(.escape, .host_user_key, &rig.host);
+
+    // Editing the first mount to writable (RW) over command-secret path rejected.
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expect(dialog.form.read_only);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, &rig.host);
+    try std.testing.expect(!dialog.form.read_only);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "command secret") != null);
+    try std.testing.expect(dialog.pending_mounts == null);
+}
+
+test "FLD-REC-001.I1 FoldersDialog renders active light theme surfaces, selection, and confirm border" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_a = try testAbsPath(&tmp, allocator, "a");
+    defer allocator.free(dir_a);
+    try tmp.dir.createDirPath(std.testing.io, "a");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const local_yaml = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{dir_a});
+    defer allocator.free(local_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.env_paths = &.{local_path};
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 18, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(1, 1).?.style.bg);
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, 2).?.style.bg);
+    try std.testing.expect(dialog.visible_rows >= 1);
+
+    dialog.selected = 1;
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_danger.toVaxis(), screen.readCell(0, 0).?.style.fg);
+}
+
+test "FLD-REC-001.I1 staged edit/remove flow and renderer pass checkAllAllocationFailures" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_a = try testAbsPath(&tmp, allocator, "a");
+    defer allocator.free(dir_a);
+    const dir_b = try testAbsPath(&tmp, allocator, "b");
+    defer allocator.free(dir_b);
+    try tmp.dir.createDirPath(std.testing.io, "a");
+    try tmp.dir.createDirPath(std.testing.io, "b");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const local_yaml = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{ dir_a, dir_b });
+    defer allocator.free(local_yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 16, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, host: *tui.session.DialogHost, path_a: []const u8, path_b: []const u8, scr: *vaxis.Screen) !void {
+            var dialog = try FoldersDialog.init(alloc, std.testing.io, "claude-demo", .{ .local_path = "/tmp/sbxenv.yaml" });
+            defer dialog.deinit();
+            const mounts = alloc.alloc(yaml_codec.Mount, 2) catch return error.OutOfMemory;
+            mounts[0] = .{ .path = &.{}, .target = null, .read_only = true };
+            mounts[1] = .{ .path = &.{}, .target = null, .read_only = true };
+            dialog.local_mounts = mounts;
+            const copy_a = alloc.dupe(u8, path_a) catch return error.OutOfMemory;
+            mounts[0].path = copy_a;
+            const copy_b = alloc.dupe(u8, path_b) catch return error.OutOfMemory;
+            mounts[1].path = copy_b;
+            dialog.selected = 1;
+            try dialog.handleKey(.{ .char = 'e' }, .host_user_key, host);
+            try dialog.handleKey(.tab, .host_user_key, host);
+            try dialog.handleKey(.backspace, .host_user_key, host);
+            try dialog.handleKey(.enter, .host_user_key, host);
+            try dialog.handleKey(.{ .char = 'j' }, .host_user_key, host);
+            try dialog.handleKey(.{ .char = 'd' }, .host_user_key, host);
+            var renderer = FoldersDialogRenderer.init(alloc);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(scr), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ &rig.host, dir_a, dir_b, &screen });
 }

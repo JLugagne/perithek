@@ -10,6 +10,8 @@ const manager = @import("manager.zig");
 pub const Key = union(enum) {
     up,
     down,
+    page_up,
+    page_down,
     left,
     right,
     tab,
@@ -151,6 +153,7 @@ pub const SecretsDialog = struct {
     notice_text: ?[]u8 = null,
     success_text: ?[]u8 = null,
     loading: tui.loader.Display = .{},
+    visible_rows: usize = 1,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -319,6 +322,25 @@ pub const SecretsDialog = struct {
         if (self.selected + 1 < self.manager.count()) self.selected += 1;
     }
 
+    /// Page size for PageUp/PageDown: `max(1, visible_rows - 1)`.
+    pub fn pageSize(self: *const SecretsDialog) usize {
+        if (self.visible_rows <= 1) return 1;
+        return self.visible_rows - 1;
+    }
+
+    fn movePage(self: *SecretsDialog, forward: bool) void {
+        const total = self.manager.count();
+        if (total == 0) {
+            self.selected = 0;
+            return;
+        }
+        const step: isize = @intCast(self.pageSize());
+        const delta: isize = if (forward) step else -step;
+        const last: isize = @intCast(total - 1);
+        const current: isize = @intCast(self.selected);
+        self.selected = @intCast(std.math.clamp(current + delta, 0, last));
+    }
+
     fn openDeleteConfirm(self: *SecretsDialog) Error!void {
         self.clearError();
         const entry = self.selectedEntry() orelse return;
@@ -379,7 +401,7 @@ pub const SecretsDialog = struct {
                     };
                 }
             },
-            .up, .down, .left, .right => {},
+            .up, .down, .page_up, .page_down, .left, .right => {},
         }
     }
 
@@ -480,7 +502,7 @@ pub const SecretsDialog = struct {
                 'n', 'N' => self.cancelSublayer(),
                 else => {},
             },
-            .up, .down, .left, .right, .tab, .backspace => {},
+            .up, .down, .page_up, .page_down, .left, .right, .tab, .backspace => {},
         }
     }
 
@@ -518,7 +540,7 @@ pub const SecretsDialog = struct {
                 'n', 'N' => self.cancelSublayer(),
                 else => {},
             },
-            .up, .down, .left, .right, .tab, .backspace => {},
+            .up, .down, .page_up, .page_down, .left, .right, .tab, .backspace => {},
         }
     }
 
@@ -540,6 +562,14 @@ pub const SecretsDialog = struct {
                 },
                 .down => {
                     self.moveDown();
+                    self.clearError();
+                },
+                .page_up => {
+                    self.movePage(false);
+                    self.clearError();
+                },
+                .page_down => {
+                    self.movePage(true);
                     self.clearError();
                 },
                 .char => |ch| switch (ch) {
@@ -696,19 +726,20 @@ pub const SecretsDialogRenderer = struct {
     }
 
     /// Draw the Secrets dialog into `win` with a persistent frame arena.
-    pub fn drawIntoWindow(self: *SecretsDialogRenderer, win: vaxis.Window, dialog: *const SecretsDialog) Error!void {
+    pub fn drawIntoWindow(self: *SecretsDialogRenderer, win: vaxis.Window, dialog: *SecretsDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const bg = tui.tokens.dialog_bg_color;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        const fg = theme.text_primary;
 
         win.fill(.{
             .char = .{ .grapheme = " ", .width = 1 },
             .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() },
         });
         const is_confirm = dialog.layer == .confirm_delete or dialog.layer == .confirm_overwrite;
-        const boundary = if (is_confirm) tui.tokens.danger_color else tui.tokens.dialog_border_color;
+        const boundary = if (is_confirm) theme.border_danger else theme.border_dialog;
         drawBorder(win, boundary, bg);
         if (win.width < 6 or win.height < 4) return;
 
@@ -727,19 +758,21 @@ pub const SecretsDialogRenderer = struct {
         self: *SecretsDialogRenderer,
         win: vaxis.Window,
         arena: std.mem.Allocator,
-        dialog: *const SecretsDialog,
+        dialog: *SecretsDialog,
         inner_x: u16,
         inner_w: u16,
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const fg = theme.text_primary;
         const clean_sandbox = try cleanField(arena, dialog.manager.sandboxName());
         const has_footer = win.height >= 6;
         const has_status = win.height >= 7;
         const content_top: u16 = 2;
         const content_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
         const rows: usize = if (content_bottom > content_top) content_bottom - content_top else 0;
+        dialog.visible_rows = if (rows > 0) rows else 1;
         const total = dialog.count();
         const start = scrollStart(dialog.selected, total, rows);
         const title = if (total > rows and rows > 0) blk: {
@@ -751,9 +784,9 @@ pub const SecretsDialogRenderer = struct {
         if (total == 0) {
             if (dialog.loading.message()) |msg| {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, content_top, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, content_top, line, inner_w, theme.border_dialog, bg, true);
             } else {
-                _ = drawCleanText(win, inner_x, content_top, "(no sandbox secrets)", inner_w, tui.tokens.text_secondary, bg, false);
+                _ = drawCleanText(win, inner_x, content_top, "(no sandbox secrets)", inner_w, theme.text_secondary, bg, false);
             }
         } else {
             const visible = @min(rows, total - start);
@@ -798,41 +831,51 @@ pub const SecretsDialogRenderer = struct {
                         }) catch return error.OutOfMemory;
                     },
                 };
-                const row_fg = if (class == .read_only) tui.tokens.text_secondary else fg;
+                const row_fg = if (class == .read_only) theme.text_secondary else fg;
                 const row: u16 = content_top + @as(u16, @intCast(offset));
-                _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, bg, selected);
+                const row_bg = if (selected) theme.surface_selection else bg;
+                if (selected) {
+                    var paint_x: u16 = 1;
+                    while (paint_x + 1 < win.width) : (paint_x += 1) {
+                        win.writeCell(paint_x, row, .{
+                            .char = .{ .grapheme = " ", .width = 1 },
+                            .style = .{ .bg = row_bg.toVaxis() },
+                        });
+                    }
+                }
+                _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, row_bg, selected);
             }
         }
         if (has_status) {
             const status_row: u16 = win.height - 3;
             if (dialog.loading.message()) |text| {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, status_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, line, inner_w, theme.border_dialog, bg, true);
             } else if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.danger, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.warning, bg, false);
             } else if (dialog.success()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.success_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.success, bg, true);
             }
         }
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
             if (!has_status and dialog.loading.message() != null) {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
-                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc close" else "j/k move  a add  d delete  Esc close";
+                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc close" else "j/k PgUp/PgDn move  a add  d delete  Esc close";
                 _ = drawCleanText(
                     win,
                     inner_x,
                     footer_row,
                     footer_text,
                     inner_w,
-                    tui.tokens.text_secondary,
+                    theme.text_secondary,
                     bg,
                     false,
                 );
@@ -850,7 +893,8 @@ pub const SecretsDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const fg = theme.text_primary;
         _ = drawCleanText(win, inner_x, 1, "Add Secret", inner_w, fg, bg, true);
         var row: u16 = 2;
         if (dialog.form.mode == .command) {
@@ -860,7 +904,7 @@ pub const SecretsDialogRenderer = struct {
                 row,
                 "Warning: command secret runs on the host via a shell.",
                 inner_w,
-                tui.tokens.warning_color,
+                theme.warning,
                 bg,
                 true,
             );
@@ -870,7 +914,7 @@ pub const SecretsDialogRenderer = struct {
         const mode_text = if (dialog.form.mode == .static) "static (stdin)" else "command (host shell)";
         const mode_prefix = if (dialog.form.field == .mode) "> " else "  ";
         const mode_line = std.fmt.allocPrint(arena, "{s}Mode: {s}", .{ mode_prefix, mode_text }) catch return error.OutOfMemory;
-        _ = drawCleanText(win, inner_x, row, mode_line, inner_w, tui.tokens.dialog_border_color, bg, dialog.form.field == .mode);
+        _ = drawCleanText(win, inner_x, row, mode_line, inner_w, theme.border_dialog, bg, dialog.form.field == .mode);
         row += 1;
         if (row >= win.height - 1) return;
         const clean_service = try cleanField(arena, dialog.form.service());
@@ -915,15 +959,15 @@ pub const SecretsDialogRenderer = struct {
                 const status_row: u16 = win.height - 3;
                 if (dialog.loading.message()) |text| {
                     const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                    _ = drawCleanText(win, inner_x, status_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                    _ = drawCleanText(win, inner_x, status_row, line, inner_w, theme.border_dialog, bg, true);
                 } else if (dialog.inlineError()) |text| {
                     const clean = try cleanField(arena, text);
-                    _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                    _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.danger, bg, true);
                 }
             }
             if (win.height == 6 and dialog.loading.message() != null) {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
                 const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Tab next/toggle  Enter submit  Esc cancel";
                 _ = drawCleanText(
@@ -932,7 +976,7 @@ pub const SecretsDialogRenderer = struct {
                     footer_row,
                     footer_text,
                     inner_w,
-                    tui.tokens.text_secondary,
+                    theme.text_secondary,
                     bg,
                     false,
                 );
@@ -950,25 +994,26 @@ pub const SecretsDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        _ = drawCleanText(win, inner_x, 1, "Confirm Secret Deletion", inner_w, tui.tokens.danger_color, bg, true);
+        const theme = tui.tokens.activeTheme();
+        _ = drawCleanText(win, inner_x, 1, "Confirm Secret Deletion", inner_w, theme.danger, bg, true);
         if (win.height <= 4) return;
         const clean_service = try cleanField(arena, dialog.pending_delete_service orelse "");
         const line = std.fmt.allocPrint(arena, "Delete sandbox secret {s}?", .{clean_service}) catch return error.OutOfMemory;
-        _ = drawCleanText(win, inner_x, 2, line, inner_w, tui.tokens.text_primary, bg, false);
+        _ = drawCleanText(win, inner_x, 2, line, inner_w, theme.text_primary, bg, false);
         if (win.height >= 7) {
             if (dialog.loading.message()) |text| {
                 const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, theme.border_dialog, bg, true);
             }
             const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
-            const footer_fg = if (dialog.loading.isActive()) tui.tokens.text_secondary else tui.tokens.danger_color;
+            const footer_fg = if (dialog.loading.isActive()) theme.text_secondary else theme.danger;
             _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
         } else if (win.height >= 6) {
             if (dialog.loading.message()) |text| {
                 const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, theme.border_dialog, bg, true);
             } else {
-                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, theme.danger, bg, true);
             }
         }
     }
@@ -983,26 +1028,27 @@ pub const SecretsDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        _ = drawCleanText(win, inner_x, 1, "Confirm Secret Overwrite", inner_w, tui.tokens.danger_color, bg, true);
+        const theme = tui.tokens.activeTheme();
+        _ = drawCleanText(win, inner_x, 1, "Confirm Secret Overwrite", inner_w, theme.danger, bg, true);
         if (win.height <= 4) return;
         const clean_service = try cleanField(arena, dialog.form.service());
         const line = std.fmt.allocPrint(arena, "Secret {s} already exists in sandbox scope. Overwrite?", .{clean_service}) catch return error.OutOfMemory;
-        _ = drawCleanText(win, inner_x, 2, line, inner_w, tui.tokens.text_primary, bg, false);
-        _ = drawCleanText(win, inner_x, 3, "This will pass --force to sbx secret set.", inner_w, tui.tokens.danger_color, bg, false);
+        _ = drawCleanText(win, inner_x, 2, line, inner_w, theme.text_primary, bg, false);
+        _ = drawCleanText(win, inner_x, 3, "This will pass --force to sbx secret set.", inner_w, theme.danger, bg, false);
         if (win.height >= 7) {
             if (dialog.loading.message()) |text| {
                 const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, theme.border_dialog, bg, true);
             }
             const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
-            const footer_fg = if (dialog.loading.isActive()) tui.tokens.text_secondary else tui.tokens.danger_color;
+            const footer_fg = if (dialog.loading.isActive()) theme.text_secondary else theme.danger;
             _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
         } else if (win.height >= 6) {
             if (dialog.loading.message()) |text| {
                 const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, theme.border_dialog, bg, true);
             } else {
-                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, theme.danger, bg, true);
             }
         }
     }
@@ -1726,6 +1772,8 @@ fn plainChar(vkey: vaxis.Key) ?u8 {
 fn mapKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.up) return .up;
     if (vkey.codepoint == vaxis.Key.down) return .down;
+    if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
+    if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
     if (vkey.codepoint == vaxis.Key.left) return .left;
     if (vkey.codepoint == vaxis.Key.right) return .right;
     if (vkey.codepoint == vaxis.Key.tab) return .tab;
@@ -3091,4 +3139,103 @@ test "SessionSecretsDialog async loader displays live progress for load, add, an
     }
 
     provider.vtable.shutdown.?(provider.ctx);
+}
+
+test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog PageUp/PageDown moves selection by one page with authz" {
+    // @test(CRT-MGT-001.I11#d08576d5)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(allocator);
+    try json_buf.appendSlice(allocator, "{\"secrets\":[");
+    for (0..9) |i| {
+        if (i > 0) try json_buf.append(allocator, ',');
+        const entry = try std.fmt.allocPrint(
+            allocator,
+            "{{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"svc-{d}\",\"secret\":\"(stored)\"}}",
+            .{i},
+        );
+        defer allocator.free(entry);
+        try json_buf.appendSlice(allocator, entry);
+    }
+    try json_buf.appendSlice(allocator, "],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}");
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json = json_buf.items;
+    const sx = backend.asBackend();
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    dialog.visible_rows = 4; // page size = 3
+
+    try std.testing.expectEqual(Key.page_down, mapKey(.{ .codepoint = vaxis.Key.page_down }).?);
+    try std.testing.expectEqual(Key.page_up, mapKey(.{ .codepoint = vaxis.Key.page_up }).?);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 8), dialog.selected);
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+    try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.page_down, .daemon_event, sx));
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+    try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.page_up, .automatic_timer, sx));
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+}
+
+test "CRT-MGT-001.I11 SecretsDialog renders active light theme surfaces, selection, and borders" {
+    // @test(CRT-MGT-001.I11#d08576d5)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json =
+        \\{"secrets":[{"scope":"sandbox","type":"service","name":"alpha","secret":"(stored)"},{"scope":"sandbox","type":"service","name":"beta","kind":"command","source":"/usr/bin/true","refresh":"30m","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
+    ;
+    const sx = backend.asBackend();
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    var renderer = SecretsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(1, 1).?.style.bg);
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, 2).?.style.bg);
+    try std.testing.expect(dialog.visible_rows >= 1);
+
+    // Confirm-delete modal switches to the active danger border.
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.confirm_delete, dialog.layer);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_danger.toVaxis(), screen.readCell(0, 0).?.style.fg);
+}
+
+test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog page navigation and renderer pass checkAllAllocationFailures" {
+    // @test(CRT-MGT-001.I11#d08576d5)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const Impl = struct {
+        const secrets_json =
+            "{\"secrets\":[{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"alpha\",\"secret\":\"(stored)\"},{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"beta\",\"secret\":\"(stored)\"}],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}";
+        fn run(allocator: std.mem.Allocator) !void {
+            var backend = DialogBackend.init(allocator);
+            backend.secrets_json = secrets_json;
+            const sx = backend.asBackend();
+            var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+            defer dialog.deinit();
+            try dialog.loadFromBackend(sx);
+            dialog.visible_rows = 2;
+            try dialog.handleKey(.page_down, .host_user_key, sx);
+            var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+            defer screen.deinit(allocator);
+            var renderer = SecretsDialogRenderer.init(allocator);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }

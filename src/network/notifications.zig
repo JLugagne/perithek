@@ -278,6 +278,17 @@ pub const NotificationFeed = struct {
         if (self.selected + 1 < self.len) self.selected += 1;
     }
 
+    /// Move selection by `delta` rows, clamped to valid bounds.
+    pub fn moveBy(self: *NotificationFeed, delta: isize) void {
+        if (self.len == 0) {
+            self.selected = 0;
+            return;
+        }
+        const last: isize = @intCast(self.len - 1);
+        const current: isize = @intCast(self.selected);
+        self.selected = @intCast(std.math.clamp(current + delta, 0, last));
+    }
+
     /// Remove the selected entry and clamp the cursor; returns false when empty.
     /// @implements(NET-NTF-001.I5#fb24092c)
     pub fn acknowledgeSelected(self: *NotificationFeed) bool {

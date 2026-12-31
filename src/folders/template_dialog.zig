@@ -30,6 +30,8 @@ pub const Options = struct {
 pub const Key = union(enum) {
     up,
     down,
+    page_up,
+    page_down,
     tab,
     enter,
     escape,
@@ -70,6 +72,7 @@ pub const Dialog = struct {
     edit_len: usize = 0,
     error_text: ?[]u8 = null,
     outcome: Outcome = .active,
+    visible_rows: usize = 1,
     render_arena: std.heap.ArenaAllocator,
 
     /// Discovers candidates and initializes the dialog selection.
@@ -177,12 +180,30 @@ pub const Dialog = struct {
         try self.setManualAgent(self.options.agents[0]);
     }
 
+    /// Page size for PageUp/PageDown: `max(1, visible_rows - 1)`.
+    pub fn pageSize(self: *const Dialog) usize {
+        if (self.visible_rows <= 1) return 1;
+        return self.visible_rows - 1;
+    }
+
     fn moveSelection(self: *Dialog, delta: isize) Error!void {
         if (self.discovery.items.len == 0) return;
         const len_i: isize = @intCast(self.discovery.items.len);
         const current: isize = @intCast(self.selected);
         const next = @mod(current + delta, len_i);
         self.selected = @intCast(next);
+        self.mode = defaultModeFor(&self.discovery.items[self.selected]);
+        self.editing_agent = false;
+        self.edit_len = 0;
+        self.clearError();
+        try self.ensureDefaultManualAgent();
+    }
+
+    fn moveSelectionClamped(self: *Dialog, delta: isize) Error!void {
+        if (self.discovery.items.len == 0) return;
+        const last: isize = @intCast(self.discovery.items.len - 1);
+        const current: isize = @intCast(self.selected);
+        self.selected = @intCast(std.math.clamp(current + delta, 0, last));
         self.mode = defaultModeFor(&self.discovery.items[self.selected]);
         self.editing_agent = false;
         self.edit_len = 0;
@@ -284,9 +305,15 @@ pub const Dialog = struct {
                 self.clearError();
                 return self.confirm(io);
             },
-            .up, .down, .tab => {},
+            .up, .down, .page_up, .page_down, .tab => {},
         }
         return self.outcome;
+    }
+
+    /// Processes one host-authorized key after checking origin.
+    pub fn handleKeyAuthorized(self: *Dialog, io: std.Io, key: Key, origin: security.authz.Origin) (Error || error{ExplicitHostUserActionRequired})!Outcome {
+        if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
+        return self.handleKey(io, key);
     }
 
     /// Processes one normalized key, returning the resulting dialog outcome.
@@ -296,6 +323,8 @@ pub const Dialog = struct {
         switch (key) {
             .up => try self.moveSelection(-1),
             .down => try self.moveSelection(1),
+            .page_up => try self.moveSelectionClamped(-@as(isize, @intCast(self.pageSize()))),
+            .page_down => try self.moveSelectionClamped(@intCast(self.pageSize())),
             .tab => {
                 self.clearError();
                 const candidate = self.selectedCandidate() orelse return self.outcome;
@@ -364,19 +393,21 @@ pub const Dialog = struct {
 
     /// Renders the two-pane startup dialog into `win` using sanitized display width.
     /// @implements(FLD-TPL-001.E2#319b78e3)
+    /// @implements(TUI-NAV-001.I7#458bca78)
     pub fn renderIntoWindow(self: *Dialog, win: vaxis.Window) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.render_arena.reset(.retain_capacity);
         const arena = self.render_arena.allocator();
-        const bg = tui.tokens.dialog_bg_color;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        const fg = theme.text_primary;
         win.fill(.{
             .char = .{ .grapheme = " ", .width = 1 },
             .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() },
         });
         if (win.width < 2 or win.height < 2) return;
 
-        const border_fg = tui.tokens.dialog_border_color;
+        const border_fg = theme.border_dialog;
         var col: u16 = 0;
         while (col < win.width) : (col += 1) {
             const top_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
@@ -417,6 +448,7 @@ pub const Dialog = struct {
         const message_row: u16 = footer_row;
         const body_end: u16 = badge_row;
         const list_rows: usize = if (body_end > body_top) body_end - body_top else 0;
+        self.visible_rows = if (list_rows > 0) list_rows else 1;
 
         const title = if (self.discovery.items.len > list_rows and list_rows > 0) blk: {
             break :blk std.fmt.allocPrint(
@@ -437,7 +469,7 @@ pub const Dialog = struct {
                 ) catch return error.OutOfMemory;
             } else "templates_dir not configured; set templates_dir in config.json";
             const hint = security.display.sanitizeUiText(arena, hint_raw) catch return error.OutOfMemory;
-            try drawText(win, arena, inner_x, 2, hint, inner_w, tui.tokens.warning_color, bg, false);
+            try drawText(win, arena, inner_x, 2, hint, inner_w, theme.warning, bg, false);
         }
 
         const left_w: u16 = @min(@max(@as(u16, 8), inner_w / 3), inner_w -| 1);
@@ -467,6 +499,16 @@ pub const Dialog = struct {
                 ) catch return error.OutOfMemory;
                 const line = security.display.sanitizeUiText(arena, line_raw) catch return error.OutOfMemory;
                 const y: u16 = body_top + @as(u16, @intCast(i));
+                const row_bg = if (selected) theme.surface_selection else bg;
+                if (selected) {
+                    var paint_x: u16 = 1;
+                    while (paint_x + 1 < win.width) : (paint_x += 1) {
+                        win.writeCell(paint_x, y, .{
+                            .char = .{ .grapheme = " ", .width = 1 },
+                            .style = .{ .bg = row_bg.toVaxis() },
+                        });
+                    }
+                }
                 try drawText(
                     win,
                     arena,
@@ -474,8 +516,8 @@ pub const Dialog = struct {
                     y,
                     line,
                     left_w,
-                    if (selected) tui.tokens.warning_color else fg,
-                    bg,
+                    if (selected) theme.warning else fg,
+                    row_bg,
                     selected,
                 );
             }
@@ -495,7 +537,7 @@ pub const Dialog = struct {
                         body_top + @as(u16, @intCast(line_index)),
                         clean,
                         right_w,
-                        tui.tokens.text_secondary,
+                        theme.text_secondary,
                         bg,
                         false,
                     );
@@ -524,18 +566,18 @@ pub const Dialog = struct {
             badge_row,
             badge_text,
             inner_w,
-            tui.tokens.success_color,
+            theme.success,
             bg,
             true,
         );
 
         if (self.error_text) |error_raw| {
             const error_clean = security.display.sanitizeUiText(arena, error_raw) catch return error.OutOfMemory;
-            try drawText(win, arena, inner_x, status_row, error_clean, inner_w, tui.tokens.danger_color, bg, true);
+            try drawText(win, arena, inner_x, status_row, error_clean, inner_w, theme.danger, bg, true);
         }
         if (split_rows or self.error_text == null) {
-            const hint = "Up/Down move  Tab mode  a agent  Enter select  Esc cancel";
-            try drawText(win, arena, inner_x, message_row, hint, inner_w, tui.tokens.text_secondary, bg, false);
+            const hint = "Up/Down move  PgUp/PgDn  Tab mode  a agent  Enter select  Esc cancel";
+            try drawText(win, arena, inner_x, message_row, hint, inner_w, theme.text_secondary, bg, false);
         }
     }
 };
@@ -548,6 +590,7 @@ const KeyParserState = enum { normal, escape, csi, ss3 };
 
 const KeyParser = struct {
     state: KeyParserState = .normal,
+    csi_param: u8 = 0,
 
     fn emit(out: *std.ArrayList(Key), allocator: std.mem.Allocator, key: Key) Error!void {
         out.append(allocator, key) catch return error.OutOfMemory;
@@ -571,12 +614,20 @@ const KeyParser = struct {
                 }
             },
             .csi => {
-                if (byte >= 0x40 and byte <= 0x7e) {
+                if (byte >= 0x30 and byte <= 0x3f) {
+                    self.csi_param = byte;
+                } else if (byte >= 0x40 and byte <= 0x7e) {
                     switch (byte) {
                         'A' => try emit(out, allocator, .up),
                         'B' => try emit(out, allocator, .down),
+                        '~' => switch (self.csi_param) {
+                            '5' => try emit(out, allocator, .page_up),
+                            '6' => try emit(out, allocator, .page_down),
+                            else => {},
+                        },
                         else => {},
                     }
+                    self.csi_param = 0;
                     self.state = .normal;
                 }
             },
@@ -614,6 +665,7 @@ const KeyParser = struct {
         if (self.state == .escape) {
             try emit(out, allocator, .escape);
         }
+        self.csi_param = 0;
         self.state = .normal;
     }
 };
@@ -1538,4 +1590,120 @@ test "FLD-TPL-001.E1 startup template header failure exits non-zero without fall
         total += @intCast(rc);
     }
     try std.testing.expect(total > 0);
+}
+
+test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog PageUp/PageDown moves by page, parses CSI 5~/6~, and enforces host authz" {
+    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    for (0..7) |i| {
+        const name = try std.fmt.allocPrint(allocator, "templates/tpl-{d}.yaml", .{i});
+        defer allocator.free(name);
+        var content_buf: [64]u8 = undefined;
+        const content = try std.fmt.bufPrint(&content_buf, "agent: claude\nkits:\n  - k{d}\n", .{i});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = content });
+    }
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try Dialog.init(allocator, std.testing.io, .{
+        .templates_dir = templates_dir,
+        .workdir_basename = "demo",
+        .local_path = local_path,
+    });
+    defer dialog.deinit();
+    const total_items = dialog.discovery.items.len;
+    try std.testing.expect(total_items >= 7);
+    dialog.visible_rows = 3; // page size = 2
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKeyAuthorized(std.testing.io, .page_down, .daemon_event),
+    );
+    try std.testing.expectEqual(@as(usize, 0), dialog.selected);
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .page_down, .host_user_key);
+    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .page_down, .host_user_key);
+    try std.testing.expectEqual(@as(usize, 4), dialog.selected);
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .page_down, .host_user_key);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected);
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .page_down, .host_user_key);
+    const clamped = @min(@as(usize, 8), total_items - 1);
+    try std.testing.expectEqual(clamped, dialog.selected);
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .page_up, .host_user_key);
+    try std.testing.expectEqual(clamped -| 2, dialog.selected);
+
+    var parser = KeyParser{};
+    var keys: std.ArrayList(Key) = .empty;
+    defer keys.deinit(allocator);
+    try parser.feed(allocator, "\x1b[6~\x1b[5~", &keys);
+    try std.testing.expectEqual(@as(usize, 2), keys.items.len);
+    try std.testing.expectEqual(Key.page_down, keys.items[0]);
+    try std.testing.expectEqual(Key.page_up, keys.items[1]);
+}
+
+test "FLD-TPL-001.E2 Startup template dialog renders active light theme surfaces, selection, and border" {
+    // @test(FLD-TPL-001.E2#319b78e3)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/alpha.yaml", .data = "agent: claude\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/beta.yaml", .data = "agent: pi\n" });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try Dialog.init(allocator, std.testing.io, .{
+        .templates_dir = templates_dir,
+        .workdir_basename = "demo",
+        .local_path = local_path,
+    });
+    defer dialog.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(makeWindow(&screen));
+    try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(1, 1).?.style.bg);
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, 3).?.style.bg);
+    try std.testing.expect(dialog.visible_rows >= 1);
+}
+
+test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog page keys and renderer pass checkAllAllocationFailures" {
+    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/alpha.yaml", .data = "agent: claude\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/beta.yaml", .data = "agent: pi\n" });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 16, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, tpl_dir: []const u8, local_file: []const u8, scr: *vaxis.Screen) !void {
+            var dialog = try Dialog.init(alloc, std.testing.io, .{
+                .templates_dir = tpl_dir,
+                .workdir_basename = "demo",
+                .local_path = local_file,
+            });
+            defer dialog.deinit();
+            dialog.visible_rows = 2;
+            _ = try dialog.handleKey(std.testing.io, .page_down);
+            try dialog.renderIntoWindow(makeWindow(scr));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ templates_dir, local_path, &screen });
 }

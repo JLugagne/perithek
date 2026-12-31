@@ -24,6 +24,8 @@ pub const ConfirmKind = enum { conflict, remove_rule };
 pub const Key = union(enum) {
     up,
     down,
+    page_up,
+    page_down,
     left,
     right,
     tab,
@@ -82,12 +84,14 @@ fn validationMessage(err: anyerror) []const u8 {
 }
 
 /// Network policy management modal dialog state machine (`NET-POL-001`).
-/// @implements(NET-POL-001#31a2c0a4)
+/// @implements(NET-POL-001#274ac75d)
 /// @implements(NET-POL-001.I4#a3e5e0fb)
+/// @implements(NET-POL-001.I8#e9c74b12)
+/// @implements(NET-POL-001.I9#24810f6b)
+/// @implements(TUI-NAV-001.I7#458bca78)
 /// @implements(NET-POL-001.I5#5f8c6eb9)
 /// @implements(NET-POL-001.I6#0650faca)
 /// @implements(NET-POL-001.I7#f2e474de)
-/// @implements(NET-POL-001.I8#dd84c5e2)
 /// @implements(NET-POL-001.E1#49fd0345)
 /// @implements(NET-POL-001.E2#7acc63a5)
 pub const NetworkDialog = struct {
@@ -119,6 +123,7 @@ pub const NetworkDialog = struct {
     osc2: ?*tui.osc2.Osc2Controller = null,
     unread_count: u32 = 0,
     loading: tui.loader.Display = .{},
+    visible_rows: usize = 1,
 
     /// Initialize an empty Network dialog for `sandbox_name`.
     pub fn init(allocator: std.mem.Allocator, sandbox_name: []const u8) Error!NetworkDialog {
@@ -553,6 +558,12 @@ pub const NetworkDialog = struct {
         return &self.rules[self.selected_rule];
     }
 
+    /// Page size for PageUp/PageDown: `max(1, visible_rows - 1)`.
+    pub fn pageSize(self: *const NetworkDialog) usize {
+        if (self.visible_rows <= 1) return 1;
+        return self.visible_rows - 1;
+    }
+
     fn matchesFilter(filter: ConnectionFilter, decision: sandbox.backend.Decision) bool {
         return switch (filter) {
             .all => true,
@@ -592,7 +603,7 @@ pub const NetworkDialog = struct {
                 self.clearFeedback();
                 return;
             },
-            .escape, .left, .right, .backspace, .up, .down => {},
+            .escape, .left, .right, .backspace, .up, .down, .page_up, .page_down => {},
             .enter => {
                 if (self.section == .approvals) try self.approveSelected(backend, origin);
                 return;
@@ -694,6 +705,8 @@ pub const NetworkDialog = struct {
         switch (key) {
             .up => self.moveSelectionUp(),
             .down => self.moveSelectionDown(),
+            .page_up => self.moveSelectionPage(false),
+            .page_down => self.moveSelectionPage(true),
             .left => {
                 if (self.section == .approvals) self.approvals.cycleGrantPrev();
             },
@@ -753,6 +766,33 @@ pub const NetworkDialog = struct {
         }
     }
 
+    fn moveSelectionPage(self: *NetworkDialog, forward: bool) void {
+        const step = self.pageSize();
+        const delta: isize = if (forward) @intCast(step) else -@as(isize, @intCast(step));
+        switch (self.section) {
+            .connections => {
+                const count = self.connectionCount();
+                if (count == 0) {
+                    self.selected_connection = 0;
+                } else {
+                    const last: isize = @intCast(count - 1);
+                    const current: isize = @intCast(self.selected_connection);
+                    self.selected_connection = @intCast(std.math.clamp(current + delta, 0, last));
+                }
+            },
+            .rules => {
+                if (self.rules.len == 0) {
+                    self.selected_rule = 0;
+                } else {
+                    const last: isize = @intCast(self.rules.len - 1);
+                    const current: isize = @intCast(self.selected_rule);
+                    self.selected_rule = @intCast(std.math.clamp(current + delta, 0, last));
+                }
+            },
+            .approvals => self.approvals.moveBy(delta),
+        }
+    }
+
     fn handleSubFormKey(
         self: *NetworkDialog,
         key: Key,
@@ -795,7 +835,7 @@ pub const NetworkDialog = struct {
                     self.manual_buf[self.manual_len] = 0;
                 }
             },
-            .up, .down, .left, .right, .space => {},
+            .up, .down, .page_up, .page_down, .left, .right, .space => {},
         }
     }
 
@@ -1372,19 +1412,22 @@ pub const NetworkDialogRenderer = struct {
 
     /// Draw the Network dialog into `win` with zero column overflow.
     /// @implements(NET-POL-001.I4#a3e5e0fb)
-    /// @implements(NET-POL-001.I8#dd84c5e2)
-    pub fn drawIntoWindow(self: *NetworkDialogRenderer, win: vaxis.Window, dialog: *const NetworkDialog) Error!void {
+    /// @implements(NET-POL-001.I8#e9c74b12)
+    /// @implements(NET-POL-001.I9#24810f6b)
+    /// @implements(TUI-NAV-001.I7#458bca78)
+    pub fn drawIntoWindow(self: *NetworkDialogRenderer, win: vaxis.Window, dialog: *NetworkDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const bg = tui.tokens.dialog_bg_color;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        const fg = theme.text_primary;
 
         win.fill(.{
             .char = .{ .grapheme = " ", .width = 1 },
             .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() },
         });
-        const boundary = if (dialog.layer == .confirm) tui.tokens.danger_color else tui.tokens.dialog_border_color;
+        const boundary = if (dialog.layer == .confirm) theme.border_danger else theme.border_dialog;
         drawBorder(win, boundary, bg);
         if (win.width < 6 or win.height < 4) return;
 
@@ -1406,6 +1449,7 @@ pub const NetworkDialogRenderer = struct {
         const content_top: u16 = 3;
         const content_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
         const content_rows: usize = if (content_bottom > content_top) content_bottom - content_top else 0;
+        dialog.visible_rows = if (content_rows > 0) content_rows else 1;
 
         // Scroll indicator (and connection filter) right-aligned on header row.
         const active = activeRows(dialog);
@@ -1418,7 +1462,7 @@ pub const NetworkDialogRenderer = struct {
                 std.fmt.allocPrint(arena, "{d}-{d} / {d}", .{ start + 1, end, active.total }) catch return error.OutOfMemory;
             const rw = textWidth(scroll_text);
             if (rw + 2 < inner_w) {
-                _ = drawCleanText(win, inner_x + inner_w - rw, 1, scroll_text, rw, tui.tokens.text_secondary, bg, false);
+                _ = drawCleanText(win, inner_x + inner_w - rw, 1, scroll_text, rw, theme.text_secondary, bg, false);
             }
         }
 
@@ -1444,7 +1488,7 @@ pub const NetworkDialogRenderer = struct {
         for (tabs, 0..) |tab, idx| {
             if (idx > 0) {
                 if (tab_col < win.width) {
-                    const written_gap = drawCleanText(win, tab_col, 2, "  ", inner_x + inner_w -| tab_col, tui.tokens.text_secondary, bg, false);
+                    const written_gap = drawCleanText(win, tab_col, 2, "  ", inner_x + inner_w -| tab_col, theme.text_secondary, bg, false);
                     tab_col += @intCast(written_gap);
                 }
             }
@@ -1455,7 +1499,7 @@ pub const NetworkDialogRenderer = struct {
                 2,
                 tab.text,
                 inner_x + inner_w -| tab_col,
-                if (tab.active) tui.tokens.dialog_border_color else tui.tokens.text_secondary,
+                if (tab.active) theme.border_dialog else theme.text_secondary,
                 bg,
                 tab.active,
             );
@@ -1469,9 +1513,9 @@ pub const NetworkDialogRenderer = struct {
                     if (total == 0) {
                         if (dialog.loading.message()) |msg| {
                             const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
-                            _ = drawCleanText(win, inner_x, content_top, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                            _ = drawCleanText(win, inner_x, content_top, line, inner_w, theme.border_dialog, bg, true);
                         } else {
-                            _ = drawCleanText(win, inner_x, content_top, "(no connections)", inner_w, tui.tokens.text_secondary, bg, false);
+                            _ = drawCleanText(win, inner_x, content_top, "(no connections)", inner_w, theme.text_secondary, bg, false);
                         }
                     } else {
                         const start = scrollStart(dialog.selected_connection, total, content_rows);
@@ -1482,7 +1526,20 @@ pub const NetworkDialogRenderer = struct {
                             const row: u16 = content_top + @as(u16, @intCast(offset));
                             const selected = index == dialog.selected_connection;
                             const checked = dialog.isHostChecked(entry.host);
-                            const row_fg = if (entry.decision == .allow) tui.tokens.success_color else tui.tokens.danger_color;
+                            // I9: resolve the active policy badge before choosing row colors.
+                            const badge_match = policyBadgeForHost(dialog, entry.host);
+                            const allowed = if (badge_match) |match| match.is_allow else entry.decision == .allow;
+                            const row_fg = if (allowed) theme.success else theme.danger;
+                            const row_bg = if (selected) theme.surface_selection else bg;
+                            if (selected) {
+                                var paint_x: u16 = 1;
+                                while (paint_x + 1 < win.width) : (paint_x += 1) {
+                                    win.writeCell(paint_x, row, .{
+                                        .char = .{ .grapheme = " ", .width = 1 },
+                                        .style = .{ .bg = row_bg.toVaxis() },
+                                    });
+                                }
+                            }
                             var used: usize = drawCleanText(
                                 win,
                                 inner_x,
@@ -1490,7 +1547,7 @@ pub const NetworkDialogRenderer = struct {
                                 if (selected) "> " else "  ",
                                 inner_w,
                                 row_fg,
-                                bg,
+                                row_bg,
                                 selected,
                             );
                             if (used < inner_w) {
@@ -1500,45 +1557,66 @@ pub const NetworkDialogRenderer = struct {
                                     row,
                                     if (checked) "[x] " else "[ ] ",
                                     inner_w - @as(u16, @intCast(used)),
-                                    if (checked) tui.tokens.success_color else tui.tokens.text_secondary,
-                                    bg,
+                                    if (checked) theme.success else theme.text_secondary,
+                                    row_bg,
                                     checked,
                                 );
                             }
                             if (used < inner_w) {
                                 const clean_host = try cleanField(arena, entry.host);
-                                const line = std.fmt.allocPrint(
-                                    arena,
-                                    "{s} {s} x{d} ",
-                                    .{
-                                        clean_host,
-                                        if (entry.decision == .allow) "allowed" else "blocked",
-                                        entry.count,
-                                    },
-                                ) catch return error.OutOfMemory;
                                 used += drawCleanText(
                                     win,
                                     inner_x + @as(u16, @intCast(used)),
                                     row,
-                                    line,
+                                    clean_host,
                                     inner_w - @as(u16, @intCast(used)),
                                     row_fg,
-                                    bg,
+                                    row_bg,
                                     selected,
                                 );
                             }
-                            if (policyBadgeForHost(dialog, entry.host)) |match| {
+                            if (used < inner_w) {
+                                const historical_blocked = entry.decision == .deny;
+                                const count_fg = if (allowed and !historical_blocked) theme.success else theme.danger;
+                                const count_text = if (historical_blocked)
+                                    std.fmt.allocPrint(arena, " (blocked x{d})", .{entry.count}) catch return error.OutOfMemory
+                                else
+                                    std.fmt.allocPrint(arena, " allowed x{d}", .{entry.count}) catch return error.OutOfMemory;
+                                used += drawCleanText(
+                                    win,
+                                    inner_x + @as(u16, @intCast(used)),
+                                    row,
+                                    count_text,
+                                    inner_w - @as(u16, @intCast(used)),
+                                    count_fg,
+                                    row_bg,
+                                    selected,
+                                );
+                            }
+                            if (badge_match) |match| {
                                 const badge = if (match.is_allow) "[ALLOWED]" else "[DENIED]";
-                                const badge_fg = if (match.is_allow) tui.tokens.success_color else tui.tokens.danger_color;
+                                const badge_fg = if (match.is_allow) theme.success else theme.danger;
                                 if (used < inner_w) {
-                                    const badge_used = drawCleanText(win, inner_x + @as(u16, @intCast(used)), row, badge, inner_w - @as(u16, @intCast(used)), badge_fg, bg, selected);
+                                    used += drawCleanText(
+                                        win,
+                                        inner_x + @as(u16, @intCast(used)),
+                                        row,
+                                        " ",
+                                        inner_w - @as(u16, @intCast(used)),
+                                        row_fg,
+                                        row_bg,
+                                        false,
+                                    );
+                                }
+                                if (used < inner_w) {
+                                    const badge_used = drawCleanText(win, inner_x + @as(u16, @intCast(used)), row, badge, inner_w - @as(u16, @intCast(used)), badge_fg, row_bg, selected);
                                     if (match.id) |rule_id| {
                                         if (rule_id.len > 0 and !looksLikeUuid(rule_id)) {
                                             const clean_rule_id = try cleanField(arena, rule_id);
                                             const id_suffix = std.fmt.allocPrint(arena, " ({s})", .{clean_rule_id}) catch return error.OutOfMemory;
                                             const suffix_col = inner_x + @as(u16, @intCast(used + badge_used));
                                             if (suffix_col < win.width) {
-                                                _ = drawCleanText(win, suffix_col, row, id_suffix, inner_x + inner_w -| suffix_col, tui.tokens.text_secondary, bg, false);
+                                                _ = drawCleanText(win, suffix_col, row, id_suffix, inner_x + inner_w -| suffix_col, theme.text_secondary, row_bg, false);
                                             }
                                         }
                                     }
@@ -1551,9 +1629,9 @@ pub const NetworkDialogRenderer = struct {
                     if (dialog.rules.len == 0) {
                         if (dialog.loading.message()) |msg| {
                             const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
-                            _ = drawCleanText(win, inner_x, content_top, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                            _ = drawCleanText(win, inner_x, content_top, line, inner_w, theme.border_dialog, bg, true);
                         } else {
-                            _ = drawCleanText(win, inner_x, content_top, "(no rules)", inner_w, tui.tokens.text_secondary, bg, false);
+                            _ = drawCleanText(win, inner_x, content_top, "(no rules)", inner_w, theme.text_secondary, bg, false);
                         }
                     } else {
                         const start = scrollStart(dialog.selected_rule, dialog.rules.len, content_rows);
@@ -1592,12 +1670,22 @@ pub const NetworkDialogRenderer = struct {
                                 },
                             ) catch return error.OutOfMemory;
                             const row_fg = if (shadowed)
-                                tui.tokens.warning_color
+                                theme.warning
                             else if (scope == .sandbox)
                                 fg
                             else
-                                tui.tokens.text_secondary;
-                            _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, bg, selected);
+                                theme.text_secondary;
+                            const row_bg = if (selected) theme.surface_selection else bg;
+                            if (selected) {
+                                var paint_x: u16 = 1;
+                                while (paint_x + 1 < win.width) : (paint_x += 1) {
+                                    win.writeCell(paint_x, row, .{
+                                        .char = .{ .grapheme = " ", .width = 1 },
+                                        .style = .{ .bg = row_bg.toVaxis() },
+                                    });
+                                }
+                            }
+                            _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, row_bg, selected);
                         }
                     }
                 },
@@ -1605,9 +1693,9 @@ pub const NetworkDialogRenderer = struct {
                     if (dialog.approvals.count() == 0) {
                         if (dialog.loading.message()) |msg| {
                             const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
-                            _ = drawCleanText(win, inner_x, content_top, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                            _ = drawCleanText(win, inner_x, content_top, line, inner_w, theme.border_dialog, bg, true);
                         } else {
-                            _ = drawCleanText(win, inner_x, content_top, "(no open approvals)", inner_w, tui.tokens.text_secondary, bg, false);
+                            _ = drawCleanText(win, inner_x, content_top, "(no open approvals)", inner_w, theme.text_secondary, bg, false);
                         }
                     } else {
                         const total = dialog.approvals.count();
@@ -1619,14 +1707,24 @@ pub const NetworkDialogRenderer = struct {
                             const row: u16 = content_top + @as(u16, @intCast(offset));
                             const selected = index == dialog.approvals.selectedIndex();
                             const checked = dialog.approvals.isChecked(item.id());
+                            const row_bg = if (selected) theme.surface_selection else bg;
+                            if (selected) {
+                                var paint_x: u16 = 1;
+                                while (paint_x + 1 < win.width) : (paint_x += 1) {
+                                    win.writeCell(paint_x, row, .{
+                                        .char = .{ .grapheme = " ", .width = 1 },
+                                        .style = .{ .bg = row_bg.toVaxis() },
+                                    });
+                                }
+                            }
                             var used: usize = drawCleanText(
                                 win,
                                 inner_x,
                                 row,
                                 if (selected) "> " else "  ",
                                 inner_w,
-                                if (selected) fg else tui.tokens.warning_color,
-                                bg,
+                                if (selected) fg else theme.warning,
+                                row_bg,
                                 selected,
                             );
                             if (used < inner_w) {
@@ -1636,8 +1734,8 @@ pub const NetworkDialogRenderer = struct {
                                     row,
                                     if (checked) "[x] " else "[ ] ",
                                     inner_w - @as(u16, @intCast(used)),
-                                    if (checked) tui.tokens.success_color else tui.tokens.text_secondary,
-                                    bg,
+                                    if (checked) theme.success else theme.text_secondary,
+                                    row_bg,
                                     checked,
                                 );
                             }
@@ -1661,8 +1759,8 @@ pub const NetworkDialogRenderer = struct {
                                     row,
                                     line,
                                     inner_w - @as(u16, @intCast(used)),
-                                    if (selected) fg else tui.tokens.warning_color,
-                                    bg,
+                                    if (selected) fg else theme.warning,
+                                    row_bg,
                                     selected,
                                 );
                             }
@@ -1676,26 +1774,26 @@ pub const NetworkDialogRenderer = struct {
             const status_row: u16 = win.height - 3;
             if (dialog.loading.message()) |text| {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, status_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, line, inner_w, theme.border_dialog, bg, true);
             } else if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.danger, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.warning, bg, false);
             } else if (dialog.success()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.success_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.success, bg, true);
             }
         }
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
             if (!has_status and dialog.loading.message() != null) {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
                 const footer_text = if (dialog.loading.isActive()) "Processing... \u{00B7} Esc close" else tabFooter(dialog.section);
-                _ = drawCleanText(win, inner_x, footer_row, footer_text, inner_w, tui.tokens.text_secondary, bg, false);
+                _ = drawCleanText(win, inner_x, footer_row, footer_text, inner_w, theme.text_secondary, bg, false);
             }
         }
     }
@@ -1710,29 +1808,30 @@ pub const NetworkDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const fg = theme.text_primary;
         _ = drawCleanText(win, inner_x, 1, "Manual Host Policy", inner_w, fg, bg, true);
         if (win.height <= 4) return;
         const allow_box = if (dialog.manual_mode == .allow) "[x]" else "[ ]";
         const deny_box = if (dialog.manual_mode == .deny) "[x]" else "[ ]";
         const mode_line = std.fmt.allocPrint(arena, "{s} Allow   {s} Deny", .{ allow_box, deny_box }) catch return error.OutOfMemory;
-        _ = drawCleanText(win, inner_x, 2, mode_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+        _ = drawCleanText(win, inner_x, 2, mode_line, inner_w, theme.border_dialog, bg, true);
         const clean_input = try cleanField(arena, dialog.manual_buf[0..dialog.manual_len]);
         const host_line = std.fmt.allocPrint(arena, "Host: {s}", .{clean_input}) catch return error.OutOfMemory;
         _ = drawCleanText(win, inner_x, 3, host_line, inner_w, fg, bg, false);
         if (win.height >= 7) {
             if (dialog.loading.message()) |text| {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 3, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 3, line, inner_w, theme.border_dialog, bg, true);
             } else if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, 4, clean, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, 4, clean, inner_w, theme.danger, bg, true);
             }
             const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Tab allow/deny  Enter submit  Esc cancel";
-            _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, tui.tokens.text_secondary, bg, false);
+            _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, theme.text_secondary, bg, false);
         } else if (win.height >= 6 and dialog.loading.message() != null) {
             const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
-            _ = drawCleanText(win, inner_x, win.height - 2, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+            _ = drawCleanText(win, inner_x, win.height - 2, line, inner_w, theme.border_dialog, bg, true);
         }
     }
 
@@ -1746,7 +1845,8 @@ pub const NetworkDialogRenderer = struct {
         bg: tui.tokens.Rgb,
     ) Error!void {
         _ = self;
-        _ = drawCleanText(win, inner_x, 1, "Confirm Network Policy Change", inner_w, tui.tokens.danger_color, bg, true);
+        const theme = tui.tokens.activeTheme();
+        _ = drawCleanText(win, inner_x, 1, "Confirm Network Policy Change", inner_w, theme.danger, bg, true);
         if (win.height <= 4) return;
         var row: u16 = 2;
         const kind = dialog.pending_kind orelse .conflict;
@@ -1755,7 +1855,7 @@ pub const NetworkDialogRenderer = struct {
             const clean_id = if (rule) |r| try cleanField(arena, r.id orelse "-") else "-";
             const clean_resource = if (rule) |r| try resourceSummary(arena, r.resources) else "-";
             const line = std.fmt.allocPrint(arena, "Remove sandbox network rule {s} ({s})?", .{ clean_id, clean_resource }) catch return error.OutOfMemory;
-            _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+            _ = drawCleanText(win, inner_x, row, line, inner_w, theme.text_primary, bg, false);
             row += 1;
         } else {
             const clean_host = try cleanField(arena, dialog.pending_host orelse "");
@@ -1763,16 +1863,16 @@ pub const NetworkDialogRenderer = struct {
             if (dialog.pending_conflict_message) |message| {
                 const clean_message = try cleanField(arena, message);
                 const prefix = std.fmt.allocPrint(arena, "Conflict: {s}", .{clean_message}) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, row, prefix, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, row, prefix, inner_w, theme.danger, bg, true);
                 row += 1;
             }
             if (dialog.pending_fallback_resource) {
                 const line = std.fmt.allocPrint(arena, "Remove opposite sandbox rule by resource {s} and {s} it?", .{ clean_host, verb }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+                _ = drawCleanText(win, inner_x, row, line, inner_w, theme.text_primary, bg, false);
                 row += 1;
             } else {
                 const line = std.fmt.allocPrint(arena, "Remove {d} opposite sandbox rule(s) and {s} {s}?", .{ dialog.pending_opposite.items.len, verb, clean_host }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, row, line, inner_w, tui.tokens.text_primary, bg, false);
+                _ = drawCleanText(win, inner_x, row, line, inner_w, theme.text_primary, bg, false);
                 row += 1;
                 for (dialog.pending_opposite.items) |rule| {
                     if (row + 1 >= win.height - 1) break;
@@ -1783,7 +1883,7 @@ pub const NetworkDialogRenderer = struct {
                         if (std.mem.eql(u8, rule.decision, "deny")) "deny" else "allow",
                         clean_resource,
                     }) catch return error.OutOfMemory;
-                    _ = drawCleanText(win, inner_x, row, rline, inner_w, tui.tokens.danger_color, bg, false);
+                    _ = drawCleanText(win, inner_x, row, rline, inner_w, theme.danger, bg, false);
                     row += 1;
                 }
             }
@@ -1791,17 +1891,17 @@ pub const NetworkDialogRenderer = struct {
         if (win.height >= 7) {
             if (dialog.loading.message()) |text| {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 3, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 3, line, inner_w, theme.border_dialog, bg, true);
             }
             const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
-            const footer_fg = if (dialog.loading.isActive()) tui.tokens.text_secondary else tui.tokens.danger_color;
+            const footer_fg = if (dialog.loading.isActive()) theme.text_secondary else theme.danger;
             _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
         } else if (win.height >= 6) {
             if (dialog.loading.message()) |text| {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = drawCleanText(win, inner_x, win.height - 2, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 2, line, inner_w, theme.border_dialog, bg, true);
             } else {
-                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, theme.danger, bg, true);
             }
         }
     }
@@ -3591,15 +3691,16 @@ pub const SessionDialogs = struct {
         };
         _ = arena_ptr.reset(.retain_capacity);
         const arena = arena_ptr.allocator();
-        const bg = tui.tokens.dialog_bg_color;
-        const fg = tui.tokens.text_primary;
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        const fg = theme.text_primary;
         win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() } });
-        NetworkDialogRenderer.drawBorder(win, tui.tokens.danger_color, bg);
+        NetworkDialogRenderer.drawBorder(win, theme.border_danger, bg);
         if (win.width < 6 or win.height < 4) return;
         const inner_x: u16 = 2;
         const inner_w: u16 = win.width - 4;
         if (inner_w == 0) return;
-        _ = NetworkDialogRenderer.drawCleanText(win, inner_x, 1, "Confirm Network Allow", inner_w, tui.tokens.danger_color, bg, true);
+        _ = NetworkDialogRenderer.drawCleanText(win, inner_x, 1, "Confirm Network Allow", inner_w, theme.danger, bg, true);
         const clean_host = try NetworkDialogRenderer.cleanField(arena, self.pending_quick_host orelse "");
         if (self.quick_fallback_resource) {
             const line = std.fmt.allocPrint(arena, "Remove opposite sandbox rule by resource {s} and allow it?", .{clean_host}) catch return error.OutOfMemory;
@@ -3617,7 +3718,7 @@ pub const SessionDialogs = struct {
                     if (std.mem.eql(u8, rule.decision, "deny")) "deny" else "allow",
                     clean_resource,
                 }) catch return error.OutOfMemory;
-                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, row, rline, inner_w, tui.tokens.danger_color, bg, false);
+                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, row, rline, inner_w, theme.danger, bg, false);
                 row += 1;
             }
         }
@@ -3626,20 +3727,20 @@ pub const SessionDialogs = struct {
             if (loading_display) |ld| {
                 if (ld.message()) |text| {
                     const line = std.fmt.allocPrint(arena, "{s} {s}", .{ ld.glyph(), text }) catch return error.OutOfMemory;
-                    _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 3, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                    _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 3, line, inner_w, theme.border_dialog, bg, true);
                 }
             }
             const busy = if (loading_display) |ld| ld.isActive() else false;
             const footer_text = if (busy) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
-            const footer_fg = if (busy) tui.tokens.text_secondary else tui.tokens.danger_color;
+            const footer_fg = if (busy) theme.text_secondary else theme.danger;
             _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !busy);
         } else if (win.height >= 6) {
             if (loading_display != null and loading_display.?.message() != null) {
                 const ld = loading_display.?;
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ ld.glyph(), ld.message().? }) catch return error.OutOfMemory;
-                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 2, line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 2, line, inner_w, theme.border_dialog, bg, true);
             } else {
-                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, tui.tokens.danger_color, bg, true);
+                _ = NetworkDialogRenderer.drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, theme.danger, bg, true);
             }
         }
     }
@@ -3691,6 +3792,8 @@ pub const SessionDialogs = struct {
     fn mapKey(vkey: vaxis.Key) ?Key {
         if (vkey.codepoint == vaxis.Key.up) return .up;
         if (vkey.codepoint == vaxis.Key.down) return .down;
+        if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
+        if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
         if (vkey.codepoint == vaxis.Key.left) return .left;
         if (vkey.codepoint == vaxis.Key.right) return .right;
         if (vkey.codepoint == vaxis.Key.tab) return .tab;
@@ -3705,6 +3808,8 @@ pub const SessionDialogs = struct {
     fn mapNotifsKey(vkey: vaxis.Key) ?notifs_dialog.Key {
         if (vkey.codepoint == vaxis.Key.up) return .up;
         if (vkey.codepoint == vaxis.Key.down) return .down;
+        if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
+        if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
         if (vkey.codepoint == vaxis.Key.left) return .left;
         if (vkey.codepoint == vaxis.Key.right) return .right;
         if (vkey.codepoint == vaxis.Key.tab) return .tab;
@@ -3876,7 +3981,7 @@ test "NET-POL-001.I7 NetworkDialog entry refresh loads policy ls, log and approv
 }
 
 test "NET-POL-001.I8 NetworkDialog Tab/filter/navigation and scope rules" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     const log_json = try readFixture(allocator, "testdata/sbx/json/policy_log.json");
     defer allocator.free(log_json);
@@ -3992,7 +4097,7 @@ test "NET-POL-001.S3 E2 conflict confirm removes opposite rule and retries allow
 test "NET-POL-001.E1 manual entry rejects invalid hosts inline without backend calls" {
     // @test(NET-POL-001.E1#49fd0345)
     // @test(NET-POL-001.I3#6b8b9d92)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
     const sx = fake.asBackend();
@@ -4020,7 +4125,7 @@ test "NET-POL-001.E1 manual entry rejects invalid hosts inline without backend c
 }
 
 test "NET-POL-001.I8 NetworkDialog refuses non-removable rules and confirms removable rule removal" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I4#a3e5e0fb)
     // @test(NET-POL-001.I5#5f8c6eb9)
     const allocator = std.testing.allocator;
@@ -4078,7 +4183,7 @@ test "NET-POL-001.I8 NetworkDialog refuses non-removable rules and confirms remo
 }
 
 test "NET-POL-001.I8 NetworkDialog approvals section delegates Left/Right/y/x" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.E2#7acc63a5)
     const allocator = std.testing.allocator;
     const apr_json = try readFixture(allocator, "testdata/sbx/json/real_v054_approval_ls.json");
@@ -4104,7 +4209,7 @@ test "NET-POL-001.I8 NetworkDialog approvals section delegates Left/Right/y/x" {
 
 test "NET-POL-001.I6 I8 NetworkDialog rejects non-host origins at handleKey top in every layer" {
     // @test(NET-POL-001.I6#0650faca)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
     const sx = fake.asBackend();
@@ -4145,7 +4250,7 @@ test "NET-POL-001.I4 renderer sanitizes every field with tokens, shadows, wide g
         "\"blocked\":[{\"host\":\"evil\\u001b[31m.example.com\\u202e\",\"reason\":\"bad\\u001b]2;hijack\\u0007\",\"count\":2}]}";
     const ls_json =
         "{\"rules\":[{\"id\":\"rule-42\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"wide \\u65e5\\u672c\\u8a9e\\ud83d\\ude80.example.com\"],\"editable\":true,\"provenance\":{\"created_via\":\"added\"}}," ++
-        "{\"id\":\"global-deny\",\"scope\":\"global\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"**\"],\"editable\":false}]}";
+        "{\"id\":\"global-deny\",\"scope\":\"global\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"wide \\u65e5\\u672c\\u8a9e\\ud83d\\ude80.example.com\"],\"editable\":false}]}";
     const apr_json =
         "[{\"id\":\"apr-ui\",\"title\":\"wide \\u65e5\\u672c\\u8a9e \\ud83d\\ude80 \\u001b]2;hijack\\u0007\\u202e title\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"opt-allow\",\"label\":\"Allow \\u65e5\\u672c\\u8a9e\"},{\"id\":\"opt-dismiss\",\"label\":\"Dismiss\"}]}]";
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -4254,7 +4359,7 @@ test "NET-POL-001.I4 renderer sanitizes every field with tokens, shadows, wide g
 }
 
 test "NET-POL-001.I8 renderer uses rounded tabbed modal with padding, scroll indicator and context footers" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I4#a3e5e0fb)
     const allocator = std.testing.allocator;
     var log_buf: std.ArrayList(u8) = .empty;
@@ -4496,7 +4601,7 @@ test "NET-POL-001.S1 S2 I4 badges skip default-deny-all and other-sandbox rules 
 }
 
 test "NET-POL-001.I8 I4 narrow modal keeps right border intact on tab row" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I4#a3e5e0fb)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -4520,7 +4625,7 @@ test "NET-POL-001.I8 I4 narrow modal keeps right border intact on tab row" {
 }
 
 test "NET-POL-001.I8 Active Rules remove success feedback and Enter approves in Approvals tab" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.S3#daa9da5f)
     const allocator = std.testing.allocator;
     const ls_json = "{\"rules\":[{\"id\":\"rule-rm\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.example.com\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}]}";
@@ -5332,7 +5437,7 @@ test "NET-POL-001.E2 confirm backend failure shows sanitized backend error not i
 test "NET-POL-001.I5 I7 refreshFromBackend while confirm pending clears dangling rule pointers" {
     // @test(NET-POL-001.I5#5f8c6eb9)
     // @test(NET-POL-001.I7#f2e474de)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     const ls_json = try readFixture(allocator, "testdata/sbx/json/policy_ls.json");
     defer allocator.free(ls_json);
@@ -5710,7 +5815,7 @@ const three_blocked_log_json =
 
 test "NET-POL-001.S4 batch allows checked connections individually and refreshes policy once" {
     // @test(NET-POL-001.S4#da66f60f)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I1#3f7471d6)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -5748,7 +5853,7 @@ test "NET-POL-001.S4 batch allows checked connections individually and refreshes
 }
 
 test "NET-POL-001.I8 Shift+A and batch actions scope to visible filtered connections and prune stale marks" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I1#3f7471d6)
     // @test(NET-POL-001.I2#25cfe3cc)
     const allocator = std.testing.allocator;
@@ -5810,7 +5915,7 @@ test "NET-POL-001.I8 Shift+A and batch actions scope to visible filtered connect
 }
 
 test "NET-POL-001.I8 batch deny partial failure preserves failed mark and reports sanitized counts" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I2#25cfe3cc)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -5848,7 +5953,7 @@ test "NET-POL-001.I8 batch deny partial failure preserves failed mark and report
 }
 
 test "NET-POL-001.I8 batch allow partial failure keeps succeeded unmarked and failed checked" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I1#3f7471d6)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -5881,7 +5986,7 @@ test "NET-POL-001.I8 batch allow partial failure keeps succeeded unmarked and fa
 }
 
 test "NET-POL-001.I8 approvals tab checklist batch y/x and refresh pruning" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-APR-001.S3#9520b95c)
     const allocator = std.testing.allocator;
     const json =
@@ -5931,7 +6036,7 @@ test "NET-POL-001.I8 approvals tab checklist batch y/x and refresh pruning" {
 }
 
 test "NET-POL-001.I8 renderer shows connection/approval checkboxes and clips footers within borders" {
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.I4#a3e5e0fb)
     const allocator = std.testing.allocator;
     const log_json = "{\"updated_at\":null,\"allowed\":[{\"host\":\"api.example.com\",\"count\":2}],\"blocked\":[{\"host\":\"evil.example.com\",\"count\":1}]}";
@@ -6000,7 +6105,7 @@ test "NET-POL-001.I8 renderer shows connection/approval checkboxes and clips foo
 
 test "NET-POL-001.S4 I8 batch connection and approval flows pass checkAllAllocationFailures" {
     // @test(NET-POL-001.S4#da66f60f)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const Impl = struct {
         const log_json =
             "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
@@ -6068,7 +6173,7 @@ fn expectRuleId(rules: []const sandbox.backend.PolicyRule, id: []const u8) !void
 
 test "NET-POL-001.I7 I8 E2 batch allow refreshes policy and logs before conflict prompt and cancel keeps refreshed state" {
     // @test(NET-POL-001.I7#f2e474de)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.E2#7acc63a5)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -6118,7 +6223,7 @@ test "NET-POL-001.I7 I8 E2 batch allow refreshes policy and logs before conflict
 
 test "NET-POL-001.I7 I8 E2 batch allow conflict confirm removes refreshed opposite rule by id, allows and unchecks host" {
     // @test(NET-POL-001.I7#f2e474de)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     // @test(NET-POL-001.E2#7acc63a5)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
@@ -6241,7 +6346,7 @@ test "NET-POL-001.I7 E2 batch allow refreshes on late conflict and confirm remov
 
 test "NET-POL-001.I3 I8 batch allow rejects invalid flag-injection host alongside valid host" {
     // @test(NET-POL-001.I3#6b8b9d92)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     const log_json =
         "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
@@ -6320,7 +6425,7 @@ test "NET-APR-001.I3 NetworkDialog renderer prioritizes notice over success for 
 
 test "NET-APR-001.I3 NET-POL-001.I8 SessionDialogs vaxis Key space and Shift+A toggle both checklists" {
     // @test(NET-APR-001.I3#c1d58a35)
-    // @test(NET-POL-001.I8#dd84c5e2)
+    // @test(NET-POL-001.I8#e9c74b12)
     const allocator = std.testing.allocator;
     const log_json =
         "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
@@ -6718,4 +6823,227 @@ test "SessionDialogs async loader displays animated live progress for open, batc
     try std.testing.expectEqual(@as(u32, 0), bar.open_approvals);
 
     provider.vtable.shutdown.?(provider.ctx);
+}
+
+test "NET-POL-001.I9 S5 Connections renders allowed host green with red historical blocked count and green ALLOWED badge" {
+    // @test(NET-POL-001.I9#24810f6b)
+    // @test(NET-POL-001.S5#b9c360ba)
+    const allocator = std.testing.allocator;
+    const log_json =
+        "{\"updated_at\":null,\"allowed\":[],\"blocked\":[" ++
+        "{\"host\":\"api.github.com:443\",\"count\":2,\"reason\":\"denied\"}," ++
+        "{\"host\":\"blocked.evil:443\",\"count\":3,\"reason\":\"denied\"}]}";
+    const ls_json =
+        "{\"rules\":[" ++
+        "{\"id\":\"allow-api\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.github.com:443\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}," ++
+        "{\"id\":\"deny-evil\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"blocked.evil:443\"],\"editable\":true,\"status\":\"active\",\"provenance\":{\"created_via\":\"added\"}}]}";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = ls_json,
+        .approvals_json = "[]",
+    });
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(fake.asBackend());
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expect(dialog.visible_rows > 1);
+
+    var api_row: ?u16 = null;
+    var evil_row: ?u16 = null;
+    for (0..screen.height) |row_usize| {
+        const row: u16 = @intCast(row_usize);
+        const line = try screenRowText(allocator, &screen, row);
+        defer allocator.free(line);
+        if (std.mem.indexOf(u8, line, "api.github.com:443") != null) api_row = row;
+        if (std.mem.indexOf(u8, line, "blocked.evil:443") != null) evil_row = row;
+    }
+    const api = api_row orelse return error.TestUnexpectedResult;
+    const evil = evil_row orelse return error.TestUnexpectedResult;
+    const api_line = try screenRowText(allocator, &screen, api);
+    defer allocator.free(api_line);
+    try std.testing.expect(std.mem.indexOf(u8, api_line, "api.github.com:443 (blocked x2) [ALLOWED]") != null);
+    try std.testing.expect(screenRowHasStyledAscii(&screen, api, "api.github.com:443", tui.tokens.dark_theme.success));
+    try std.testing.expect(screenRowHasStyledAscii(&screen, api, "(blocked x2)", tui.tokens.dark_theme.danger));
+    try std.testing.expect(screenRowHasStyledAscii(&screen, api, "[ALLOWED]", tui.tokens.dark_theme.success));
+
+    const evil_line = try screenRowText(allocator, &screen, evil);
+    defer allocator.free(evil_line);
+    try std.testing.expect(std.mem.indexOf(u8, evil_line, "blocked.evil:443 (blocked x3) [DENIED]") != null);
+    try std.testing.expect(screenRowHasStyledAscii(&screen, evil, "blocked.evil:443", tui.tokens.dark_theme.danger));
+    try std.testing.expect(screenRowHasStyledAscii(&screen, evil, "(blocked x3)", tui.tokens.dark_theme.danger));
+    try std.testing.expect(screenRowHasStyledAscii(&screen, evil, "[DENIED]", tui.tokens.dark_theme.danger));
+
+    // Exact per-cell colors: the host URL cells are green, count red, badge green.
+    var host_col: u16 = 0;
+    while (host_col < screen.width) : (host_col += 1) {
+        const cell = screen.readCell(host_col, api).?;
+        if (cell.char.grapheme.len == 1 and cell.char.grapheme[0] == 'a') break;
+    }
+    try std.testing.expect(host_col < screen.width);
+    try std.testing.expectEqual(tui.tokens.dark_theme.success.toVaxis(), screen.readCell(host_col, api).?.style.fg);
+    var count_col: u16 = 0;
+    while (count_col < screen.width) : (count_col += 1) {
+        const cell = screen.readCell(count_col, api).?;
+        if (cell.char.grapheme.len == 1 and cell.char.grapheme[0] == '(') break;
+    }
+    try std.testing.expect(count_col < screen.width);
+    try std.testing.expectEqual(tui.tokens.dark_theme.danger.toVaxis(), screen.readCell(count_col, api).?.style.fg);
+}
+
+test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog PageUp/PageDown across Connections, Active Rules, and Approvals with authz" {
+    // @test(NET-POL-001.I8#e9c74b12)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var log_buf: std.ArrayList(u8) = .empty;
+    defer log_buf.deinit(allocator);
+    try log_buf.appendSlice(allocator, "{\"updated_at\":null,\"allowed\":[],\"blocked\":[");
+    for (0..9) |i| {
+        if (i > 0) try log_buf.append(allocator, ',');
+        const entry = try std.fmt.allocPrint(allocator, "{{\"host\":\"host{d}.example.com\",\"count\":1,\"reason\":\"denied\"}}", .{i});
+        defer allocator.free(entry);
+        try log_buf.appendSlice(allocator, entry);
+    }
+    try log_buf.appendSlice(allocator, "]}");
+    var ls_buf: std.ArrayList(u8) = .empty;
+    defer ls_buf.deinit(allocator);
+    try ls_buf.appendSlice(allocator, "{\"rules\":[");
+    for (0..9) |i| {
+        if (i > 0) try ls_buf.append(allocator, ',');
+        const rule = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"rule-{d}\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"rule{d}.example.com\"],\"editable\":true,\"status\":\"active\"}}",
+            .{ i, i },
+        );
+        defer allocator.free(rule);
+        try ls_buf.appendSlice(allocator, rule);
+    }
+    try ls_buf.appendSlice(allocator, "]}");
+    var apr_buf: std.ArrayList(u8) = .empty;
+    defer apr_buf.deinit(allocator);
+    try apr_buf.appendSlice(allocator, "[");
+    for (0..9) |i| {
+        if (i > 0) try apr_buf.append(allocator, ',');
+        const apr = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"apr-{d}\",\"title\":\"Request {d}\",\"sandbox_name\":\"claude-demo\",\"options\":[{{\"id\":\"allow-{d}\",\"label\":\"Allow\"}},{{\"id\":\"dismiss-{d}\",\"label\":\"Dismiss\"}}]}}",
+            .{ i, i, i, i },
+        );
+        defer allocator.free(apr);
+        try apr_buf.appendSlice(allocator, apr);
+    }
+    try apr_buf.appendSlice(allocator, "]");
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_buf.items,
+        .policy_ls_json = ls_buf.items,
+        .approvals_json = apr_buf.items,
+    });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    dialog.visible_rows = 4; // page size = 3
+
+    try std.testing.expectEqual(Key.page_down, SessionDialogs.mapKey(.{ .codepoint = vaxis.Key.page_down }).?);
+    try std.testing.expectEqual(Key.page_up, SessionDialogs.mapKey(.{ .codepoint = vaxis.Key.page_up }).?);
+    try std.testing.expectEqual(notifs_dialog.Key.page_down, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.page_down }).?);
+
+    // Connections page movement clamps at bounds and rejects non-host origins.
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected_connection);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected_connection);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 8), dialog.selected_connection);
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected_connection);
+    try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.page_down, .daemon_event, sx));
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected_connection);
+
+    // Active Rules tab.
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.rules, dialog.section);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected_rule);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected_rule);
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected_rule);
+
+    // Approvals tab.
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.approvals.selectedIndex());
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.approvals.selectedIndex());
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 3), dialog.approvals.selectedIndex());
+}
+
+test "NET-POL-001.I9 TUI-NAV-001.I7 NetworkDialog renders active light theme surfaces, borders, selection, and row colors" {
+    // @test(NET-POL-001.I9#24810f6b)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    const log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"api.github.com:443\",\"count\":2,\"reason\":\"denied\"}]}";
+    const ls_json = "{\"rules\":[{\"id\":\"allow-api\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.github.com:443\"],\"editable\":true,\"status\":\"active\"}]}";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_json,
+        .policy_ls_json = ls_json,
+        .approvals_json = "[]",
+    });
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(fake.asBackend());
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(1, 1).?.style.bg);
+    // Selected connection row uses the active selection surface.
+    const selected_cell = screen.readCell(2, 3).?;
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), selected_cell.style.bg);
+    try std.testing.expect(screenRowHasStyledAscii(&screen, 3, "api.github.com:443", light.success));
+    try std.testing.expect(screenRowHasStyledAscii(&screen, 3, "(blocked x2)", light.danger));
+    try std.testing.expect(screenRowHasStyledAscii(&screen, 3, "[ALLOWED]", light.success));
+
+    // Confirm modal uses the active danger border token.
+    dialog.layer = .confirm;
+    dialog.pending_kind = .conflict;
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_danger.toVaxis(), screen.readCell(0, 0).?.style.fg);
+}
+
+test "NET-POL-001.I9 renderer I9 path passes checkAllAllocationFailures without leaks" {
+    // @test(NET-POL-001.I9#24810f6b)
+    const Impl = struct {
+        const log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"api.github.com:443\",\"count\":2,\"reason\":\"denied\"}]}";
+        const ls_json = "{\"rules\":[{\"id\":\"allow-api\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.github.com:443\"],\"editable\":true,\"status\":\"active\"}]}";
+        fn run(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+                .policy_log_json = log_json,
+                .policy_ls_json = ls_json,
+                .approvals_json = "[]",
+            });
+            var dialog = try NetworkDialog.init(allocator, "claude-demo");
+            defer dialog.deinit();
+            try dialog.refreshFromBackend(fake.asBackend());
+            try dialog.handleKey(.page_down, .host_user_key, fake.asBackend());
+            var screen = try vaxis.Screen.init(allocator, .{ .rows = 16, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+            defer screen.deinit(allocator);
+            var renderer = NetworkDialogRenderer.init(allocator);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }

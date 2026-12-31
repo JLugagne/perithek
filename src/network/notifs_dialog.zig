@@ -13,6 +13,8 @@ pub const Section = enum { approvals, feed };
 pub const Key = union(enum) {
     up,
     down,
+    page_up,
+    page_down,
     left,
     right,
     tab,
@@ -55,6 +57,7 @@ pub const NotifsDialog = struct {
     osc2: ?*tui.osc2.Osc2Controller = null,
     unread_count: u32 = 0,
     loading: tui.loader.Display = .{},
+    visible_rows: usize = 1,
 
     /// Initialize the dialog for one active sandbox.
     pub fn init(allocator: std.mem.Allocator, sandbox_name: []const u8) Error!NotifsDialog {
@@ -122,8 +125,15 @@ pub const NotifsDialog = struct {
         if (self.osc2) |osc| self.approvals.applyToOsc2(osc, self.unread_count);
     }
 
+    /// Page size for PageUp/PageDown: `max(1, visible_rows - 1)`.
+    pub fn pageSize(self: *const NotifsDialog) usize {
+        if (self.visible_rows <= 1) return 1;
+        return self.visible_rows - 1;
+    }
+
     /// Handle one normalized key event. `Tab` switches sections; navigation and
     /// action keys apply to the focused section.
+    /// @implements(TUI-NAV-001.I7#458bca78)
     /// @implements(NET-APR-001.I3#c1d58a35)
     /// @implements(NET-APR-001.I5#48c99ef5)
     /// @implements(NET-NTF-001.I5#fb24092c)
@@ -172,6 +182,8 @@ pub const NotifsDialog = struct {
                 },
                 .down => self.approvals.moveDown(),
                 .up => self.approvals.moveUp(),
+                .page_up => self.approvals.moveBy(-@as(isize, @intCast(self.pageSize()))),
+                .page_down => self.approvals.moveBy(@intCast(self.pageSize())),
                 .left => self.approvals.cycleGrantPrev(),
                 .right => self.approvals.cycleGrantNext(),
                 else => {},
@@ -192,6 +204,8 @@ pub const NotifsDialog = struct {
                 },
                 .down => self.feed.moveDown(),
                 .up => self.feed.moveUp(),
+                .page_up => self.feed.moveBy(-@as(isize, @intCast(self.pageSize()))),
+                .page_down => self.feed.moveBy(@intCast(self.pageSize())),
                 else => {},
             },
         }
@@ -308,13 +322,14 @@ pub const NotifsDialogRenderer = struct {
     }
 
     /// Draw the full modal dialog into `win` with zero column overflow.
-    pub fn drawIntoWindow(self: *NotifsDialogRenderer, win: vaxis.Window, dialog: *const NotifsDialog) Error!void {
+    pub fn drawIntoWindow(self: *NotifsDialogRenderer, win: vaxis.Window, dialog: *NotifsDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const bg = tui.tokens.dialog_bg_color;
-        const fg = tui.tokens.text_primary;
-        const border_fg = tui.tokens.dialog_border_color;
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        const fg = theme.text_primary;
+        const border_fg = theme.border_dialog;
 
         win.fill(.{
             .char = .{ .grapheme = " ", .width = 1 },
@@ -336,9 +351,14 @@ pub const NotifsDialogRenderer = struct {
         const content_rows: usize = content_bottom - content_top;
         const approvals_rows: usize = if (content_rows <= 1) content_rows else (content_rows + 1) / 2;
         const feed_rows: usize = content_rows - approvals_rows;
+        const focused_rows = switch (dialog.section) {
+            .approvals => if (approvals_rows > 0) approvals_rows - 1 else 0,
+            .feed => if (feed_rows > 0) feed_rows - 1 else 0,
+        };
+        dialog.visible_rows = if (focused_rows > 0) focused_rows else 1;
 
         if (approvals_rows > 0) {
-            const header_fg = if (dialog.section == .approvals) tui.tokens.warning_color else tui.tokens.text_secondary;
+            const header_fg = if (dialog.section == .approvals) theme.warning else theme.text_secondary;
             const total = dialog.approvals.count();
             const list_rows = approvals_rows - 1;
             const header = if (list_rows > 0 and total > list_rows) blk: {
@@ -351,9 +371,9 @@ pub const NotifsDialogRenderer = struct {
                 if (total == 0) {
                     if (dialog.loading.message()) |msg| {
                         const loading_line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
-                        _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, loading_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                        _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, loading_line, inner_w, theme.border_dialog, bg, true);
                     } else {
-                        _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, "(no open approvals)", inner_w, tui.tokens.text_secondary, bg, false);
+                        _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, "(no open approvals)", inner_w, theme.text_secondary, bg, false);
                     }
                 } else {
                     const start = scrollStart(dialog.approvals.selectedIndex(), total, list_rows);
@@ -364,6 +384,16 @@ pub const NotifsDialogRenderer = struct {
                         const row: u16 = content_top + 1 + @as(u16, @intCast(offset));
                         const selected = index == dialog.approvals.selectedIndex();
                         const marker = if (selected) "> " else "  ";
+                        const row_bg = if (selected) theme.surface_selection else bg;
+                        if (selected) {
+                            var paint_x: u16 = 1;
+                            while (paint_x + 1 < win.width) : (paint_x += 1) {
+                                win.writeCell(paint_x, row, .{
+                                    .char = .{ .grapheme = " ", .width = 1 },
+                                    .style = .{ .bg = row_bg.toVaxis() },
+                                });
+                            }
+                        }
                         const marker_cols = try drawSanitizedText(
                             win,
                             arena,
@@ -371,8 +401,8 @@ pub const NotifsDialogRenderer = struct {
                             row,
                             marker,
                             inner_w,
-                            if (selected) tui.tokens.warning_color else tui.tokens.text_secondary,
-                            bg,
+                            if (selected) theme.warning else theme.text_secondary,
+                            row_bg,
                             selected,
                         );
                         var detail_col: u16 = inner_x + @as(u16, @intCast(marker_cols));
@@ -386,8 +416,8 @@ pub const NotifsDialogRenderer = struct {
                             row,
                             checkbox,
                             remaining_w,
-                            if (checked) tui.tokens.success_color else tui.tokens.text_secondary,
-                            bg,
+                            if (checked) theme.success else theme.text_secondary,
+                            row_bg,
                             checked,
                         );
                         detail_col += @as(u16, @intCast(checkbox_cols));
@@ -421,8 +451,8 @@ pub const NotifsDialogRenderer = struct {
                                 row,
                                 detail,
                                 remaining_w,
-                                if (selected) fg else tui.tokens.text_secondary,
-                                bg,
+                                if (selected) fg else theme.text_secondary,
+                                row_bg,
                                 selected,
                             );
                         }
@@ -433,7 +463,7 @@ pub const NotifsDialogRenderer = struct {
 
         if (feed_rows > 0) {
             const feed_top: u16 = content_top + @as(u16, @intCast(approvals_rows));
-            const header_fg = if (dialog.section == .feed) tui.tokens.danger_color else tui.tokens.text_secondary;
+            const header_fg = if (dialog.section == .feed) theme.danger else theme.text_secondary;
             const feed_list_rows = feed_rows - 1;
             const header = if (feed_list_rows > 0 and dialog.feed.len > feed_list_rows) blk: {
                 const start = scrollStart(dialog.feed.selected, dialog.feed.len, feed_list_rows);
@@ -452,7 +482,7 @@ pub const NotifsDialogRenderer = struct {
             const list_rows = feed_list_rows;
             if (list_rows > 0) {
                 if (dialog.feed.len == 0) {
-                    _ = try drawSanitizedText(win, arena, inner_x, feed_top + 1, "(no notifications)", inner_w, tui.tokens.text_secondary, bg, false);
+                    _ = try drawSanitizedText(win, arena, inner_x, feed_top + 1, "(no notifications)", inner_w, theme.text_secondary, bg, false);
                 } else {
                     const start = scrollStart(dialog.feed.selected, dialog.feed.len, list_rows);
                     const visible = @min(list_rows, dialog.feed.len - start);
@@ -466,10 +496,20 @@ pub const NotifsDialogRenderer = struct {
                         const formatted = entry.formatLine(&line_buf);
                         const composite = std.fmt.allocPrint(arena, "{s}{s}", .{ marker, formatted }) catch return error.OutOfMemory;
                         const row_fg = switch (entry.kind) {
-                            .blocked_host => tui.tokens.danger_color,
-                            .diagnostic => tui.tokens.text_primary,
+                            .blocked_host => theme.danger,
+                            .diagnostic => theme.text_primary,
                         };
-                        _ = try drawSanitizedText(win, arena, inner_x, row, composite, inner_w, row_fg, bg, selected);
+                        const row_bg = if (selected) theme.surface_selection else bg;
+                        if (selected) {
+                            var paint_x: u16 = 1;
+                            while (paint_x + 1 < win.width) : (paint_x += 1) {
+                                win.writeCell(paint_x, row, .{
+                                    .char = .{ .grapheme = " ", .width = 1 },
+                                    .style = .{ .bg = row_bg.toVaxis() },
+                                });
+                            }
+                        }
+                        _ = try drawSanitizedText(win, arena, inner_x, row, composite, inner_w, row_fg, row_bg, selected);
                     }
                 }
             }
@@ -479,20 +519,20 @@ pub const NotifsDialogRenderer = struct {
             const status_row: u16 = win.height - 3;
             if (dialog.loading.message()) |text| {
                 const loader_line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
-                _ = try drawSanitizedText(win, arena, inner_x, status_row, loader_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, loader_line, inner_w, theme.border_dialog, bg, true);
             } else if (dialog.approvals.inlineError()) |text| {
-                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.danger_color, bg, true);
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, theme.danger, bg, true);
             } else if (dialog.approvals.notice()) |text| {
-                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.warning_color, bg, false);
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, theme.warning, bg, false);
             } else if (dialog.approvals.success()) |text| {
-                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.success_color, bg, true);
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, theme.success, bg, true);
             }
         }
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
             if (!has_status and dialog.loading.message() != null) {
                 const loader_line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
-                _ = try drawSanitizedText(win, arena, inner_x, footer_row, loader_line, inner_w, tui.tokens.dialog_border_color, bg, true);
+                _ = try drawSanitizedText(win, arena, inner_x, footer_row, loader_line, inner_w, theme.border_dialog, bg, true);
             } else {
                 const footer_text = if (dialog.loading.isActive())
                     "Processing...  Esc close"
@@ -505,7 +545,7 @@ pub const NotifsDialogRenderer = struct {
                     footer_row,
                     footer_text,
                     inner_w,
-                    tui.tokens.text_secondary,
+                    theme.text_secondary,
                     bg,
                     false,
                 );
@@ -1351,4 +1391,146 @@ test "NET-APR-001.I3 renderer prioritizes notice over success for partial-skip d
     try std.testing.expect(std.mem.indexOf(u8, line, "\u{2713}") == null);
     try std.testing.expect(warning_line);
     try std.testing.expect(!success_line);
+}
+
+test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog PageUp/PageDown moves approvals and feed by one page with authz" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(allocator);
+    try json_buf.appendSlice(allocator, "[");
+    for (0..8) |i| {
+        if (i > 0) try json_buf.append(allocator, ',');
+        const entry = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"apr-{d}\",\"title\":\"Request {d}\",\"sandbox_name\":\"s\",\"options\":[{{\"id\":\"allow-{d}\",\"label\":\"Allow\"}},{{\"id\":\"dismiss-{d}\",\"label\":\"Dismiss\"}}]}}",
+            .{ i, i, i, i },
+        );
+        defer allocator.free(entry);
+        try json_buf.appendSlice(allocator, entry);
+    }
+    try json_buf.appendSlice(allocator, "]");
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json_buf.items });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    for (0..8) |i| {
+        const host = try std.fmt.allocPrint(allocator, "host{d}.example.com", .{i});
+        defer allocator.free(host);
+        try dialog.pushBlocked(host, @intCast(i + 1), null);
+    }
+    dialog.visible_rows = 4; // page size = 3
+
+    // Approvals section.
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 3), dialog.approvals.selectedIndex());
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 6), dialog.approvals.selectedIndex());
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 7), dialog.approvals.selectedIndex());
+    try dialog.handleKey(.page_up, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 4), dialog.approvals.selectedIndex());
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.page_up, .daemon_event, sx, .{}),
+    );
+    try std.testing.expectEqual(@as(usize, 4), dialog.approvals.selectedIndex());
+
+    // Feed section.
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try std.testing.expectEqual(Section.feed, dialog.section);
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 3), dialog.feed.selected);
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 6), dialog.feed.selected);
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 7), dialog.feed.selected);
+    try dialog.handleKey(.page_up, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 4), dialog.feed.selected);
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.page_down, .agent_pty_output, sx, .{}),
+    );
+    try std.testing.expectEqual(@as(usize, 4), dialog.feed.selected);
+}
+
+test "NET-NTF-001.I4 TUI-NAV-001.I7 NotifsDialog renders active light theme surfaces, selection, and borders" {
+    // @test(NET-NTF-001.I4#0856a3be)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    const json =
+        "[{\"id\":\"apr-ui\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    try dialog.pushBlocked("blocked.example.com", 1, null);
+    var renderer = NotifsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(1, 1).?.style.bg);
+    // First approval row is at row 3; selected row uses selection surface.
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, 3).?.style.bg);
+    try std.testing.expect(dialog.visible_rows >= 1);
+
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    // Feed list starts at row 11 (content_top 2 + approvals_rows 8 + header 1).
+    const feed_text = try gatherScreenText(allocator, &screen);
+    defer allocator.free(feed_text);
+    try std.testing.expect(std.mem.indexOf(u8, feed_text, "blocked.example.com") != null);
+}
+
+test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog page navigation and renderer pass checkAllAllocationFailures" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const Impl = struct {
+        const json =
+            "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+            "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+        fn run(allocator: std.mem.Allocator) !void {
+            var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+            const sx = fake.asBackend();
+            var dialog = try NotifsDialog.init(allocator, "s");
+            defer dialog.deinit();
+            try dialog.loadFromBackend(sx);
+            try dialog.pushBlocked("blocked.example.com", 1, null);
+            try dialog.pushDiagnostic("diag", 2);
+            dialog.visible_rows = 2;
+            try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+            try dialog.handleKey(.tab, .host_user_key, sx, .{});
+            try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+            var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+            defer screen.deinit(allocator);
+            var renderer = NotifsDialogRenderer.init(allocator);
+            defer renderer.deinit();
+            try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+fn gatherScreenText(allocator: std.mem.Allocator, screen: *vaxis.Screen) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (0..screen.height) |row| {
+        var col: u16 = 0;
+        while (col < screen.width) : (col += 1) {
+            const cell = screen.readCell(col, @intCast(row)).?;
+            if (cell.char.grapheme.len > 0) try out.appendSlice(allocator, cell.char.grapheme);
+            if (cell.char.width == 2) col += 1;
+        }
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
 }
