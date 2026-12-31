@@ -13,6 +13,7 @@ pub const viewport = @import("viewport.zig");
 pub const splash = @import("splash.zig");
 pub const shell_init = @import("shell_init.zig");
 pub const cli = @import("cli.zig");
+pub const upgrade = @import("upgrade.zig");
 
 test {
     _ = pty;
@@ -22,6 +23,7 @@ test {
     _ = splash;
     _ = shell_init;
     _ = cli;
+    _ = upgrade;
 }
 
 test "terminal: module bootstrap smoke test" {

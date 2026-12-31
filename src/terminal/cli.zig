@@ -8,6 +8,7 @@ const pty = @import("pty.zig");
 const manager = @import("manager.zig");
 const viewport = @import("viewport.zig");
 const shell_init = @import("shell_init.zig");
+const upgrade = @import("upgrade.zig");
 
 /// Supported shell type re-exported from `shell_init` (`bash`, `zsh`, `fish`).
 pub const Shell = shell_init.Shell;
@@ -46,6 +47,7 @@ pub const Command = union(enum) {
     init: InitCommand,
     completion: Shell,
     run: RunCommand,
+    upgrade: upgrade.Options,
 };
 
 /// Explicit domain error set for CLI argument parsing.
@@ -61,6 +63,7 @@ pub const ParseError = error{
     InvalidShell,
     UnsupportedShellFlag,
     ExtraShellArg,
+    UpgradeUsage,
 };
 
 /// Result of parsing CLI arguments (`argv[1..]`). Owns `owned_folders` only.
@@ -79,12 +82,17 @@ pub const help_text =
     \\Usage: perithek run [-a|--agent <agent>] [--name <name>] [folder...] [-- <agent_args...>]
     \\       perithek init <bash|zsh|fish> [--no-wrappers]
     \\       perithek completion <bash|zsh|fish>
+    \\       perithek upgrade [--check] [--version <tag>]
     \\
     \\Flags:
     \\  -a, --agent <agent>  Agent to launch inside the sandbox environment
     \\  --name <name>        Override the sandbox name
     \\  -h, --help           Print this help and exit 0 (before "--")
     \\  --version            Print version and exit 0 (before "--")
+    \\
+    \\Upgrade flags:
+    \\  --check              Report current and latest versions without modifying the binary
+    \\  --version <tag>      Upgrade to a specific release tag (vX.Y.Z)
     \\
     \\Agent names are 1-63 ASCII bytes matching [a-zA-Z0-9][a-zA-Z0-9._-]*.
     \\Folder mounts use HOST[:TARGET][:ro]; plain "." is the primary workspace.
@@ -97,6 +105,7 @@ pub const usage_text =
     \\Usage: perithek run [-a|--agent <agent>] [--name <name>] [folder...] [-- <agent_args...>]
     \\       perithek init <bash|zsh|fish> [--no-wrappers]
     \\       perithek completion <bash|zsh|fish>
+    \\       perithek upgrade [--check] [--version <tag>]
     \\
     \\Supported shells: bash zsh fish
     \\
@@ -110,7 +119,19 @@ pub const usage_text =
 /// @implements(TRM-CLI-001.E2#9cf8712b)
 /// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
+/// @implements(TRM-IN-003#cbf71d0b)
 pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!Parsed {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "upgrade")) {
+        for (args[1..]) |tok| {
+            if (std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h")) return .{ .command = .help };
+        }
+        const upgrade_options = upgrade.parseUpgradeArgs(allocator, args[1..]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.UpgradeUsage,
+        };
+        return .{ .command = .{ .upgrade = upgrade_options } };
+    }
+
     // Flags --help/-h and --version only act before the first "--" separator.
     for (args) |tok| {
         if (std.mem.eql(u8, tok, "--")) break;
@@ -1378,6 +1399,32 @@ pub const RunContext = struct {
     poll_timeout_ms: i32 = 20,
     session_runner: ?SessionRunner = null,
     template_picker: ?TemplatePicker = null,
+    upgrade_fetcher: ?upgrade.Fetcher = null,
+    upgrade_exe_path: ?[]const u8 = null,
+    upgrade_hooks: upgrade.Hooks = .{},
+};
+
+const FdOutput = struct {
+    stdout_fd: c_int = -1,
+    stderr_fd: c_int = -1,
+
+    fn output(self: *FdOutput) upgrade.Output {
+        return .{
+            .ctx = self,
+            .write_out = writeOut,
+            .write_err = writeErr,
+        };
+    }
+
+    fn writeOut(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *FdOutput = @ptrCast(@alignCast(ctx));
+        writeFdBestEffort(self.stdout_fd, bytes);
+    }
+
+    fn writeErr(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *FdOutput = @ptrCast(@alignCast(ctx));
+        writeFdBestEffort(self.stderr_fd, bytes);
+    }
 };
 
 const TermDims = struct { rows: u16, cols: u16 };
@@ -1563,6 +1610,7 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
     var parsed = parse(allocator, args) catch |err| {
         const text: []const u8 = switch (err) {
             error.MissingShell, error.InvalidShell, error.UnsupportedShellFlag, error.ExtraShellArg => shell_init.usage_text,
+            error.UpgradeUsage => upgrade.usage_text,
             else => usage_text,
         };
         writeFdBestEffort(ctx.streams.stderr_fd, text);
@@ -1607,6 +1655,33 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
         .completion => |shell| {
             writeFdBestEffort(ctx.streams.stdout_fd, shell_init.completionScript(shell));
             return 0;
+        },
+        .upgrade => |upgrade_options| {
+            const exe_owned: ?[:0]u8 = if (ctx.upgrade_exe_path == null)
+                std.process.executablePathAlloc(ctx.io, allocator) catch {
+                    writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to determine current executable path\n");
+                    return 1;
+                }
+            else
+                null;
+            defer if (exe_owned) |path| allocator.free(path);
+            const exe_path: []const u8 = ctx.upgrade_exe_path orelse exe_owned.?;
+            var local_http = upgrade.PureHttpFetcher.init(ctx.io);
+            const fetcher = ctx.upgrade_fetcher orelse local_http.fetcher();
+            var fd_output = FdOutput{
+                .stdout_fd = ctx.streams.stdout_fd,
+                .stderr_fd = ctx.streams.stderr_fd,
+            };
+            return upgrade.execute(.{
+                .io = ctx.io,
+                .allocator = allocator,
+                .fetcher = fetcher,
+                .options = upgrade_options,
+                .current_version = ctx.version,
+                .exe_path = exe_path,
+                .hooks = ctx.upgrade_hooks,
+                .output = fd_output.output(),
+            });
         },
         .run => |command| {
             if (ctx.streams.stdin_fd < 0 or ctx.streams.stdout_fd < 0 or
@@ -5448,4 +5523,126 @@ test "TRM-CLI-002.I2 and CFG-HST-001.I7 init wrappers loads only config agents; 
     try std.testing.expect(rc2 != 0);
     try std.testing.expectEqual(@as(usize, 0), c2.out.len);
     try std.testing.expect(std.mem.indexOf(u8, c2.err, "MalformedJson") != null);
+}
+
+test "TRM-IN-003 TRM-CLI-003 parses upgrade flags and rejects usage before any network call" {
+    // @integration(TRM-IN-003#cbf71d0b)
+    // @test(TRM-CLI-003.I1#e3949e54)
+    // @test(TRM-CLI-003.E2#bd6603d9)
+    const allocator = std.testing.allocator;
+
+    var bare = try parse(allocator, &.{"upgrade"});
+    defer bare.deinit(allocator);
+    switch (bare.command) {
+        .upgrade => |u| {
+            try std.testing.expect(!u.check);
+            try std.testing.expect(u.version == null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var pinned = try parse(allocator, &.{ "upgrade", "--check", "--version", "v1.2.3" });
+    defer pinned.deinit(allocator);
+    switch (pinned.command) {
+        .upgrade => |u| {
+            try std.testing.expect(u.check);
+            try std.testing.expectEqualStrings("v1.2.3", u.version.?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var help = try parse(allocator, &.{ "upgrade", "--help" });
+    defer help.deinit(allocator);
+    try std.testing.expect(help.command == .help);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "perithek upgrade [--check] [--version <tag>]") != null);
+
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version", "-x" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--bogus" }));
+
+    // Invalid CLI usage exits 2 with usage on stderr, zero stdout, and zero fetcher calls.
+    var fake = upgrade.FakeFetcher{};
+    var cap = try RunCapture.init();
+    defer cap.deinit();
+    const rc = cap.run(allocator, .{
+        .io = std.testing.io,
+        .upgrade_fetcher = fake.fetcher(),
+        .upgrade_exe_path = "/nonexistent/perithek",
+    }, &.{ "perithek", "upgrade", "--version", "1.2.3" });
+    try std.testing.expectEqual(@as(u8, 2), rc);
+    try std.testing.expectEqual(@as(usize, 0), cap.out.len);
+    try std.testing.expect(std.mem.indexOf(u8, cap.err, "perithek upgrade") != null);
+    try std.testing.expectEqual(@as(usize, 0), fake.resolve_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.download_calls);
+}
+
+test "TRM-IN-003 TRM-CLI-003 dispatches upgrade and --check without a TTY" {
+    // @integration(TRM-IN-003#cbf71d0b)
+    // @test(TRM-CLI-003.S1#3ac0d7db)
+    // @test(TRM-CLI-003.S2#240e9da0)
+    // @test(TRM-CLI-003.I7#d0993f51)
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(io, &root_buf);
+    const exe_path = try std.fmt.allocPrint(allocator, "{s}/perithek", .{root_buf[0..root_n]});
+    defer allocator.free(exe_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "perithek", .data = "OLD-BINARY" });
+
+    const platform = try upgrade.hostPlatform();
+    const asset = try upgrade.selectAssetName(allocator, "v0.2.0", platform.os, platform.arch);
+    defer allocator.free(asset);
+
+    var flate_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var archive_writer = try std.Io.Writer.Allocating.initCapacity(allocator, 256);
+    defer archive_writer.deinit();
+    var compress = try std.compress.flate.Compress.init(&archive_writer.writer, &flate_buf, .gzip, .fastest);
+    var tw: std.tar.Writer = .{ .underlying_writer = &compress.writer };
+    try tw.writeFileBytes("perithek", "CLI-UPGRADED-BINARY", .{ .mode = 0o755 });
+    try compress.finish();
+    const archive = archive_writer.written();
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const sums = try std.fmt.allocPrint(allocator, "{s}  {s}\n", .{ hex[0..], asset });
+    defer allocator.free(sums);
+
+    var fake = upgrade.FakeFetcher{ .latest_tag = "v0.2.0", .checksums = sums, .archive = archive };
+    var cap = try RunCapture.init();
+    defer cap.deinit();
+    const rc = cap.run(allocator, .{
+        .io = io,
+        .version = "v0.1.0",
+        .upgrade_fetcher = fake.fetcher(),
+        .upgrade_exe_path = exe_path,
+    }, &.{ "perithek", "upgrade" });
+    try std.testing.expectEqual(@as(u8, 0), rc);
+    try std.testing.expect(std.mem.indexOf(u8, cap.out, "v0.2.0") != null);
+    try std.testing.expectEqual(@as(usize, 0), cap.err.len);
+    try std.testing.expectEqual(@as(usize, 2), fake.download_calls);
+    const installed = try tmp.dir.readFileAlloc(io, "perithek", allocator, .limited(1024));
+    defer allocator.free(installed);
+    try std.testing.expectEqualStrings("CLI-UPGRADED-BINARY", installed);
+
+    // --check reports both versions and leaves the binary unchanged.
+    var fake_check = upgrade.FakeFetcher{ .latest_tag = "v0.3.0" };
+    var cap_check = try RunCapture.init();
+    defer cap_check.deinit();
+    const rc_check = cap_check.run(allocator, .{
+        .io = io,
+        .version = "v0.2.0",
+        .upgrade_fetcher = fake_check.fetcher(),
+        .upgrade_exe_path = exe_path,
+    }, &.{ "perithek", "upgrade", "--check" });
+    try std.testing.expectEqual(@as(u8, 0), rc_check);
+    try std.testing.expect(std.mem.indexOf(u8, cap_check.out, "v0.2.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_check.out, "v0.3.0") != null);
+    try std.testing.expectEqual(@as(usize, 0), fake_check.download_calls);
+    const still = try tmp.dir.readFileAlloc(io, "perithek", allocator, .limited(1024));
+    defer allocator.free(still);
+    try std.testing.expectEqualStrings("CLI-UPGRADED-BINARY", still);
 }
