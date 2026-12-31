@@ -237,6 +237,10 @@ pub const OverlaySink = struct {
         /// Optional host chrome hitbox test (status bar counters + toast cards)
         /// for opening the Approvals dialog on left mouse press.
         hostHitTest: ?*const fn (ctx: ?*anyopaque, col: u16, row: u16) bool = null,
+        /// Optional terminal light/dark scheme report (Mode 2031 / CSI ?997n).
+        colorScheme: ?*const fn (ctx: ?*anyopaque, scheme: vaxis.Color.Scheme) void = null,
+        /// Optional terminal color report (OSC 4/10/11/12).
+        colorReport: ?*const fn (ctx: ?*anyopaque, report: vaxis.Color.Report) void = null,
     };
 
     pub fn noop() OverlaySink {
@@ -960,6 +964,14 @@ pub const Router = struct {
             .clipboard_types => |t| {
                 t.deinit(self.allocator);
             },
+            .color_scheme => |scheme| {
+                summary.events_handled += 1;
+                if (self.overlay.vtable.colorScheme) |cb| cb(self.overlay.ctx, scheme);
+            },
+            .color_report => |report| {
+                summary.events_handled += 1;
+                if (self.overlay.vtable.colorReport) |cb| cb(self.overlay.ctx, report);
+            },
             else => {},
         }
     }
@@ -1344,6 +1356,15 @@ pub const Router = struct {
         if (kind == .approvals) self.menu_model.resetUnread();
         try self.syncPorts();
         self.notify(.dialog_opened, kind);
+    }
+
+    /// Close the active top-level modal dialog on explicit host-user action.
+    pub fn closeDialog(self: *Router) Error!void {
+        const closed_kind: ?focus.DialogKind = if (self.focus.dialog) |d| d.kind else null;
+        self.focus.closeDialog() catch return error.InvalidOverlayFocus;
+        self.ensureReturnTargetAlive();
+        try self.syncPorts();
+        self.notify(.dialog_closed, closed_kind);
     }
 
     /// Begin hot recreation steps 1..6; only explicit host-user origin is authorized (`SEC-AUT-001.I1`).

@@ -307,9 +307,10 @@ pub const ToastStack = struct {
         if (self.count == 0) return;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const bg = tokens.dialog_bg_color;
-        const fg = tokens.text_primary;
-        const secondary = tokens.text_secondary;
+        const theme = tokens.activeTheme();
+        const bg = theme.surface_elevated;
+        const fg = theme.text_primary;
+        const secondary = theme.text_secondary;
 
         const card_h: u16 = 4;
         const avail_rows: u16 = host_rows - 1;
@@ -338,8 +339,8 @@ pub const ToastStack = struct {
             const render_h: u16 = @min(card_h, win.height - y);
             if (render_w < 2 or render_h < 2) continue;
             const border = switch (card.kind) {
-                .blocked, .diagnostic => tokens.danger_color,
-                .approval => tokens.warning_color,
+                .blocked, .diagnostic => theme.border_danger,
+                .approval => theme.warning,
             };
 
             // Fill card background first.
@@ -572,9 +573,9 @@ test "TUI-NTF-001.I3 colors and TTLs: danger blocked/diagnostic 6s, warning appr
     defer screen.deinit(allocator);
     try stack.draw(rootWindow(&screen), 80, 16, false);
     const diag_rect = stack.cardAt(0).?.hitbox.?;
-    try expectEqual(tokens.danger_color.toVaxis(), screen.readCell(diag_rect.x, diag_rect.y).?.style.fg);
+    try expectEqual(tokens.activeTheme().border_danger.toVaxis(), screen.readCell(diag_rect.x, diag_rect.y).?.style.fg);
     const blocked_rect = stack.cardAt(1).?.hitbox.?;
-    try expectEqual(tokens.danger_color.toVaxis(), screen.readCell(blocked_rect.x, blocked_rect.y).?.style.fg);
+    try expectEqual(tokens.activeTheme().border_danger.toVaxis(), screen.readCell(blocked_rect.x, blocked_rect.y).?.style.fg);
 
     stack.expire(6100);
     try expectEqual(@as(usize, 1), stack.visibleCount()); // diagnostic still present until 6200
@@ -587,7 +588,7 @@ test "TUI-NTF-001.I3 colors and TTLs: danger blocked/diagnostic 6s, warning appr
     try expectEqual(@as(?u64, null), stack.cardAt(0).?.expires_at_ms);
     try stack.draw(rootWindow(&screen), 80, 16, false);
     const apr_rect = stack.cardAt(0).?.hitbox.?;
-    try expectEqual(tokens.warning_color.toVaxis(), screen.readCell(apr_rect.x, apr_rect.y).?.style.fg);
+    try expectEqual(tokens.activeTheme().warning.toVaxis(), screen.readCell(apr_rect.x, apr_rect.y).?.style.fg);
     stack.resolveApproval("other");
     try expectEqual(@as(usize, 1), stack.visibleCount());
     stack.resolveApproval("apr-1");
@@ -744,6 +745,31 @@ test "TUI-NTF-001.I5 S2 click hit test covers all rendered cards only" {
     try expect(!stack.hitTest(rect.x + rect.width, rect.y));
     try expect(!stack.hitTest(rect.x, rect.y + rect.height));
     try expect(!stack.hitTest(rect.x, rect.y - 1));
+}
+
+test "TUI-THM-001 toast cards use active elevated surface and distinct borders in light mode" {
+    // @test(TUI-THM-001.I3#ef739505)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+    tokens.setActiveTheme(tokens.light_theme);
+
+    var stack = ToastStack.init(allocator);
+    defer stack.deinit();
+    stack.pushBlocked("api.example.com", 0);
+    stack.pushApproval("apr-1", "Allow network access");
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 14, .cols = 70, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try stack.draw(rootWindow(&screen), 70, 14, false);
+    const blocked_rect = stack.cardAt(1).?.hitbox.?;
+    const blocked_corner = screen.readCell(blocked_rect.x, blocked_rect.y).?;
+    try expectEqual(tokens.light_theme.border_danger.toVaxis(), blocked_corner.style.fg);
+    try expectEqual(tokens.light_theme.surface_elevated.toVaxis(), blocked_corner.style.bg);
+    const apr_rect = stack.cardAt(0).?.hitbox.?;
+    const apr_corner = screen.readCell(apr_rect.x, apr_rect.y).?;
+    try expectEqual(tokens.light_theme.warning.toVaxis(), apr_corner.style.fg);
+    try expectEqual(tokens.light_theme.surface_elevated.toVaxis(), apr_corner.style.bg);
+    try expect(!tokens.light_theme.surface_elevated.eql(tokens.light_theme.surface_base));
 }
 
 test "TUI-NTF-001 toast draw is OOM safe with persistent arena" {

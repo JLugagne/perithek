@@ -4512,50 +4512,56 @@ test "TRM-CLI-001.I1 and CFG-HST-001.I7 non-wrapper dispatch bypasses config; in
 }
 
 test "CFG-HST-001.E1 malformed host config fails before terminal init for interactive launch" {
-    // @test(CFG-HST-001.E1#5205c55f)
+    // @test(CFG-HST-001.E1#9eae27f6)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "xdg/perithek");
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "xdg/perithek/config.json",
-        .data = "{\"bell_alert\":",
-    });
 
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
     const xdg_abs = try std.fmt.allocPrint(allocator, "{s}/xdg", .{root_buf[0..root_n]});
     defer allocator.free(xdg_abs);
 
-    var store = FakeEnvStore{ .local_exists = true };
-    var host = try HostPty.open();
-    defer host.deinit();
-    const before = try host.termiosNow();
-    var err_pipe = try PipePair.init();
-    defer err_pipe.deinit();
-    var spawner = TestSpawner{};
+    const bad_configs = [_][]const u8{
+        "{\"bell_alert\":",
+        "{\"theme\":\"bogus-theme\"}",
+    };
+    for (bad_configs) |bad_json| {
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "xdg/perithek/config.json",
+            .data = bad_json,
+        });
+        var store = FakeEnvStore{ .local_exists = true };
+        var host = try HostPty.open();
+        defer host.deinit();
+        const before = try host.termiosNow();
+        var err_pipe = try PipePair.init();
+        defer err_pipe.deinit();
+        var spawner = TestSpawner{};
 
-    test_config_load_calls = 0;
-    const code = runCli(allocator, .{
-        .io = std.testing.io,
-        .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
-        .env = .{ .xdg_config_home = xdg_abs, .home = "" },
-        .base_dir = tmp.dir,
-        .env_store = store.asStore(),
-        .spawner = spawner.spawner(),
-        .config_loader = countingConfigLoader,
-    }, &.{ "perithek", "run" });
+        test_config_load_calls = 0;
+        const code = runCli(allocator, .{
+            .io = std.testing.io,
+            .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = err_pipe.fds[1] },
+            .env = .{ .xdg_config_home = xdg_abs, .home = "" },
+            .base_dir = tmp.dir,
+            .env_store = store.asStore(),
+            .spawner = spawner.spawner(),
+            .config_loader = countingConfigLoader,
+        }, &.{ "perithek", "run" });
 
-    try std.testing.expect(code != 0);
-    try std.testing.expectEqual(@as(usize, 1), test_config_load_calls);
-    try std.testing.expectEqual(@as(usize, 0), store.read_calls);
-    try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
-    try expectSameTermios(before, try host.termiosNow());
-    var master_buf: [1024]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
-    var err_buf: [2048]u8 = undefined;
-    const err_text = try err_pipe.readAll(&err_buf);
-    try std.testing.expect(err_text.len > 0);
+        try std.testing.expect(code != 0);
+        try std.testing.expectEqual(@as(usize, 1), test_config_load_calls);
+        try std.testing.expectEqual(@as(usize, 0), store.read_calls);
+        try std.testing.expectEqual(@as(usize, 0), spawner.spawn_count);
+        try expectSameTermios(before, try host.termiosNow());
+        var master_buf: [1024]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), host.readMaster(&master_buf));
+        var err_buf: [2048]u8 = undefined;
+        const err_text = try err_pipe.readAll(&err_buf);
+        try std.testing.expect(err_text.len > 0);
+    }
 }
 
 test "TRM-CLI-002.E1 runCli rejects bad shell args with exit 2, stderr usage/shells, and empty stdout" {

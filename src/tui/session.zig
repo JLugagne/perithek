@@ -11,6 +11,7 @@ const router_mod = @import("router.zig");
 const status_bar = @import("status_bar.zig");
 const toast = @import("toast.zig");
 const osc2 = @import("osc2.zig");
+const theme_dialog = @import("theme_dialog.zig");
 const tokens = @import("tokens.zig");
 
 /// Maximum number of sanitized agent lines printed after a non-zero exit.
@@ -255,6 +256,10 @@ pub const DialogHost = struct {
     /// True while an open dialog has an in-flight async job so poll timeout stays
     /// capped for smooth spinner animation.
     dialog_busy: bool = false,
+    /// Runtime I/O handle and host config path used by the built-in Theme modal
+    /// to persist `"theme"` atomically (`CFG-HST-001.I8`).
+    io: ?std.Io = null,
+    config_path: ?[]const u8 = null,
 
     /// Record a successful host-user approval response so stale worker
     /// summaries cannot restore the pre-response count before resync finishes.
@@ -450,6 +455,72 @@ pub const OverlayState = struct {
     /// Worker resync generation observed when recreation started; startup
     /// resync completion waits for a strictly newer generation.
     recreation_base_generation: ?u64 = null,
+    /// Configured theme id for `auto` live scheme tracking (`TUI-THM-001.I2`).
+    configured_theme: tokens.ThemeId = .auto,
+    /// Latest detected terminal/system appearance for `auto` resolution.
+    detected_scheme: tokens.ColorScheme = .dark,
+    /// Built-in `[t]` Theme modal controller, owned while open.
+    theme_dialog: ?theme_dialog.ThemeDialog = null,
+
+    /// Release built-in modal state (safe to call once at session teardown).
+    pub fn deinit(self: *OverlayState) void {
+        if (self.theme_dialog) |*dialog| dialog.deinit();
+        self.theme_dialog = null;
+    }
+
+    fn ensureThemeDialog(self: *OverlayState, host: *DialogHost) void {
+        if (self.theme_dialog != null) return;
+        self.theme_dialog = theme_dialog.ThemeDialog.init(
+            host.allocator,
+            host.io,
+            host.config_path,
+            self.configured_theme,
+            self.detected_scheme,
+        );
+    }
+
+    fn applyDetectedScheme(self: *OverlayState, scheme: tokens.ColorScheme) void {
+        self.detected_scheme = scheme;
+        if (self.configured_theme == .auto and self.theme_dialog == null) {
+            tokens.setActiveThemeId(.auto, scheme);
+        }
+    }
+
+    fn colorScheme(ctx: ?*anyopaque, scheme: vaxis.Color.Scheme) void {
+        const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        self.applyDetectedScheme(switch (scheme) {
+            .dark => .dark,
+            .light => .light,
+        });
+    }
+
+    fn colorReport(ctx: ?*anyopaque, report: vaxis.Color.Report) void {
+        const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        switch (report.kind) {
+            .bg => self.applyDetectedScheme(tokens.detectFromOsc11Rgb(
+                report.value[0],
+                report.value[1],
+                report.value[2],
+            )),
+            else => {},
+        }
+    }
+
+    /// Draw the built-in Theme modal; returns true when this state handled it.
+    pub fn drawThemeDialog(
+        self: *OverlayState,
+        host: *DialogHost,
+        win: vaxis.Window,
+        kind: focus.DialogKind,
+    ) bool {
+        if (kind != .theme) return false;
+        self.ensureThemeDialog(host);
+        if (self.theme_dialog) |*dialog| {
+            dialog.drawIntoWindow(win) catch {};
+            return true;
+        }
+        return false;
+    }
 
     /// Build the `Router` overlay sink backed by this state.
     pub fn sink(self: *OverlayState) router_mod.OverlaySink {
@@ -461,6 +532,7 @@ pub const OverlayState = struct {
         const host = self.dialog_host orelse return;
         if (host.router.currentFocus() != .dialog) return;
         const dlg = host.router.focus.dialog orelse return;
+        if (dlg.kind == .theme) return;
         const get_layer = provider.vtable.layer orelse return;
         const desired = get_layer(provider.ctx, dlg.kind);
         if (desired == dlg.layer) return;
@@ -480,22 +552,34 @@ pub const OverlayState = struct {
 
     fn dialogKey(ctx: ?*anyopaque, key: vaxis.Key) void {
         const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
-        const provider = self.provider orelse return;
         const host = self.dialog_host orelse return;
-        const caller = provider.vtable.key orelse return;
         if (host.router.currentFocus() != .dialog) return;
         const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        if (kind == .theme) {
+            self.ensureThemeDialog(host);
+            if (self.theme_dialog) |*dialog| {
+                dialog.handleVaxisKey(key, .host_user_key) catch {};
+                if (dialog.close_requested) {
+                    if (dialog.committed) self.configured_theme = dialog.selectedId();
+                    host.router.closeDialog() catch {};
+                }
+            }
+            return;
+        }
+        const provider = self.provider orelse return;
+        const caller = provider.vtable.key orelse return;
         caller(provider.ctx, host, kind, key);
         self.syncDialogLayer();
     }
 
     fn dialogPaste(ctx: ?*anyopaque, text: []const u8) void {
         const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
-        const provider = self.provider orelse return;
         const host = self.dialog_host orelse return;
-        const caller = provider.vtable.paste orelse return;
         if (host.router.currentFocus() != .dialog) return;
         const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        if (kind == .theme) return;
+        const provider = self.provider orelse return;
+        const caller = provider.vtable.paste orelse return;
         caller(provider.ctx, host, kind, text);
     }
 
@@ -527,6 +611,10 @@ pub const OverlayState = struct {
                         self.worker.clearUnread();
                         self.osc2_ctl.enterApprovalsDialog() catch {};
                     }
+                    if (kind == .theme) {
+                        if (self.dialog_host) |host| self.ensureThemeDialog(host);
+                        return;
+                    }
                     if (self.provider) |provider| {
                         if (self.dialog_host) |host| {
                             if (provider.vtable.open) |open_fn| open_fn(provider.ctx, host, kind);
@@ -539,6 +627,18 @@ pub const OverlayState = struct {
                     if (kind == .approvals) {
                         self.worker.setDialogOpen(false);
                         self.osc2_ctl.leaveApprovalsDialog();
+                    }
+                    if (kind == .theme) {
+                        if (self.theme_dialog) |*dialog| {
+                            if (dialog.committed) {
+                                self.configured_theme = dialog.selectedId();
+                            } else {
+                                dialog.cancel();
+                            }
+                            dialog.deinit();
+                            self.theme_dialog = null;
+                        }
+                        return;
                     }
                     if (self.provider) |provider| {
                         if (provider.vtable.close) |close_fn| close_fn(provider.ctx, kind);
@@ -589,6 +689,8 @@ pub const OverlayState = struct {
         .overlayMouse = overlayMouse,
         .notice = notice,
         .hostHitTest = hostHitTest,
+        .colorScheme = colorScheme,
+        .colorReport = colorReport,
     };
 };
 
@@ -697,8 +799,9 @@ fn drawDialogPlaceholder(root_win: vaxis.Window, layout: menu.ChromeLayout, focu
         .width = box.width,
         .height = box.height,
     });
+    const theme = tokens.activeTheme();
     const border_color = layout.dialog_border.toVaxis();
-    const bg = tokens.dialog_bg_color.toVaxis();
+    const bg = theme.surface_panel.toVaxis();
     var row: u16 = 0;
     while (row < child.height) : (row += 1) {
         var col: u16 = 0;
@@ -708,7 +811,7 @@ fn drawDialogPlaceholder(root_win: vaxis.Window, layout: menu.ChromeLayout, focu
             child.writeCell(col, row, .{
                 .char = .{ .grapheme = glyph, .width = 1 },
                 .style = .{
-                    .fg = if (is_border) border_color else tokens.text_primary.toVaxis(),
+                    .fg = if (is_border) border_color else theme.text_primary.toVaxis(),
                     .bg = bg,
                 },
             });
@@ -719,7 +822,7 @@ fn drawDialogPlaceholder(root_win: vaxis.Window, layout: menu.ChromeLayout, focu
     while (col < child.width - 1 and col - 2 < title.len) : (col += 1) {
         child.writeCell(col, 1, .{
             .char = .{ .grapheme = staticAscii(title[col - 2]), .width = 1 },
-            .style = .{ .fg = tokens.text_primary.toVaxis(), .bg = bg, .bold = true },
+            .style = .{ .fg = theme.text_primary.toVaxis(), .bg = bg, .bold = true },
         });
     }
 }
@@ -923,6 +1026,9 @@ fn runSessionLoop(
     var fallback_env_map = std.process.Environ.Map.init(allocator);
     defer fallback_env_map.deinit();
     const env_map_ptr = request.env_map orelse &fallback_env_map;
+    const configured_theme = tokens.ThemeId.parse(request.host_config.theme) orelse .auto;
+    const initial_scheme = tokens.detectFromColorFgBg(env_map_ptr.get("COLORFGBG") orelse "");
+    tokens.setActiveThemeId(configured_theme, initial_scheme);
     var vx = vaxis.Vaxis.init(request.io, allocator, env_map_ptr, .{}) catch return .{ .exit_code = 1 };
     vx.state.alt_screen = true;
     var vx_scratch = std.Io.Writer.Allocating.init(allocator);
@@ -938,6 +1044,18 @@ fn runSessionLoop(
         .x_pixel = 0,
         .y_pixel = 0,
     }) catch return .{ .exit_code = 1 };
+    // Subscribe to Mode 2031 color-scheme updates and ask OSC 11 for the
+    // terminal background as the initial auto light/dark fallback.
+    {
+        var query_buf: [128]u8 = undefined;
+        var query_file = std.Io.File{
+            .handle = request.streams.stdout_fd,
+            .flags = .{ .nonblocking = false },
+        };
+        var query_writer = query_file.writerStreaming(request.io, &query_buf);
+        vx.subscribeToColorSchemeUpdates(&query_writer.interface) catch {};
+        vx.queryColor(&query_writer.interface, .bg) catch {};
+    }
     if (vp.layout.paused) {
         drawPausedNotice(vx.window());
     } else if (!mgr.agentHasOutput()) {
@@ -970,7 +1088,10 @@ fn runSessionLoop(
         .worker = worker,
         .osc2_ctl = &osc2_ctl,
         .provider = dialog_provider,
+        .configured_theme = configured_theme,
+        .detected_scheme = initial_scheme,
     };
+    defer overlay_state.deinit();
     var agent_exit_tail_captured = false;
     var session_terminal = SessionTerminal{
         .allocator = allocator,
@@ -1026,6 +1147,8 @@ fn runSessionLoop(
         .templates_dir = request.host_config.templates_dir,
         .async_jobs = true,
         .now_ms = monotonicNowMs(request.io),
+        .io = request.io,
+        .config_path = request.host_config.config_path,
     };
     overlay_state.dialog_host = &dialog_host;
     // Guarantee any in-flight dialog worker threads join cleanly before
@@ -1241,17 +1364,19 @@ fn runSessionLoop(
         if (mode == .dialog) {
             const layout = router.chromeLayout(root_win.width, root_win.height);
             var drew = false;
-            if (dialog_provider) |provider| {
-                if (provider.vtable.draw) |draw_fn| {
-                    if (layout.dialog_box) |box| {
-                        if (box.width >= 2 and box.height >= 2) {
-                            const child = root_win.child(.{
-                                .x_off = @intCast(box.x),
-                                .y_off = @intCast(box.y),
-                                .width = box.width,
-                                .height = box.height,
-                            });
-                            const kind = if (router.focus.dialog) |dlg| dlg.kind else .approvals;
+            if (layout.dialog_box) |box| {
+                if (box.width >= 2 and box.height >= 2) {
+                    const child = root_win.child(.{
+                        .x_off = @intCast(box.x),
+                        .y_off = @intCast(box.y),
+                        .width = box.width,
+                        .height = box.height,
+                    });
+                    const kind = if (router.focus.dialog) |dlg| dlg.kind else .approvals;
+                    if (kind == .theme) {
+                        drew = overlay_state.drawThemeDialog(&dialog_host, child, kind);
+                    } else if (dialog_provider) |provider| {
+                        if (provider.vtable.draw) |draw_fn| {
                             drew = draw_fn(provider.ctx, &dialog_host, child, kind);
                         }
                     }
@@ -2634,4 +2759,195 @@ test "TUI-NTF-001.I2 session drainLiveEvents gates toast creation on startup com
         try expectEqual(@as(?u32, 2), dup_count);
         try expect(other_seen);
     }
+}
+
+test "TUI-THM-001.I2 S1 E1 auto scheme follows Mode 2031 and OSC 11 live reports" {
+    // @test(TUI-THM-001.I2#bdf1a17a)
+    // @test(TUI-THM-001.S1#b90d5c25)
+    // @test(TUI-THM-001.E1#9fe77cd1)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+    tokens.setActiveThemeId(.auto, .dark);
+
+    var osc_writer = RecordingOscWriter{};
+    var osc = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "my-box",
+        .writer = osc_writer.port(),
+    });
+    defer osc.deinit();
+    var overlay = OverlayState{
+        .worker = undefined,
+        .osc2_ctl = &osc,
+        .configured_theme = .auto,
+        .detected_scheme = .dark,
+    };
+    defer overlay.deinit();
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &ProviderTestPort.vtable },
+        .overlay = overlay.sink(),
+    });
+    defer router.deinit();
+
+    // Mode 2031 / CSI ?997n light -> built-in light palette immediately.
+    const light_summary = try router.feedHostBytes("\x1b[?997;2n");
+    try expectEqual(@as(usize, 1), light_summary.events_handled);
+    try expectEqual(tokens.ColorScheme.light, overlay.detected_scheme);
+    try expectEqual(tokens.light_theme, tokens.activeTheme());
+    try expectEqual(tokens.light_theme, tokens.resolveTheme(.auto, overlay.detected_scheme));
+    try expect(tokens.light_theme.surface_bar.eql(tokens.light_theme.surface_panel) == false);
+
+    // Live switch back to dark.
+    _ = try router.feedHostBytes("\x1b[?997;1n");
+    try expectEqual(tokens.dark_theme, tokens.activeTheme());
+
+    // OSC 11 background query response: white -> light, black -> dark.
+    _ = try router.feedHostBytes("\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+    try expectEqual(tokens.ColorScheme.light, overlay.detected_scheme);
+    try expectEqual(tokens.light_theme, tokens.activeTheme());
+    _ = try router.feedHostBytes("\x1b]11;rgb:0000/0000/0000\x07");
+    try expectEqual(tokens.ColorScheme.dark, overlay.detected_scheme);
+    try expectEqual(tokens.dark_theme, tokens.activeTheme());
+
+    // A configured concrete theme ignores live auto updates.
+    overlay.configured_theme = .dark;
+    tokens.setActiveTheme(tokens.dark_theme);
+    _ = try router.feedHostBytes("\x1b[?997;2n");
+    try expectEqual(tokens.ColorScheme.light, overlay.detected_scheme);
+    try expectEqual(tokens.dark_theme, tokens.activeTheme());
+
+    // Absent/malformed COLORFGBG falls back deterministically to dark.
+    try expectEqual(tokens.ColorScheme.dark, tokens.detectFromColorFgBg(""));
+    try expectEqual(tokens.ColorScheme.dark, tokens.detectFromColorFgBg("not-valid"));
+}
+
+test "TUI-THM-001.I5 S2 S3 Alt+H t live-previews, Enter persists, Esc reverts with zero writes" {
+    // @test(TUI-THM-001.I5#b87b9d7a)
+    // @test(TUI-THM-001.S2#fabff756)
+    // @test(TUI-THM-001.S3#c3fdfdf1)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "perithek");
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "perithek/config.json",
+        .data = "{\"bell_alert\":true,\"theme\":\"dark\"}",
+    });
+
+    tokens.setActiveThemeId(.dark, .dark);
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var osc_writer = RecordingOscWriter{};
+    var osc = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "my-box",
+        .writer = osc_writer.port(),
+    });
+    defer osc.deinit();
+    var overlay = OverlayState{
+        .worker = &dummy_worker,
+        .osc2_ctl = &osc,
+        .configured_theme = .dark,
+        .detected_scheme = .dark,
+    };
+    defer overlay.deinit();
+    const VmPort = struct {
+        fn hasVm(_: ?*anyopaque) bool {
+            return true;
+        }
+        const vtable = router_mod.TerminalPort.VTable{
+            .writeInput = ProviderTestPort.writeInput,
+            .writePaste = ProviderTestPort.writePaste,
+            .mouse = ProviderTestPort.mouse,
+            .scrollShortcut = ProviderTestPort.scrollShortcut,
+            .toggleGuest = ProviderTestPort.toggleGuest,
+            .syncFocus = ProviderTestPort.syncFocus,
+            .pollLifecycle = ProviderTestPort.pollLifecycle,
+            .hasVm = hasVm,
+            .hasAgent = ProviderTestPort.hasAgent,
+        };
+    };
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &VmPort.vtable },
+        .overlay = overlay.sink(),
+    });
+    defer router.deinit();
+    var bar = status_bar.StatusBarState{};
+    var host = DialogHost{
+        .allocator = allocator,
+        .backend = undefined,
+        .worker = &dummy_worker,
+        .sandbox_name = "my-box",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .io = std.testing.io,
+        .config_path = path,
+    };
+    overlay.dialog_host = &host;
+
+    // Alt+H then t opens the Theme modal.
+    _ = try router.handleKey(.{ .codepoint = 'h', .mods = .{ .alt = true } });
+    try expect(router.currentFocus() == .menu);
+    _ = try router.handleKey(.{ .codepoint = 't' });
+    try expect(router.currentFocus() == .dialog);
+    try expectEqual(focus.DialogKind.theme, router.focus.dialog.?.kind);
+    try expect(overlay.theme_dialog != null);
+    try expectEqual(tokens.ThemeId.dark, overlay.theme_dialog.?.selectedId());
+
+    // j/k live-preview across panels; Enter selects catppuccin-latte and persists atomically.
+    _ = try router.handleKey(.{ .codepoint = 'j' });
+    try expectEqual(tokens.light_theme, tokens.activeTheme());
+    {
+        var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 72, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(allocator);
+        const win = vaxis.Window{
+            .x_off = 0,
+            .y_off = 0,
+            .parent_x_off = 0,
+            .parent_y_off = 0,
+            .width = screen.width,
+            .height = screen.height,
+            .screen = &screen,
+        };
+        try expect(overlay.drawThemeDialog(&host, win, .theme));
+    }
+    _ = try router.handleKey(.{ .codepoint = 'j' });
+    _ = try router.handleKey(.{ .codepoint = 'j' });
+    try expectEqual(tokens.ThemeId.catppuccin_latte, overlay.theme_dialog.?.selectedId());
+    try expectEqual(tokens.catppuccin_latte_theme, tokens.activeTheme());
+    _ = try router.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try expect(router.currentFocus() == .agent);
+    try expect(overlay.theme_dialog == null);
+    try expectEqual(tokens.ThemeId.catppuccin_latte, overlay.configured_theme);
+    try expectEqual(tokens.catppuccin_latte_theme, tokens.activeTheme());
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+    defer allocator.free(saved);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, saved, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("catppuccin-latte", parsed.value.object.get("theme").?.string);
+    try expect(parsed.value.object.get("bell_alert").?.bool);
+
+    // Open from VM, preview another theme, Esc reverts and returns focus to VM.
+    _ = try router.handleKey(.{ .codepoint = 'g', .mods = .{ .alt = true } });
+    try expect(router.currentFocus() == .vm);
+    _ = try router.handleKey(.{ .codepoint = 'h', .mods = .{ .alt = true } });
+    _ = try router.handleKey(.{ .codepoint = 't' });
+    try expect(router.currentFocus() == .dialog);
+    _ = try router.handleKey(.{ .codepoint = 'j' });
+    try expectEqual(tokens.tokyo_night_theme, tokens.activeTheme());
+    _ = try router.handleKey(.{ .codepoint = vaxis.Key.escape });
+    try expect(router.currentFocus() == .vm);
+    try expect(overlay.theme_dialog == null);
+    try expectEqual(tokens.catppuccin_latte_theme, tokens.activeTheme());
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+    defer allocator.free(unchanged);
+    try std.testing.expectEqualStrings(saved, unchanged);
 }

@@ -4,6 +4,9 @@ pub const shortcut = @import("shortcut.zig");
 pub const config = @import("config.zig");
 pub const HostConfig = config.HostConfig;
 pub const Config = config.Config;
+pub const saveTheme = config.saveTheme;
+pub const isValidThemeName = config.isValidThemeName;
+pub const builtin_theme_names = config.builtin_theme_names;
 
 /// Config domain module (CFG-HST-001).
 pub const domain_name = "config";

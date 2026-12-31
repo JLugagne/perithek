@@ -2,6 +2,7 @@ const std = @import("std");
 const ghostty = @import("ghostty-vt");
 const vaxis = @import("vaxis");
 const security = @import("security");
+const config = @import("config");
 const vt = @import("vt.zig");
 const splash = @import("splash.zig");
 
@@ -101,12 +102,23 @@ pub fn translateVmMouse(host_cols: u16, host_rows: u16, event: vt.MouseEvent) ?v
     return translated;
 }
 
-const vm_border_color = vaxis.Color{ .rgb = .{ 0xc0, 0x84, 0xfc } };
-const vm_panel_bg = vaxis.Color{ .rgb = .{ 0x0f, 0x13, 0x1f } };
-const vm_hint_color = vaxis.Color{ .rgb = .{ 0x88, 0x92, 0xb0 } };
-const vm_border_style = vaxis.Style{ .fg = vm_border_color, .bg = vm_panel_bg };
-const vm_header_style = vaxis.Style{ .fg = vm_border_color, .bg = vm_panel_bg, .bold = true };
-const vm_hint_style = vaxis.Style{ .fg = vm_hint_color, .bg = vm_panel_bg };
+const VmFrameStyles = struct {
+    border: vaxis.Style,
+    header: vaxis.Style,
+    hint: vaxis.Style,
+};
+
+fn currentVmStyles() VmFrameStyles {
+    const palette = config.config.activePalette();
+    const border_color = vaxis.Color{ .rgb = palette.border_vm };
+    const panel_bg = vaxis.Color{ .rgb = palette.surface_base };
+    const hint_color = vaxis.Color{ .rgb = palette.text_secondary };
+    return .{
+        .border = .{ .fg = border_color, .bg = panel_bg },
+        .header = .{ .fg = border_color, .bg = panel_bg, .bold = true },
+        .hint = .{ .fg = hint_color, .bg = panel_bg },
+    };
+}
 
 fn displayWidth(text: []const u8) u16 {
     var total: usize = 0;
@@ -373,6 +385,7 @@ pub const Viewport = struct {
         guest_shortcut_label: []const u8,
     ) Error!void {
         if (rect.outer_w < 2 or rect.outer_h < 2) return;
+        const styles = currentVmStyles();
         const x0 = rect.outer_x;
         const y0 = rect.outer_y;
         const x1 = x0 + rect.outer_w - 1;
@@ -382,28 +395,28 @@ pub const Viewport = struct {
         while (x < x1) : (x += 1) {
             win.writeCell(x, y0, .{
                 .char = .{ .grapheme = "\u{2500}", .width = 1 },
-                .style = vm_border_style,
+                .style = styles.border,
             });
             win.writeCell(x, y1, .{
                 .char = .{ .grapheme = "\u{2500}", .width = 1 },
-                .style = vm_border_style,
+                .style = styles.border,
             });
         }
         var y: u16 = y0 + 1;
         while (y < y1) : (y += 1) {
             win.writeCell(x0, y, .{
                 .char = .{ .grapheme = "\u{2502}", .width = 1 },
-                .style = vm_border_style,
+                .style = styles.border,
             });
             win.writeCell(x1, y, .{
                 .char = .{ .grapheme = "\u{2502}", .width = 1 },
-                .style = vm_border_style,
+                .style = styles.border,
             });
         }
-        win.writeCell(x0, y0, .{ .char = .{ .grapheme = "\u{256D}", .width = 1 }, .style = vm_border_style });
-        win.writeCell(x1, y0, .{ .char = .{ .grapheme = "\u{256E}", .width = 1 }, .style = vm_border_style });
-        win.writeCell(x0, y1, .{ .char = .{ .grapheme = "\u{2570}", .width = 1 }, .style = vm_border_style });
-        win.writeCell(x1, y1, .{ .char = .{ .grapheme = "\u{256F}", .width = 1 }, .style = vm_border_style });
+        win.writeCell(x0, y0, .{ .char = .{ .grapheme = "\u{256D}", .width = 1 }, .style = styles.border });
+        win.writeCell(x1, y0, .{ .char = .{ .grapheme = "\u{256E}", .width = 1 }, .style = styles.border });
+        win.writeCell(x0, y1, .{ .char = .{ .grapheme = "\u{2570}", .width = 1 }, .style = styles.border });
+        win.writeCell(x1, y1, .{ .char = .{ .grapheme = "\u{256F}", .width = 1 }, .style = styles.border });
 
         if (rect.outer_w < 6) return;
         const clean_sandbox = security.display.sanitizeUiText(self.allocator, sandbox_name) catch return error.OutOfMemory;
@@ -421,7 +434,7 @@ pub const Viewport = struct {
         const content_width = content_end - content_start;
         const hint_w = @min(displayWidth(hint), content_width);
         if (hint_w > 0) {
-            _ = try writeClippedText(win, arena_alloc, content_end - hint_w, y0, hint, hint_w, vm_hint_style);
+            _ = try writeClippedText(win, arena_alloc, content_end - hint_w, y0, hint, hint_w, styles.hint);
         }
         const header_max: u16 = if (hint_w == 0)
             content_width
@@ -430,7 +443,7 @@ pub const Viewport = struct {
         else
             0;
         if (header_max > 0) {
-            _ = try writeClippedText(win, arena_alloc, content_start, y0, header, header_max, vm_header_style);
+            _ = try writeClippedText(win, arena_alloc, content_start, y0, header, header_max, styles.header);
         }
     }
 
@@ -1203,6 +1216,33 @@ test "TRM-RND-001.I1 floating VM falls back to full viewport when too small" {
             try std.testing.expect(!std.mem.eql(u8, c.char.grapheme, "\u{256D}"));
         }
     }
+}
+
+test "TRM-RND-001.TUI-THM-001 floating VM frame follows active palette border and base surface" {
+    const allocator = std.testing.allocator;
+    const previous = config.config.activePalette();
+    defer config.config.setActivePalette(previous);
+    var palette = previous;
+    palette.border_vm = .{ 0x7c, 0x3a, 0xed };
+    palette.surface_base = .{ 0xee, 0xf2, 0xf6 };
+    palette.text_secondary = .{ 0x47, 0x55, 0x69 };
+    config.config.setActivePalette(palette);
+
+    var vp = try Viewport.init(allocator, 120, 40);
+    defer vp.deinit();
+    const win = vp.window().?;
+    var agent = try vt.VtState.init(allocator, 120, 39);
+    defer agent.deinit();
+    try agent.feed("\x1b[2J\x1b[HA");
+    var vm = try vt.VtState.init(allocator, 98, 31);
+    defer vm.deinit();
+    try vm.feed("\x1b[2J\x1b[HVM");
+    try vp.drawFloatingVmFrame(win, agent, vm, "sandbox", "Alt+G");
+
+    const rect = floatingVmRect(120, 40);
+    const corner = vp.screen.?.readCell(rect.outer_x, rect.outer_y).?;
+    try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 0x7c, 0x3a, 0xed } }, corner.style.fg);
+    try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 0xee, 0xf2, 0xf6 } }, corner.style.bg);
 }
 
 test "TRM-RND-001.I1 floating VM rendering OOM paths free memory" {

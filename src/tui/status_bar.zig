@@ -13,6 +13,61 @@ pub const Error = error{OutOfMemory};
 /// Minimum terminal width for the full standard status bar layout.
 pub const min_standard_width: u16 = 80;
 
+/// VM telemetry sample rendered as optional `CPU N% · MEM used/total` (`TUI-BAR-001.I6`).
+pub const VmStats = struct {
+    cpu_percent: f32 = 0,
+    mem_used_bytes: u64 = 0,
+    mem_total_bytes: u64 = 0,
+
+    /// Format `CPU <N>% · MEM <used>/<total>` into `buf`.
+    pub fn format(self: VmStats, buf: []u8) []const u8 {
+        const cpu_clamped = std.math.clamp(self.cpu_percent, 0, 9999);
+        const cpu_i: u32 = @intFromFloat(@round(cpu_clamped));
+        const gib: u64 = 1024 * 1024 * 1024;
+        const mib: u64 = 1024 * 1024;
+        if (self.mem_total_bytes >= gib) {
+            const used_t = tenths(self.mem_used_bytes, gib);
+            const total_t = tenths(self.mem_total_bytes, gib);
+            return std.fmt.bufPrint(
+                buf,
+                "CPU {d}% \u{00B7} MEM {d}.{d}/{d}.{d}G",
+                .{ cpu_i, used_t / 10, used_t % 10, total_t / 10, total_t % 10 },
+            ) catch "";
+        }
+        const used_t = tenths(self.mem_used_bytes, mib);
+        const total_t = tenths(self.mem_total_bytes, mib);
+        return std.fmt.bufPrint(
+            buf,
+            "CPU {d}% \u{00B7} MEM {d}.{d}/{d}.{d}M",
+            .{ cpu_i, used_t / 10, used_t % 10, total_t / 10, total_t % 10 },
+        ) catch "";
+    }
+
+    fn tenths(bytes: u64, unit: u64) u64 {
+        const scaled = (@as(u128, bytes) * 10 + unit / 2) / unit;
+        return @intCast(@min(scaled, std.math.maxInt(u64)));
+    }
+
+    /// Maximum of CPU and memory utilization percentages.
+    pub fn peakPercent(self: VmStats) f64 {
+        var peak: f64 = @max(0, @as(f64, self.cpu_percent));
+        if (self.mem_total_bytes > 0) {
+            const mem_pct = @as(f64, @floatFromInt(self.mem_used_bytes)) * 100.0 /
+                @as(f64, @floatFromInt(self.mem_total_bytes));
+            peak = @max(peak, mem_pct);
+        }
+        return peak;
+    }
+
+    /// Warning at >= 80%, danger at >= 95%, otherwise secondary text.
+    pub fn severityColor(self: VmStats, theme: tokens.Theme) Rgb {
+        const peak = self.peakPercent();
+        if (peak >= 95.0) return theme.danger;
+        if (peak >= 80.0) return theme.warning;
+        return theme.text_secondary;
+    }
+};
+
 /// Live status bar data rendered into the bottom host row (`TUI-BAR-001`).
 pub const StatusBarState = struct {
     focus: focus.Focus = .agent,
@@ -24,6 +79,7 @@ pub const StatusBarState = struct {
     unread_count: u32 = 0,
     host_shortcut: config.shortcut.Chord = config.config.default_host_shortcut,
     guest_shortcut: config.shortcut.Chord = config.config.default_guest_shortcut,
+    vm_stats: ?VmStats = null,
 };
 
 /// One rendered status bar cell holding a UTF-8 grapheme slice owned by the row/renderer arena.
@@ -128,7 +184,8 @@ pub const StatusBarRenderer = struct {
         _ = self.arena.reset(.retain_capacity);
         const allocator = self.arena.allocator();
         const cells = allocator.alloc(Cell, win.width) catch return error.OutOfMemory;
-        for (cells) |*cell| cell.* = .{};
+        const theme = tokens.activeTheme();
+        for (cells) |*cell| cell.* = .{ .fg = theme.text_primary, .bg = theme.surface_bar };
         try fillRow(allocator, allocator, cells, state, &self.hitboxes);
         const x_shift: u16 = @intCast(@max(@as(i32, win.x_off), 0));
         if (x_shift != 0) {
@@ -195,11 +252,12 @@ fn badgeLabel(mode: focus.Focus) []const u8 {
 }
 
 fn badgeStyle(mode: focus.Focus) BadgeStyle {
+    const theme = tokens.activeTheme();
     return switch (mode) {
-        .agent => .{ .fg = tokens.agent_badge_fg, .bg = tokens.agent_badge_bg },
-        .vm => .{ .fg = tokens.vm_badge_fg, .bg = tokens.vm_badge_bg },
-        .menu => .{ .fg = tokens.menu_badge_fg, .bg = tokens.menu_badge_bg },
-        .dialog => .{ .fg = tokens.dialog_badge_fg, .bg = tokens.dialog_badge_bg },
+        .agent => .{ .fg = theme.agent_badge_fg, .bg = theme.agent_badge_bg },
+        .vm => .{ .fg = theme.vm_badge_fg, .bg = theme.vm_badge_bg },
+        .menu => .{ .fg = theme.menu_badge_fg, .bg = theme.menu_badge_bg },
+        .dialog => .{ .fg = theme.dialog_badge_fg, .bg = theme.dialog_badge_bg },
     };
 }
 
@@ -323,11 +381,12 @@ fn segsWidth(segs: []const Seg) usize {
 }
 
 fn drawSegsAt(cells: []Cell, arena: std.mem.Allocator, start: usize, segs: []const Seg) Error!void {
+    const theme = tokens.activeTheme();
     var col = start;
     for (segs, 0..) |seg, idx| {
         if (idx > 0) {
             if (col >= cells.len) break;
-            _ = try drawText(cells, arena, &col, separator, tokens.text_secondary, tokens.bar_bg, false, cells.len - col);
+            _ = try drawText(cells, arena, &col, separator, theme.text_secondary, theme.surface_bar, false, cells.len - col);
         }
         if (col >= cells.len) break;
         _ = try drawText(cells, arena, &col, seg.text, seg.fg, seg.bg, seg.bold, cells.len - col);
@@ -335,11 +394,12 @@ fn drawSegsAt(cells: []Cell, arena: std.mem.Allocator, start: usize, segs: []con
 }
 
 fn drawSegsClipped(cells: []Cell, arena: std.mem.Allocator, start: usize, segs: []const Seg) Error!void {
+    const theme = tokens.activeTheme();
     var col = start;
     for (segs, 0..) |seg, idx| {
         if (col >= cells.len) break;
         if (idx > 0) {
-            _ = try drawText(cells, arena, &col, separator, tokens.text_secondary, tokens.bar_bg, false, cells.len - col);
+            _ = try drawText(cells, arena, &col, separator, theme.text_secondary, theme.surface_bar, false, cells.len - col);
         }
         if (col >= cells.len) break;
         _ = try drawText(cells, arena, &col, seg.text, seg.fg, seg.bg, seg.bold, cells.len - col);
@@ -386,6 +446,11 @@ fn recordSegSpans(
     }
 }
 
+const VmView = struct {
+    text: []const u8,
+    color: Rgb,
+};
+
 fn renderStandard(
     cells: []Cell,
     arena: std.mem.Allocator,
@@ -396,39 +461,96 @@ fn renderStandard(
     apr: []const u8,
     unread: []const u8,
     hints: []const u8,
+    vm_view: ?VmView,
     hitboxes: ?*Hitboxes,
 ) Error!void {
+    const theme = tokens.activeTheme();
+    const base_bg = theme.surface_bar;
     try drawBadge(cells, arena, state.focus);
 
     const unread_seg = Seg{
         .text = unread,
-        .fg = if (state.unread_count == 0) tokens.success_color else tokens.danger_color,
+        .fg = if (state.unread_count == 0) theme.success else theme.danger,
+        .bg = base_bg,
         .bold = true,
     };
     const apr_seg = Seg{
         .text = apr,
-        .fg = if (state.open_approvals == 0) tokens.success_color else tokens.warning_color,
+        .fg = if (state.open_approvals == 0) theme.success else theme.warning,
+        .bg = base_bg,
         .bold = true,
     };
-    const offline_seg = Seg{ .text = "OFFLINE", .fg = tokens.danger_color, .bg = tokens.danger_bg, .bold = true };
-    const hints_seg = Seg{ .text = hints, .fg = tokens.text_secondary };
+    const offline_seg = Seg{ .text = "OFFLINE", .fg = theme.danger, .bg = theme.danger_bg, .bold = true };
+    const hints_seg = Seg{ .text = hints, .fg = theme.text_secondary, .bg = base_bg };
+    const stats_seg: ?Seg = if (vm_view) |vm| .{
+        .text = vm.text,
+        .fg = vm.color,
+        .bg = base_bg,
+    } else null;
+    const width = cells.len;
 
-    var right: [4]Seg = undefined;
+    var right_buf: [5]Seg = undefined;
     var rc: usize = 0;
-    if (state.offline) {
-        right[rc] = offline_seg;
+    var apr_idx: usize = 0;
+    var unread_idx: usize = 0;
+
+    if (stats_seg) |stat| {
+        // Drop hints before VM metrics; keep metrics only when sandbox/counters still fit.
+        const min_left: usize = 22;
+        var probe: [4]Seg = undefined;
+        var pc: usize = 0;
+        if (state.offline) {
+            probe[pc] = offline_seg;
+            pc += 1;
+        }
+        probe[pc] = stat;
+        pc += 1;
+        probe[pc] = apr_seg;
+        pc += 1;
+        probe[pc] = unread_seg;
+        pc += 1;
+        const include_stats = !state.offline and width >= min_standard_width and
+            segsWidth(probe[0..pc]) + min_left <= width;
+
+        if (state.offline) {
+            right_buf[rc] = offline_seg;
+            rc += 1;
+        }
+        if (include_stats) {
+            right_buf[rc] = stat;
+            rc += 1;
+        }
+        apr_idx = rc;
+        right_buf[rc] = apr_seg;
+        rc += 1;
+        unread_idx = rc;
+        right_buf[rc] = unread_seg;
+        rc += 1;
+
+        const with_hints = rc + 1;
+        right_buf[rc] = hints_seg;
+        if (width >= min_standard_width and
+            segsWidth(right_buf[0..with_hints]) + min_left <= width)
+        {
+            rc = with_hints;
+        }
+    } else {
+        if (state.offline) {
+            right_buf[rc] = offline_seg;
+            rc += 1;
+        }
+        apr_idx = rc;
+        right_buf[rc] = apr_seg;
+        rc += 1;
+        unread_idx = rc;
+        right_buf[rc] = unread_seg;
+        rc += 1;
+        right_buf[rc] = hints_seg;
         rc += 1;
     }
-    right[rc] = apr_seg;
-    rc += 1;
-    right[rc] = unread_seg;
-    rc += 1;
-    right[rc] = hints_seg;
-    rc += 1;
-    const right_segs = right[0..rc];
+    const right_segs = right_buf[0..rc];
     const right_width = segsWidth(right_segs);
 
-    const width = cells.len;
     if (width > 10 and right_width < width and width - right_width > 10) {
         const right_start = width - right_width;
         const avail = right_start - 10;
@@ -443,28 +565,24 @@ fn renderStandard(
         var col: usize = 10;
         if (budget >= tail_full + 1) {
             const sandbox_budget = budget - tail_full;
-            try drawTextTruncated(cells, arena, &col, sbx, tokens.text_primary, tokens.bar_bg, true, sandbox_budget);
-            _ = try drawText(cells, arena, &col, separator, tokens.text_secondary, tokens.bar_bg, false, sep_w);
-            _ = try drawText(cells, arena, &col, agent, tokens.text_primary, tokens.bar_bg, false, agent_w);
+            try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, sandbox_budget);
+            _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
+            _ = try drawText(cells, arena, &col, agent, theme.text_primary, base_bg, false, agent_w);
             if (tpl) |t| {
-                _ = try drawText(cells, arena, &col, separator, tokens.text_secondary, tokens.bar_bg, false, sep_w);
-                _ = try drawText(cells, arena, &col, t, tokens.text_secondary, tokens.bar_bg, false, tpl_w);
+                _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
+                _ = try drawText(cells, arena, &col, t, theme.text_secondary, base_bg, false, tpl_w);
             }
         } else if (budget >= tail_no_tpl + 1) {
             const sandbox_budget = budget - tail_no_tpl;
-            try drawTextTruncated(cells, arena, &col, sbx, tokens.text_primary, tokens.bar_bg, true, sandbox_budget);
-            _ = try drawText(cells, arena, &col, separator, tokens.text_secondary, tokens.bar_bg, false, sep_w);
-            _ = try drawText(cells, arena, &col, agent, tokens.text_primary, tokens.bar_bg, false, agent_w);
+            try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, sandbox_budget);
+            _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
+            _ = try drawText(cells, arena, &col, agent, theme.text_primary, base_bg, false, agent_w);
         } else if (budget > 0) {
-            try drawTextTruncated(cells, arena, &col, sbx, tokens.text_primary, tokens.bar_bg, true, budget);
+            try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, budget);
         }
-        const apr_idx: usize = if (state.offline) 1 else 0;
-        const unread_idx: usize = apr_idx + 1;
         recordSegSpans(right_segs, right_start, width, apr_idx, unread_idx, hitboxes);
         try drawSegsAt(cells, arena, right_start, right_segs);
     } else if (width > 10) {
-        const apr_idx: usize = if (state.offline) 1 else 0;
-        const unread_idx: usize = apr_idx + 1;
         recordSegSpans(right_segs, 10, width, apr_idx, unread_idx, hitboxes);
         try drawSegsClipped(cells, arena, 10, right_segs);
     }
@@ -479,16 +597,20 @@ fn renderNarrow(
     unread_short: []const u8,
     hitboxes: ?*Hitboxes,
 ) Error!void {
+    const theme = tokens.activeTheme();
+    const base_bg = theme.surface_bar;
     try drawBadge(cells, arena, state.focus);
-    const offline_seg = Seg{ .text = "OFFLINE", .fg = tokens.danger_color, .bg = tokens.danger_bg, .bold = true };
+    const offline_seg = Seg{ .text = "OFFLINE", .fg = theme.danger, .bg = theme.danger_bg, .bold = true };
     const apr_seg = Seg{
         .text = apr,
-        .fg = if (state.open_approvals == 0) tokens.success_color else tokens.warning_color,
+        .fg = if (state.open_approvals == 0) theme.success else theme.warning,
+        .bg = base_bg,
         .bold = true,
     };
     const unread_seg = Seg{
         .text = unread_short,
-        .fg = if (state.unread_count == 0) tokens.success_color else tokens.danger_color,
+        .fg = if (state.unread_count == 0) theme.success else theme.danger,
+        .bg = base_bg,
         .bold = true,
     };
 
@@ -512,7 +634,7 @@ fn renderNarrow(
         const text_avail = if (avail > 1) avail - 1 else avail;
         var col: usize = 10;
         if (text_avail > 0) {
-            try drawTextTruncated(cells, arena, &col, sbx, tokens.text_primary, tokens.bar_bg, true, text_avail);
+            try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, text_avail);
         }
         const apr_idx: usize = if (state.offline) 1 else 0;
         const unread_idx: usize = apr_idx + 1;
@@ -581,15 +703,25 @@ fn fillRow(
     else
         std.fmt.bufPrint(&unread_short_buf, "✕ {d}", .{state.unread_count}) catch "";
 
+    var vm_buf: [96]u8 = undefined;
+    var vm_view: ?VmView = null;
+    if (state.vm_stats) |stats| {
+        const clean_stats = stats.format(&vm_buf);
+        vm_view = .{
+            .text = clean_stats,
+            .color = stats.severityColor(tokens.activeTheme()),
+        };
+    }
+
     if (cells.len >= min_standard_width) {
-        try renderStandard(cells, arena, state, sbx, agent, tpl_buf, apr, unread_full, final_hints, hitboxes);
+        try renderStandard(cells, arena, state, sbx, agent, tpl_buf, apr, unread_full, final_hints, vm_view, hitboxes);
     } else {
         try renderNarrow(cells, arena, state, sbx, apr, unread_short, hitboxes);
     }
 }
 
 /// Render one sanitized, truecolor status bar row of exact width `width`.
-/// @implements(TUI-BAR-001#5dabd38e)
+/// @implements(TUI-BAR-001#e555c415)
 /// @implements(TUI-BAR-001.I5#7c76be02)
 /// @implements(TUI-BAR-001.I1#58e6563a)
 /// @implements(TUI-BAR-001.I2#1d411c0a)
@@ -597,13 +729,14 @@ fn fillRow(
 /// @implements(TUI-BAR-001.I4#42ff08dd)
 /// @implements(TUI-BAR-001.S1#68b98bfe)
 /// @implements(TUI-BAR-001.S2#ae4afd0f)
-/// @implements(TUI-BAR-001.E1#bc606f97)
+/// @implements(TUI-BAR-001.E1#181c5201)
 pub fn renderRow(allocator: std.mem.Allocator, state: *const StatusBarState, width: u16) Error!Row {
     const cells = allocator.alloc(Cell, width) catch return error.OutOfMemory;
     errdefer allocator.free(cells);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
-    for (cells) |*cell| cell.* = .{};
+    const theme = tokens.activeTheme();
+    for (cells) |*cell| cell.* = .{ .fg = theme.text_primary, .bg = theme.surface_bar };
     try fillRow(allocator, arena.allocator(), cells, state, null);
     return .{ .cells = cells, .width = width, .arena = arena };
 }
@@ -668,10 +801,10 @@ test "TUI-BAR-001.I1 status bar draws into bottom row H-1 of a vaxis window" {
     const above = screen.readCell(0, 22).?;
     try expectEqual(vaxis.Color.default, above.style.bg);
     const trailing = screen.readCell(79, 23).?;
-    try expectEqual(vaxis.Color{ .rgb = .{ 0x1a, 0x1f, 0x2e } }, trailing.style.bg);
+    try expectEqual(vaxis.Color{ .rgb = .{ 0x11, 0x18, 0x27 } }, trailing.style.bg);
     for (9..80) |col| {
         const cell = screen.readCell(@intCast(col), 23).?;
-        try expectEqual(vaxis.Color{ .rgb = .{ 0x1a, 0x1f, 0x2e } }, cell.style.bg);
+        try expectEqual(vaxis.Color{ .rgb = .{ 0x11, 0x18, 0x27 } }, cell.style.bg);
     }
 }
 
@@ -779,7 +912,7 @@ test "TUI-BAR-001.S1 S2 agent and VM scenario badges, counts and colors" {
 }
 
 test "TUI-BAR-001.E1 narrow layout keeps priority segments, hides secondary and truncates with ellipsis" {
-    // @test(TUI-BAR-001.E1#bc606f97)
+    // @test(TUI-BAR-001.E1#181c5201)
     const allocator = std.testing.allocator;
     const state = StatusBarState{
         .focus = .agent,
@@ -830,7 +963,7 @@ test "TUI-BAR-001.I4 SEC-DSP-001 sentinel sequences are stripped from rendered s
 test "TUI-BAR-001.I4 property: all widths 1..200 and adversarial strings render safely with zero overflow" {
     // @test(TUI-BAR-001.I4#42ff08dd)
     // @test(TUI-BAR-001.I3#91f3e156)
-    // @test(TUI-BAR-001.E1#bc606f97)
+    // @test(TUI-BAR-001.E1#181c5201)
     const testutil = @import("testutil");
     const Runner = struct {
         const modes = [_]focus.Focus{ .agent, .vm, .menu, .dialog };
@@ -1033,7 +1166,7 @@ test "TUI-BAR-001.I3 I4 UTF-8, CJK/emoji and combining marks render with real di
 }
 
 test "TUI-BAR-001.E1 I4 wide glyph truncation never splits or overflows at narrow widths" {
-    // @test(TUI-BAR-001.E1#bc606f97)
+    // @test(TUI-BAR-001.E1#181c5201)
     // @test(TUI-BAR-001.I4#42ff08dd)
     const allocator = std.testing.allocator;
     const state = StatusBarState{
@@ -1108,7 +1241,7 @@ test "TUI-BAR-001.I3 template label is omitted when empty or sanitizes to empty"
 
 test "TUI-BAR-001.I4 property: UTF-8/wide/combining states render and draw with zero overflow" {
     // @test(TUI-BAR-001.I4#42ff08dd)
-    // @test(TUI-BAR-001.E1#bc606f97)
+    // @test(TUI-BAR-001.E1#181c5201)
     const testutil = @import("testutil");
     const Runner = struct {
         const samples = [_][]const u8{ "café.yaml", "日本語", "🚀", "e\u{0301}", "日本語🚀e\u{0301}.yaml" };
@@ -1288,6 +1421,151 @@ test "TUI-BAR-001.I5 offsets recorded hitbox column spans by win.x_off" {
     try expect(!renderer.hitTestApprovalsOrUnread(apr_span.start - 12, row));
 }
 
+test "TUI-BAR-001.S4 I6 responsive VM CPU/MEM metrics show wide, hide narrow/offline, and tint thresholds" {
+    // @test(TUI-BAR-001.S4#8f4fde26)
+    // @test(TUI-BAR-001.I6#77931dc0)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+    tokens.setActiveTheme(tokens.dark_theme);
+
+    const gib: u64 = 1024 * 1024 * 1024;
+    const base_state = StatusBarState{
+        .focus = .agent,
+        .sandbox_name = "claude-demo",
+        .agent_name = "claude",
+        .open_approvals = 2,
+        .unread_count = 5,
+        .vm_stats = .{
+            .cpu_percent = 18,
+            .mem_used_bytes = 1_288_490_188, // 1.2G
+            .mem_total_bytes = 8 * gib,
+        },
+    };
+    var wide = try renderRow(allocator, &base_state, 140);
+    defer wide.deinit(allocator);
+    var wide_buf: [2048]u8 = undefined;
+    const wide_text = wide.rowText(&wide_buf);
+    try expect(std.mem.indexOf(u8, wide_text, "CPU 18%") != null);
+    try expect(std.mem.indexOf(u8, wide_text, "MEM 1.2/8.0G") != null);
+    try expect(std.mem.indexOf(u8, wide_text, "claude-demo") != null);
+    try expect(std.mem.indexOf(u8, wide_text, "▲ 2 apr") != null);
+    try expect(std.mem.indexOf(u8, wide_text, "✕ 5 unread") != null);
+
+    // 78 columns hides VM metrics cleanly while preserving badge/sandbox/counters.
+    var narrow = try renderRow(allocator, &base_state, 78);
+    defer narrow.deinit(allocator);
+    var narrow_buf: [2048]u8 = undefined;
+    const narrow_text = narrow.rowText(&narrow_buf);
+    try expect(std.mem.indexOf(u8, narrow_text, "CPU") == null);
+    try expect(std.mem.indexOf(u8, narrow_text, "MEM") == null);
+    try expect(std.mem.indexOf(u8, narrow_text, "AGENT") != null);
+    try expect(std.mem.indexOf(u8, narrow_text, "claude-demo") != null);
+    try expect(std.mem.indexOf(u8, narrow_text, "▲ 2 apr") != null);
+    try expect(std.mem.indexOf(u8, narrow_text, "✕ 5") != null);
+
+    // Offline hides metrics even on wide terminals.
+    var offline_state = base_state;
+    offline_state.offline = true;
+    var offline_row = try renderRow(allocator, &offline_state, 140);
+    defer offline_row.deinit(allocator);
+    var offline_buf: [2048]u8 = undefined;
+    const offline_text = offline_row.rowText(&offline_buf);
+    try expect(std.mem.indexOf(u8, offline_text, "CPU") == null);
+    try expect(std.mem.indexOf(u8, offline_text, "OFFLINE") != null);
+
+    // >= 80% is warning-tinted, >= 95% is danger-tinted.
+    var warning_state = base_state;
+    warning_state.open_approvals = 0;
+    warning_state.unread_count = 0;
+    warning_state.vm_stats = .{
+        .cpu_percent = 85,
+        .mem_used_bytes = 2 * gib,
+        .mem_total_bytes = 8 * gib,
+    };
+    var warn_row = try renderRow(allocator, &warning_state, 140);
+    defer warn_row.deinit(allocator);
+    var saw_warning = false;
+    for (warn_row.cells) |cell| {
+        if (cell.fg.eql(tokens.dark_theme.warning)) saw_warning = true;
+    }
+    try expect(saw_warning);
+    var warn_buf: [2048]u8 = undefined;
+    try expect(std.mem.indexOf(u8, warn_row.rowText(&warn_buf), "CPU 85%") != null);
+
+    var danger_state = base_state;
+    danger_state.open_approvals = 0;
+    danger_state.unread_count = 0;
+    danger_state.vm_stats = .{
+        .cpu_percent = 10,
+        .mem_used_bytes = 8_300_000_000, // ~7.7G / 8G > 95%
+        .mem_total_bytes = 8 * gib,
+    };
+    var danger_row = try renderRow(allocator, &danger_state, 140);
+    defer danger_row.deinit(allocator);
+    var saw_danger = false;
+    for (danger_row.cells) |cell| {
+        if (cell.fg.eql(tokens.dark_theme.danger)) saw_danger = true;
+    }
+    try expect(saw_danger);
+    var danger_buf: [2048]u8 = undefined;
+    try expect(std.mem.indexOf(u8, danger_row.rowText(&danger_buf), "MEM 7.7/8.0G") != null);
+
+    // Null sample hides metrics entirely.
+    var no_stats = base_state;
+    no_stats.vm_stats = null;
+    var none_row = try renderRow(allocator, &no_stats, 140);
+    defer none_row.deinit(allocator);
+    var none_buf: [2048]u8 = undefined;
+    const none_text = none_row.rowText(&none_buf);
+    try expect(std.mem.indexOf(u8, none_text, "CPU") == null);
+    try expect(std.mem.indexOf(u8, none_text, "MEM") == null);
+}
+
+test "TUI-BAR-001.TUI-THM-001 status bar follows active light theme surfaces and badges" {
+    // @test(TUI-BAR-001.I2#1d411c0a)
+    // @test(TUI-THM-001.I3#ef739505)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+    tokens.setActiveTheme(tokens.light_theme);
+
+    const state = StatusBarState{
+        .focus = .agent,
+        .sandbox_name = "claude-demo",
+        .agent_name = "claude",
+        .open_approvals = 2,
+        .unread_count = 5,
+    };
+    var row = try renderRow(allocator, &state, 100);
+    defer row.deinit(allocator);
+    try expect(row.at(2).?.bg.eql(tokens.light_theme.agent_badge_bg));
+    try expect(row.at(99).?.bg.eql(tokens.light_theme.surface_bar));
+    const text_theme = tokens.light_theme;
+    try expect(!text_theme.surface_bar.eql(tokens.dark_theme.surface_bar));
+    try expect(!text_theme.surface_bar.eql(text_theme.surface_panel));
+    for (row.cells) |cell| {
+        if (cell.bold and cell.fg.eql(tokens.light_theme.text_primary)) break;
+    }
+    try expect(row.at(15).?.fg.eql(tokens.light_theme.text_primary));
+}
+
+test "TUI-BAR-001.VmStats format handles MiB and clamps CPU values" {
+    var buf: [96]u8 = undefined;
+    const mib_stats = VmStats{
+        .cpu_percent = 0.4,
+        .mem_used_bytes = 256 * 1024 * 1024,
+        .mem_total_bytes = 512 * 1024 * 1024,
+    };
+    try std.testing.expectEqualStrings("CPU 0% \u{00B7} MEM 256.0/512.0M", mib_stats.format(&buf));
+    const clamped = VmStats{ .cpu_percent = 12345, .mem_used_bytes = 0, .mem_total_bytes = 1024 * 1024 * 1024 };
+    try expect(std.mem.indexOf(u8, clamped.format(&buf), "CPU 9999%") != null);
+    try expectEqual(@as(f64, 12345), clamped.peakPercent());
+    try expectEqual(tokens.light_theme.warning, (VmStats{ .cpu_percent = 80 }).severityColor(tokens.light_theme));
+    try expectEqual(tokens.light_theme.danger, (VmStats{ .cpu_percent = 95 }).severityColor(tokens.light_theme));
+    try expectEqual(tokens.light_theme.text_secondary, (VmStats{ .cpu_percent = 79.9 }).severityColor(tokens.light_theme));
+}
+
 test "TUI-BAR-001 status bar render and draw are OOM safe" {
     const Impl = struct {
         fn run(allocator: std.mem.Allocator) !void {
@@ -1299,6 +1577,11 @@ test "TUI-BAR-001 status bar render and draw are OOM safe" {
                 .offline = true,
                 .open_approvals = 2,
                 .unread_count = 5,
+                .vm_stats = .{
+                    .cpu_percent = 18,
+                    .mem_used_bytes = 1_288_490_188,
+                    .mem_total_bytes = 8 * 1024 * 1024 * 1024,
+                },
             };
             var row = try renderRow(allocator, &state, 120);
             defer row.deinit(allocator);

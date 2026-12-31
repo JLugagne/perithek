@@ -18,13 +18,13 @@ pub const narrow_rows: u16 = 9;
 
 /// 24-bit truecolor RGB token (shared palette from tokens.zig).
 pub const Rgb = tokens.Rgb;
-/// MENU accent / header title (`#facc15`).
+/// MENU accent / header title (`#facc15` dark default).
 pub const menu_border_color = tokens.menu_border_color;
-/// Subtle slate rounded panel border (`#39435e`).
-pub const panel_border_color = Rgb.fromHex(0x39435e);
-/// MENU keycap chip background (`#2a3146`).
-pub const keycap_bg_color = Rgb.fromHex(0x2a3146);
-/// MENU dock background (`#191d2b`).
+/// High-contrast menu panel border (active-theme `border_menu` dark default).
+pub const panel_border_color = tokens.dark_theme.border_menu;
+/// MENU keycap chip background (active-theme `surface_selection` dark default).
+pub const keycap_bg_color = tokens.dark_theme.surface_selection;
+/// MENU dock background (`#222c44` dark default).
 pub const menu_bg_color = tokens.menu_bg_color;
 /// MENU badge chip background (`#facc15`).
 pub const menu_badge_bg = tokens.menu_badge_bg;
@@ -99,8 +99,8 @@ pub const Counts = struct {
     mount_count: u32 = 0,
 };
 
-/// Identifiers for the four dialog menu rows (`a`, `n`, `s`, `f`).
-pub const ItemId = enum { approvals, network, secrets, folders, close };
+/// Identifiers for dialog menu rows (`a`, `n`, `s`, `f`, `t`) plus close.
+pub const ItemId = enum { approvals, network, secrets, folders, theme, close };
 
 /// Static descriptor for one menu row.
 pub const ItemSpec = struct {
@@ -115,9 +115,10 @@ pub const menu_items = [_]ItemSpec{
     .{ .id = .network, .key_char = 'n', .label = "Network Policy", .dialog_kind = .network },
     .{ .id = .secrets, .key_char = 's', .label = "Secrets", .dialog_kind = .secrets },
     .{ .id = .folders, .key_char = 'f', .label = "Folders", .dialog_kind = .folders },
+    .{ .id = .theme, .key_char = 't', .label = "Theme", .dialog_kind = .theme },
 };
 
-/// Number of dialog menu rows (4).
+/// Number of dialog menu rows (5).
 pub const item_count = menu_items.len;
 /// Legacy wide-panel row count alias.
 pub const menu_total_rows: u16 = wide_rows;
@@ -146,7 +147,7 @@ pub fn menuRows(host_cols: u16) u16 {
 const StyleSeg = struct {
     text: []const u8,
     fg: Rgb,
-    bg: Rgb = menu_bg_color,
+    bg: Rgb = tokens.dark_theme.surface_elevated,
     bold: bool = false,
     dim: bool = false,
 };
@@ -309,45 +310,47 @@ fn itemSegments(
     key_buf: *[1]u8,
     segs: *[8]StyleSeg,
 ) []const StyleSeg {
+    const theme = tokens.activeTheme();
     key_buf.* = .{spec.key_char};
     var n: usize = 0;
-    segs[n] = .{ .text = key_buf[0..], .fg = menu_border_color, .bold = true };
+    segs[n] = .{ .text = key_buf[0..], .fg = theme.border_menu, .bg = theme.surface_elevated, .bold = true };
     n += 1;
-    segs[n] = .{ .text = "  \u{2192}  ", .fg = text_secondary };
+    segs[n] = .{ .text = "  \u{2192}  ", .fg = theme.text_secondary, .bg = theme.surface_elevated };
     n += 1;
-    segs[n] = .{ .text = spec.label, .fg = text_primary };
+    segs[n] = .{ .text = spec.label, .fg = theme.text_primary, .bg = theme.surface_elevated };
     n += 1;
     switch (spec.id) {
         .approvals => {
-            segs[n] = .{ .text = spacing, .fg = text_primary };
+            segs[n] = .{ .text = spacing, .fg = theme.text_primary, .bg = theme.surface_elevated };
             n += 1;
-            segs[n] = .{ .text = badges.apr, .fg = badges.apr_fg };
+            segs[n] = .{ .text = badges.apr, .fg = badges.apr_fg, .bg = theme.surface_elevated };
             n += 1;
-            segs[n] = .{ .text = spacing, .fg = text_primary };
+            segs[n] = .{ .text = spacing, .fg = theme.text_primary, .bg = theme.surface_elevated };
             n += 1;
-            segs[n] = .{ .text = badges.unread, .fg = badges.unread_fg };
+            segs[n] = .{ .text = badges.unread, .fg = badges.unread_fg, .bg = theme.surface_elevated };
             n += 1;
         },
         .network => {
-            segs[n] = .{ .text = spacing, .fg = text_primary };
+            segs[n] = .{ .text = spacing, .fg = theme.text_primary, .bg = theme.surface_elevated };
             n += 1;
-            segs[n] = .{ .text = badges.network, .fg = badges.network_fg };
+            segs[n] = .{ .text = badges.network, .fg = badges.network_fg, .bg = theme.surface_elevated };
             n += 1;
         },
         .secrets => {
             if (badges.secrets) |tag| {
-                segs[n] = .{ .text = spacing, .fg = text_primary };
+                segs[n] = .{ .text = spacing, .fg = theme.text_primary, .bg = theme.surface_elevated };
                 n += 1;
-                segs[n] = .{ .text = tag, .fg = text_secondary, .dim = true };
+                segs[n] = .{ .text = tag, .fg = theme.text_secondary, .bg = theme.surface_elevated, .dim = true };
                 n += 1;
             }
         },
         .folders => {
-            segs[n] = .{ .text = spacing, .fg = text_primary };
+            segs[n] = .{ .text = spacing, .fg = theme.text_primary, .bg = theme.surface_elevated };
             n += 1;
-            segs[n] = .{ .text = badges.folders, .fg = text_secondary, .dim = true };
+            segs[n] = .{ .text = badges.folders, .fg = theme.text_secondary, .bg = theme.surface_elevated, .dim = true };
             n += 1;
         },
+        .theme => {},
         .close => {},
     }
     return segs[0..n];
@@ -379,36 +382,37 @@ fn buildBadges(
     counts: Counts,
     arena_alloc: std.mem.Allocator,
 ) Error!Badges {
+    const theme = tokens.activeTheme();
     var badges = Badges{
         .apr = "",
-        .apr_fg = success_color,
+        .apr_fg = theme.success,
         .unread = "",
-        .unread_fg = success_color,
+        .unread_fg = theme.success,
         .network = "",
-        .network_fg = success_color,
+        .network_fg = theme.success,
         .secrets = null,
         .folders = "sbxenv.yaml",
     };
     if (counts.open_approvals > 0) {
         badges.apr = std.fmt.allocPrint(arena_alloc, "\u{25B2} {d} apr", .{counts.open_approvals}) catch return error.OutOfMemory;
-        badges.apr_fg = warning_color;
+        badges.apr_fg = theme.warning;
     } else {
         badges.apr = "\u{2713} 0 apr";
-        badges.apr_fg = success_color;
+        badges.apr_fg = theme.success;
     }
     if (counts.unread_count > 0) {
         badges.unread = std.fmt.allocPrint(arena_alloc, "\u{2715} {d} unread", .{counts.unread_count}) catch return error.OutOfMemory;
-        badges.unread_fg = danger_color;
+        badges.unread_fg = theme.danger;
     } else {
         badges.unread = "\u{2713} 0 unread";
-        badges.unread_fg = success_color;
+        badges.unread_fg = theme.success;
     }
     if (counts.blocked_hosts > 0) {
         badges.network = std.fmt.allocPrint(arena_alloc, "\u{2715} {d} blocked", .{counts.blocked_hosts}) catch return error.OutOfMemory;
-        badges.network_fg = danger_color;
+        badges.network_fg = theme.danger;
     } else {
         badges.network = "\u{2713} ok";
-        badges.network_fg = success_color;
+        badges.network_fg = theme.success;
     }
     if (counts.secret_count > 0) {
         badges.secrets = std.fmt.allocPrint(arena_alloc, "{d} scoped", .{counts.secret_count}) catch return error.OutOfMemory;
@@ -419,25 +423,27 @@ fn buildBadges(
     return badges;
 }
 
-fn drawPanelChrome(t: RenderTarget) Error!void {
+fn drawPanelChrome(t: RenderTarget, theme: tokens.Theme) Error!void {
     if (t.width == 0 or t.height == 0) return;
     const hbar = "\u{2500}";
     const vbar = "\u{2502}";
+    const border = theme.border_menu;
+    const bg = theme.surface_elevated;
     for (0..t.height) |row_index| {
         const row: u16 = @intCast(row_index);
         if (row == 0 or row == t.height - 1) {
             for (0..t.width) |col_index| {
-                try putGlyph(t, @intCast(col_index), row, hbar, panel_border_color, menu_bg_color, false);
+                try putGlyph(t, @intCast(col_index), row, hbar, border, bg, false);
             }
         } else {
-            try putGlyph(t, 0, row, vbar, panel_border_color, menu_bg_color, false);
-            if (t.width >= 2) try putGlyph(t, t.width - 1, row, vbar, panel_border_color, menu_bg_color, false);
+            try putGlyph(t, 0, row, vbar, border, bg, false);
+            if (t.width >= 2) try putGlyph(t, t.width - 1, row, vbar, border, bg, false);
         }
     }
-    try putGlyph(t, 0, 0, "\u{256D}", panel_border_color, menu_bg_color, false);
-    if (t.width >= 2) try putGlyph(t, t.width - 1, 0, "\u{256E}", panel_border_color, menu_bg_color, false);
-    try putGlyph(t, 0, t.height - 1, "\u{2570}", panel_border_color, menu_bg_color, false);
-    if (t.width >= 2) try putGlyph(t, t.width - 1, t.height - 1, "\u{256F}", panel_border_color, menu_bg_color, false);
+    try putGlyph(t, 0, 0, "\u{256D}", border, bg, false);
+    if (t.width >= 2) try putGlyph(t, t.width - 1, 0, "\u{256E}", border, bg, false);
+    try putGlyph(t, 0, t.height - 1, "\u{2570}", border, bg, false);
+    if (t.width >= 2) try putGlyph(t, t.width - 1, t.height - 1, "\u{256F}", border, bg, false);
 }
 
 fn buildFrame(
@@ -449,7 +455,9 @@ fn buildFrame(
     height: u16,
     wide: bool,
 ) Error!void {
-    for (cells) |*cell| cell.* = .{};
+    const theme = tokens.activeTheme();
+    const bg = theme.surface_elevated;
+    for (cells) |*cell| cell.* = .{ .fg = theme.text_primary, .bg = bg };
     if (width == 0) return;
     const t = RenderTarget{
         .cells = cells,
@@ -457,7 +465,7 @@ fn buildFrame(
         .height = height,
         .arena = arena_alloc,
     };
-    try drawPanelChrome(t);
+    try drawPanelChrome(t, theme);
 
     // Sanitize each untrusted chrome field independently before formatting so
     // escape sequences or separators in one field cannot swallow another.
@@ -473,14 +481,14 @@ fn buildFrame(
     else
         std.fmt.allocPrint(arena_alloc, "{s}", .{clean_host}) catch return error.OutOfMemory;
 
-    // Header: rounded top border with bold #facc15 title and right-aligned context.
+    // Header: rounded top border with bold accent title and right-aligned context.
     if (width >= 14) {
         var header_col: u16 = 2;
-        var wrote = try writeText(t, header_col, 0, (width - 1) -| header_col, " ", text_primary, menu_bg_color, false, false);
+        var wrote = try writeText(t, header_col, 0, (width - 1) -| header_col, " ", theme.text_primary, bg, false, false);
         header_col += wrote;
-        wrote = try writeText(t, header_col, 0, (width - 1) -| header_col, "Perithek", menu_border_color, menu_bg_color, true, false);
+        wrote = try writeText(t, header_col, 0, (width - 1) -| header_col, "Perithek", theme.border_menu, bg, true, false);
         header_col += wrote;
-        wrote = try writeText(t, header_col, 0, (width - 1) -| header_col, " ", text_primary, menu_bg_color, false, false);
+        wrote = try writeText(t, header_col, 0, (width - 1) -| header_col, " ", theme.text_primary, bg, false, false);
         header_col += wrote;
         const left_end = header_col;
         const right_budget = if (width > left_end + 4) width - left_end - 4 else 0;
@@ -488,9 +496,9 @@ fn buildFrame(
             const rw = textWidth(right_label);
             const shown = @min(rw, right_budget);
             const start = width - 3 - shown;
-            if (start > left_end) try putGlyph(t, start - 1, 0, " ", text_primary, menu_bg_color, false);
-            try writeTextClipped(t, start, 0, right_label, shown, text_secondary, menu_bg_color, false, false);
-            if (start + shown < width - 2) try putGlyph(t, start + shown, 0, " ", text_primary, menu_bg_color, false);
+            if (start > left_end) try putGlyph(t, start - 1, 0, " ", theme.text_primary, bg, false);
+            try writeTextClipped(t, start, 0, right_label, shown, theme.text_secondary, bg, false, false);
+            if (start + shown < width - 2) try putGlyph(t, start + shown, 0, " ", theme.text_primary, bg, false);
         }
     }
 
@@ -506,14 +514,15 @@ fn buildFrame(
     if (wide) {
         const spacing: []const u8 = if (width < 80) " " else "  ";
         const gap: u16 = 2;
-        const left_need = @max(
-            itemWidth(menu_items[0], spacing, badges),
-            itemWidth(menu_items[1], spacing, badges),
-        );
-        const right_need = @max(
-            itemWidth(menu_items[2], spacing, badges),
-            itemWidth(menu_items[3], spacing, badges),
-        );
+        const left_count: usize = @max(@as(usize, 1), menu_items.len / 2);
+        var left_need: u16 = 0;
+        for (menu_items[0..left_count]) |spec| {
+            left_need = @max(left_need, itemWidth(spec, spacing, badges));
+        }
+        var right_need: u16 = 0;
+        for (menu_items[left_count..]) |spec| {
+            right_need = @max(right_need, itemWidth(spec, spacing, badges));
+        }
         const avail = content_w -| gap;
         const min_right = @min(right_need, avail / 3);
         const left_w = @min(left_need, avail -| min_right);
@@ -523,14 +532,20 @@ fn buildFrame(
         const min_right_x = content_x + left_w + gap;
         const right_x = if (mid_x >= min_right_x and mid_x + right_w <= content_x + content_w) mid_x else min_right_x;
         if (left_w > 0) {
-            try drawItem(t, menu_items[0], 2, content_x, left_w, spacing, badges);
-            try drawItem(t, menu_items[1], 3, content_x, left_w, spacing, badges);
+            for (menu_items[0..left_count], 0..) |spec, idx| {
+                const row: u16 = 2 + @as(u16, @intCast(idx));
+                if (row + 1 >= height) break;
+                try drawItem(t, spec, row, content_x, left_w, spacing, badges);
+            }
         }
         if (right_w > 0 and right_x >= content_x and right_x < (width -| 1)) {
             const right_max = @min(right_w, (width - 1) - right_x);
             if (right_max > 0) {
-                try drawItem(t, menu_items[2], 2, right_x, right_max, spacing, badges);
-                try drawItem(t, menu_items[3], 3, right_x, right_max, spacing, badges);
+                for (menu_items[left_count..], 0..) |spec, idx| {
+                    const row: u16 = 2 + @as(u16, @intCast(idx));
+                    if (row + 1 >= height) break;
+                    try drawItem(t, spec, row, right_x, right_max, spacing, badges);
+                }
             }
         }
     } else if (content_w > 0) {
@@ -548,12 +563,12 @@ fn buildFrame(
             .agent => "vm",
         };
         const footer_segs = [_]StyleSeg{
-            .{ .text = "esc", .fg = text_primary, .bg = keycap_bg_color, .bold = true },
-            .{ .text = "  close", .fg = text_secondary },
-            .{ .text = "   \u{00B7}   ", .fg = text_secondary },
-            .{ .text = clean_guest, .fg = text_primary, .bg = keycap_bg_color, .bold = true },
-            .{ .text = "  ", .fg = text_secondary },
-            .{ .text = target, .fg = text_secondary },
+            .{ .text = "esc", .fg = theme.text_primary, .bg = theme.surface_selection, .bold = true },
+            .{ .text = "  close", .fg = theme.text_secondary, .bg = bg },
+            .{ .text = "   \u{00B7}   ", .fg = theme.text_secondary, .bg = bg },
+            .{ .text = clean_guest, .fg = theme.text_primary, .bg = theme.surface_selection, .bold = true },
+            .{ .text = "  ", .fg = theme.text_secondary, .bg = bg },
+            .{ .text = target, .fg = theme.text_secondary, .bg = bg },
         };
         const total = segsWidth(&footer_segs);
         const start = if (total <= inner_w) 1 + (inner_w - total) / 2 else 1;
@@ -598,9 +613,9 @@ pub const MenuModel = struct {
         self.context = context;
     }
 
-    /// Top accent color (`#facc15`).
+    /// Top accent color (active theme `border_menu`).
     pub fn topBorderColor(_: *const MenuModel) Rgb {
-        return menu_border_color;
+        return tokens.activeTheme().border_menu;
     }
 
     /// Render the rounded `which-key` panel into a fresh `Frame` owned by `allocator`.
@@ -708,11 +723,12 @@ pub const ChromeLayout = struct {
     dialog_border: Rgb,
 };
 
-/// Dialog border accent: `#f87171` for destructive confirmation / recovery error, else `#22d3ee`.
+/// Dialog border accent: active `border_danger` for destructive confirmation / recovery error, else `border_dialog`.
 pub fn dialogBorderColor(layer: focus.DialogLayer) Rgb {
+    const theme = tokens.activeTheme();
     return switch (layer) {
-        .confirm, .recovery_error => danger_color,
-        .root, .sub_form, .recreating => dialog_border_color,
+        .confirm, .recovery_error => theme.border_danger,
+        .root, .sub_form, .recreating => theme.border_dialog,
     };
 }
 
@@ -759,7 +775,7 @@ pub fn computeChromeLayout(host_cols: u16, host_rows: u16, mode: focus.Focus, di
         .status_bar = .{ .x = 0, .y = status_y, .width = host_cols, .height = if (host_rows > 0) 1 else 0 },
         .menu_dock = menu_dock,
         .dialog_box = dialog_box,
-        .dialog_border = if (dialog) |d| dialogBorderColor(d.layer) else dialog_border_color,
+        .dialog_border = if (dialog) |d| dialogBorderColor(d.layer) else tokens.activeTheme().border_dialog,
     };
 }
 
@@ -844,25 +860,27 @@ fn rowHasColoredText(frame: *const Frame, row: u16, color: Rgb, needle: []const 
 
 test "menu items labels, single-key mapping and tokens match spec" {
     // @test(TUI-NAV-001.I2#91b9576c)
-    try expectEqual(@as(usize, 4), menu_items.len);
+    try expectEqual(@as(usize, 5), menu_items.len);
     try expectEqualStrings("Approvals & Notifs", menu_items[0].label);
     try expectEqualStrings("Network Policy", menu_items[1].label);
     try expectEqualStrings("Secrets", menu_items[2].label);
     try expectEqualStrings("Folders", menu_items[3].label);
+    try expectEqualStrings("Theme", menu_items[4].label);
 
     try expectEqual(focus.DialogKind.approvals, dialogKindForChar('a').?);
     try expectEqual(focus.DialogKind.network, dialogKindForChar('n').?);
     try expectEqual(focus.DialogKind.secrets, dialogKindForChar('s').?);
     try expectEqual(focus.DialogKind.folders, dialogKindForChar('f').?);
+    try expectEqual(focus.DialogKind.theme, dialogKindForChar('t').?);
     try expect(dialogKindForChar('c') == null);
 
     try expectEqual(Rgb.fromHex(0xfacc15), menu_border_color);
-    try expectEqual(Rgb.fromHex(0x39435e), panel_border_color);
-    try expectEqual(Rgb.fromHex(0x22d3ee), dialog_border_color);
+    try expectEqual(tokens.dark_theme.border_menu, panel_border_color);
+    try expectEqual(tokens.dark_theme.border_dialog, dialog_border_color);
     try expectEqual(Rgb.fromHex(0xf87171), dialogBorderColor(.confirm));
     try expectEqual(Rgb.fromHex(0xf87171), dialogBorderColor(.recovery_error));
-    try expectEqual(Rgb.fromHex(0x22d3ee), dialogBorderColor(.root));
-    try expectEqual(Rgb.fromHex(0x22d3ee), dialogBorderColor(.sub_form));
+    try expectEqual(tokens.dark_theme.border_dialog, dialogBorderColor(.root));
+    try expectEqual(tokens.dark_theme.border_dialog, dialogBorderColor(.sub_form));
 }
 
 test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badges and zero green" {
@@ -926,6 +944,9 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     try expect(frameTextContains(&frame, 3, "3 mounts"));
     try expect(!frameTextContains(&frame, 3, "sbxenv.yaml"));
     try expect(rowHasColoredText(&frame, 3, danger_color, "\u{2715}"));
+
+    // Row 4: the Theme picker row is present with its 't' shortcut.
+    try expect(frameTextContains(&frame, 4, "t  \u{2192}  Theme"));
 
     // Right border remains intact beside both columns.
     try expectEqualStrings("\u{2502}", frame.at(99, 2).?.grapheme);
@@ -1008,12 +1029,13 @@ test "TUI-NAV-001.I6 narrow menu collapses to one column with intact rounded bor
         try expectEqualStrings("\u{2502}", frame.at(59, row).?.grapheme);
     }
 
-    // Four items stack in one column: rows 2..5.
+    // Five items stack in one column: rows 2..6.
     try expect(frameTextContains(&frame, 2, "a  \u{2192}  Approvals & Notifs"));
     try expect(!frameTextContains(&frame, 2, "Secrets"));
     try expect(frameTextContains(&frame, 3, "n  \u{2192}  Network Policy"));
     try expect(frameTextContains(&frame, 4, "s  \u{2192}  Secrets"));
     try expect(frameTextContains(&frame, 5, "f  \u{2192}  Folders"));
+    try expect(frameTextContains(&frame, 6, "t  \u{2192}  Theme"));
     try expect(frameTextContains(&frame, 2, "\u{25B2} 1 apr"));
     try expect(frameTextContains(&frame, 2, "\u{2715} 2 unread"));
     try expect(frameTextContains(&frame, 3, "\u{2715} 3 blocked"));
@@ -1129,7 +1151,7 @@ test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into lib
 
     const top_left = screen.readCell(dock.x, dock.y).?;
     try expectEqualStrings("\u{256D}", top_left.char.grapheme);
-    try expectEqual(vaxis.Color{ .rgb = .{ 0x39, 0x43, 0x5e } }, top_left.style.fg);
+    try expectEqual(tokens.activeTheme().border_menu.toVaxis(), top_left.style.fg);
     const title_p = screen.readCell(dock.x + 3, dock.y).?;
     try expectEqualStrings("P", title_p.char.grapheme);
     try expectEqual(vaxis.Color{ .rgb = .{ 0xfa, 0xcc, 0x15 } }, title_p.style.fg);
@@ -1180,6 +1202,27 @@ test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into lib
     };
     try model.drawAt(allocator, root2, .agent);
     try expectEqualStrings(" ", screen2.readCell(dock.x + 3, dock.y).?.char.grapheme);
+}
+
+test "TUI-THM-001 menu renders light theme elevated surface and border tokens" {
+    // @test(TUI-THM-001.I3#ef739505)
+    // @test(TUI-THM-001.S1#b90d5c25)
+    const allocator = std.testing.allocator;
+    const previous = tokens.activeTheme();
+    defer tokens.setActiveTheme(previous);
+    tokens.setActiveTheme(tokens.light_theme);
+
+    var model = MenuModel.init(allocator);
+    defer model.deinit();
+    model.setContext(testContext());
+    var frame = try model.render(allocator, 100);
+    defer frame.deinit(allocator);
+    try expectEqual(tokens.light_theme.border_menu, frame.at(0, 0).?.fg);
+    try expectEqual(tokens.light_theme.surface_elevated, frame.at(50, 1).?.bg);
+    try expect(!tokens.light_theme.surface_elevated.eql(tokens.light_theme.surface_panel));
+    try expect(rowHasColoredText(&frame, 2, tokens.light_theme.text_primary, "Approvals & Notifs"));
+    const layout = computeChromeLayout(100, 30, .dialog, .{ .kind = .theme, .layer = .root });
+    try expectEqual(tokens.light_theme.border_dialog, layout.dialog_border);
 }
 
 test "TUI-NAV-001.I5 chrome layout has zero sidebar and on-demand overlays only (property)" {

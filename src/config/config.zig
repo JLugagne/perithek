@@ -19,7 +19,67 @@ pub const Error = error{
     InvalidTemplatesDir,
     InvalidAgentName,
     DuplicateAgentName,
+    InvalidThemeName,
+    ConfigWriteFailed,
 };
+
+/// Built-in color theme identifiers accepted by the host config (`CFG-HST-001.I6`).
+pub const builtin_theme_names = [_][]const u8{
+    "auto",
+    "dark",
+    "light",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+    "tokyo-night",
+    "gruvbox-dark",
+    "gruvbox-light",
+    "nord",
+    "high-contrast-dark",
+    "high-contrast-light",
+};
+
+/// Returns whether `name` is one of the 11 built-in color theme identifiers.
+pub fn isValidThemeName(name: []const u8) bool {
+    for (builtin_theme_names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// Lightweight active-palette bridge shared with the terminal module (which
+/// cannot import `tui` due to the compile-time module DAG). `tui.tokens`
+/// updates this on every active-theme change; `terminal.viewport` reads it.
+pub const ActivePalette = struct {
+    surface_base: [3]u8 = .{ 0x0f, 0x13, 0x20 },
+    surface_panel: [3]u8 = .{ 0x18, 0x20, 0x33 },
+    surface_elevated: [3]u8 = .{ 0x22, 0x2c, 0x44 },
+    surface_bar: [3]u8 = .{ 0x11, 0x18, 0x27 },
+    surface_selection: [3]u8 = .{ 0x2b, 0x3b, 0x5e },
+    border_vm: [3]u8 = .{ 0xc0, 0x84, 0xfc },
+    border_menu: [3]u8 = .{ 0xfa, 0xcc, 0x15 },
+    border_dialog: [3]u8 = .{ 0x38, 0xbd, 0xf8 },
+    border_danger: [3]u8 = .{ 0xf8, 0x71, 0x71 },
+    border_subtle: [3]u8 = .{ 0x47, 0x55, 0x69 },
+    text_primary: [3]u8 = .{ 0xf1, 0xf5, 0xf9 },
+    text_secondary: [3]u8 = .{ 0x94, 0xa3, 0xb8 },
+    success: [3]u8 = .{ 0x4a, 0xde, 0x80 },
+    danger: [3]u8 = .{ 0xf8, 0x71, 0x71 },
+    warning: [3]u8 = .{ 0xfb, 0xbf, 0x24 },
+};
+
+var active_palette: ActivePalette = .{};
+
+/// Current active palette for cross-module terminal rendering.
+pub fn activePalette() ActivePalette {
+    return active_palette;
+}
+
+/// Update the current active palette (called by `tui.tokens.setActiveTheme`).
+pub fn setActivePalette(palette: ActivePalette) void {
+    active_palette = palette;
+}
+
+var config_temp_counter: std.atomic.Value(u64) = .init(0);
 
 pub const default_host_shortcut = shortcut.Chord{
     .modifier = .alt,
@@ -59,7 +119,7 @@ fn isReservedShellKeyword(name: []const u8) bool {
 /// Returns whether `name` is a valid shell-safe wrapper agent identifier
 /// (`^[a-zA-Z][a-zA-Z0-9_-]{0,62}$`, excluding `"perithek"` and reserved
 /// POSIX/bash/zsh/fish shell keywords).
-/// @implements(CFG-HST-001.I6#398543fb)
+/// @implements(CFG-HST-001.I6#55d659b1)
 pub fn isValidShellWrapperAgent(name: []const u8) bool {
     if (name.len == 0 or name.len > max_agent_name_len) return false;
     if (!std.ascii.isAlphabetic(name[0])) return false;
@@ -78,8 +138,10 @@ pub const HostConfig = struct {
     vm_shell: []u8,
     templates_dir: ?[]u8,
     agents: []const []const u8,
+    theme: []u8,
+    config_path: ?[]u8 = null,
 
-    /// @implements(CFG-HST-001.I2#915cc4fe)
+    /// @implements(CFG-HST-001.I2#accaa3f9)
     /// @implements(CFG-HST-001.I3#3bbf643d)
     /// @implements(CFG-HST-001.S1#4262e7cf)
     pub fn defaults(allocator: std.mem.Allocator, env: Env) Error!HostConfig {
@@ -87,8 +149,14 @@ pub const HostConfig = struct {
         errdefer {
             if (templates) |path| allocator.free(path);
         }
+        const config_path = try resolveConfigPath(allocator, env);
+        errdefer {
+            if (config_path) |path| allocator.free(path);
+        }
         const shell = try allocator.dupe(u8, "bash");
         errdefer allocator.free(shell);
+        const theme = try allocator.dupe(u8, "auto");
+        errdefer allocator.free(theme);
         const agents = try allocator.alloc([]const u8, default_agents.len);
         var filled: usize = 0;
         errdefer {
@@ -106,6 +174,8 @@ pub const HostConfig = struct {
             .vm_shell = shell,
             .templates_dir = templates,
             .agents = agents,
+            .theme = theme,
+            .config_path = config_path,
         };
     }
 
@@ -117,6 +187,8 @@ pub const HostConfig = struct {
             for (self.agents) |agent| allocator.free(agent);
             allocator.free(self.agents);
         }
+        allocator.free(self.theme);
+        if (self.config_path) |path| allocator.free(path);
         self.* = undefined;
     }
 };
@@ -156,13 +228,13 @@ fn hasWhitespace(value: []const u8) bool {
     return false;
 }
 
-/// @implements(CFG-HST-001.I6#398543fb)
+/// @implements(CFG-HST-001.I6#55d659b1)
 fn validateVmShell(value: []const u8) Error!void {
     if (value.len == 0 or hasWhitespace(value)) return error.InvalidVmShell;
     security.input.validateHostPath(value) catch return error.InvalidVmShell;
 }
 
-/// @implements(CFG-HST-001.I6#398543fb)
+/// @implements(CFG-HST-001.I6#55d659b1)
 fn validateTemplatesDir(value: []const u8) Error!void {
     security.input.validateHostPath(value) catch return error.InvalidTemplatesDir;
 }
@@ -170,11 +242,11 @@ fn validateTemplatesDir(value: []const u8) Error!void {
 /// Parses host JSON config. Unknown keys are rejected so secret values can
 /// never be stored in the host config file.
 ///
-/// @implements(CFG-HST-001#b6be93f3)
-/// @implements(CFG-HST-001.I2#915cc4fe)
+/// @implements(CFG-HST-001#a4664efb)
+/// @implements(CFG-HST-001.I2#accaa3f9)
 /// @implements(CFG-HST-001.I4#1882cda2)
 /// @implements(CFG-HST-001.I5#dc6ee189)
-/// @implements(CFG-HST-001.I6#398543fb)
+/// @implements(CFG-HST-001.I6#55d659b1)
 /// @implements(CFG-HST-001.I7#707625c5)
 pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!HostConfig {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{
@@ -196,6 +268,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
     var bell: ?bool = null;
     var shell: ?[]const u8 = null;
     var templates: ?[]const u8 = null;
+    var theme: ?[]const u8 = null;
     var agents_value: ?[]const []const u8 = null;
     var agents_storage: std.ArrayList([]const u8) = .empty;
     defer agents_storage.deinit(allocator);
@@ -233,6 +306,11 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
                 .string => |s| s,
                 else => return error.WrongType,
             };
+        } else if (std.mem.eql(u8, key, "theme")) {
+            theme = switch (value) {
+                .string => |s| s,
+                else => return error.WrongType,
+            };
         } else if (std.mem.eql(u8, key, "agents")) {
             const array = switch (value) {
                 .array => |arr| arr,
@@ -256,6 +334,9 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
 
     if (shell) |value| try validateVmShell(value);
     if (templates) |value| try validateTemplatesDir(value);
+    if (theme) |value| {
+        if (!isValidThemeName(value)) return error.InvalidThemeName;
+    }
 
     var cfg = try HostConfig.defaults(allocator, env);
     errdefer cfg.deinit(allocator);
@@ -263,6 +344,11 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
     if (host) |value| cfg.host_shortcut = value;
     if (guest) |value| cfg.guest_shortcut = value;
     if (bell) |value| cfg.bell_alert = value;
+    if (theme) |value| {
+        const copy = try allocator.dupe(u8, value);
+        allocator.free(cfg.theme);
+        cfg.theme = copy;
+    }
     if (shell) |value| {
         const copy = try allocator.dupe(u8, value);
         allocator.free(cfg.vm_shell);
@@ -294,7 +380,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, env: Env) Error!Hos
 }
 
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.E1#5205c55f)
+/// @implements(CFG-HST-001.E1#9eae27f6)
 /// @implements(CFG-HST-001.S2#b33ef902)
 pub fn loadFromPath(
     io: std.Io,
@@ -308,20 +394,32 @@ pub fn loadFromPath(
         allocator,
         .limited(max_config_bytes),
     ) catch |err| switch (err) {
-        error.FileNotFound => return HostConfig.defaults(allocator, env),
+        error.FileNotFound => {
+            var cfg = try HostConfig.defaults(allocator, env);
+            errdefer cfg.deinit(allocator);
+            const owned_path = try allocator.dupe(u8, path);
+            if (cfg.config_path) |old| allocator.free(old);
+            cfg.config_path = owned_path;
+            return cfg;
+        },
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.ConfigUnreadable,
     };
     defer allocator.free(data);
-    return parse(allocator, data, env);
+    var cfg = try parse(allocator, data, env);
+    errdefer cfg.deinit(allocator);
+    const owned_path = try allocator.dupe(u8, path);
+    if (cfg.config_path) |old| allocator.free(old);
+    cfg.config_path = owned_path;
+    return cfg;
 }
 
 /// Non-interactive CLI subcommands must dispatch before calling this loader
 /// (CFG-HST-001.I7).
 ///
-/// @implements(CFG-HST-001#b6be93f3)
+/// @implements(CFG-HST-001#a4664efb)
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.I2#915cc4fe)
+/// @implements(CFG-HST-001.I2#accaa3f9)
 /// @implements(CFG-HST-001.I7#707625c5)
 /// @implements(CFG-HST-001.S1#4262e7cf)
 /// @implements(CFG-HST-001.S2#b33ef902)
@@ -332,6 +430,250 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, env: Env) Error!HostConfig
     }
     if (path) |p| return loadFromPath(io, allocator, p, env);
     return HostConfig.defaults(allocator, env);
+}
+
+/// Atomically persists `"theme"` to the host config file (`CFG-HST-001.I8`),
+/// preserving all other configured JSON fields. Writes a temp file in the same
+/// directory, fsyncs it, then renames it over the target.
+/// @implements(CFG-HST-001.I8#473dd7de)
+/// @implements(CFG-HST-001.I6#55d659b1)
+pub fn saveTheme(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    theme_name: []const u8,
+) Error!void {
+    if (!isValidThemeName(theme_name)) return error.InvalidThemeName;
+    if (path.len == 0) return error.ConfigWriteFailed;
+    const basename = std.fs.path.basename(path);
+    if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) {
+        return error.ConfigWriteFailed;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    var value: std.json.Value = .{ .object = .empty };
+    const existing = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena_alloc,
+        .limited(max_config_bytes),
+    ) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ConfigWriteFailed,
+    };
+    if (existing) |text| {
+        value = std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, text, .{
+            .duplicate_field_behavior = .@"error",
+            .ignore_unknown_fields = false,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MalformedJson,
+        };
+    }
+    const object = switch (value) {
+        .object => |*map| map,
+        else => return error.MalformedJson,
+    };
+    if (object.getPtr("theme")) |slot| {
+        slot.* = .{ .string = theme_name };
+    } else {
+        object.put(arena_alloc, "theme", .{ .string = theme_name }) catch return error.OutOfMemory;
+    }
+
+    var out = std.Io.Writer.Allocating.init(arena_alloc);
+    std.json.Stringify.value(value, .{ .whitespace = .indent_2 }, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeAll("\n") catch return error.OutOfMemory;
+    const bytes = out.written();
+
+    const dirname_raw = std.fs.path.dirname(path) orelse ".";
+    const dirname = if (dirname_raw.len == 0) "." else dirname_raw;
+    std.Io.Dir.cwd().createDirPath(io, dirname) catch return error.ConfigWriteFailed;
+
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const temp_name = std.fmt.allocPrint(arena_alloc, ".{s}.tmp.{d}.{d}", .{
+        basename,
+        std.mem.readInt(u64, &random_bytes, .little),
+        config_temp_counter.fetchAdd(1, .monotonic),
+    }) catch return error.OutOfMemory;
+    const temp_path = std.fs.path.join(arena_alloc, &.{ dirname, temp_name }) catch return error.OutOfMemory;
+
+    var file = std.Io.Dir.cwd().createFile(io, temp_path, .{
+        .exclusive = true,
+        .truncate = true,
+        .permissions = .fromMode(0o600),
+    }) catch return error.ConfigWriteFailed;
+    var file_open = true;
+    var temp_exists = true;
+    errdefer {
+        if (file_open) file.close(io);
+        if (temp_exists) std.Io.Dir.cwd().deleteFile(io, temp_path) catch {};
+    }
+
+    file.writeStreamingAll(io, bytes) catch return error.ConfigWriteFailed;
+    file.sync(io) catch return error.ConfigWriteFailed;
+    file.close(io);
+    file_open = false;
+
+    std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), path, io) catch return error.ConfigWriteFailed;
+    temp_exists = false;
+}
+
+test "CFG-HST-001.I2 theme defaults to auto and validates built-in identifiers" {
+    // @test(CFG-HST-001.I2#accaa3f9)
+    const allocator = std.testing.allocator;
+    const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
+    var defaults = try HostConfig.defaults(allocator, env);
+    defer defaults.deinit(allocator);
+    try std.testing.expectEqualStrings("auto", defaults.theme);
+
+    for (builtin_theme_names) |name| {
+        try std.testing.expect(isValidThemeName(name));
+        const json = try std.fmt.allocPrint(allocator, "{{\"theme\":\"{s}\"}}", .{name});
+        defer allocator.free(json);
+        var cfg = try parse(allocator, json, env);
+        defer cfg.deinit(allocator);
+        try std.testing.expectEqualStrings(name, cfg.theme);
+    }
+
+    const invalid = [_][]const u8{ "", "Dark", "solarized", "dark ", "unknown" };
+    for (invalid) |name| {
+        try std.testing.expect(!isValidThemeName(name));
+        const json = try std.fmt.allocPrint(allocator, "{{\"theme\":\"{s}\"}}", .{name});
+        defer allocator.free(json);
+        try std.testing.expectError(error.InvalidThemeName, parse(allocator, json, env));
+    }
+    try std.testing.expectError(error.WrongType, parse(allocator, "{\"theme\":1}", env));
+    try std.testing.expectError(error.WrongType, parse(allocator, "{\"theme\":null}", env));
+}
+
+test "CFG-HST-001.I6 rejects unknown theme names via load error E1" {
+    // @test(CFG-HST-001.E1#9eae27f6)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "perithek");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "perithek/config.json",
+        .data = "{\"theme\":\"nonexistent-theme\"}",
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    try std.testing.expectError(
+        error.InvalidThemeName,
+        load(std.testing.io, allocator, .{ .xdg_config_home = base }),
+    );
+}
+
+test "CFG-HST-001.I8 saveTheme atomically updates theme and preserves all other fields" {
+    // @test(CFG-HST-001.I8#473dd7de)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "perithek");
+    const original =
+        \\{
+        \\  "host_shortcut": "Ctrl+Space",
+        \\  "guest_shortcut": "Alt+V",
+        \\  "bell_alert": true,
+        \\  "vm_shell": "/bin/zsh",
+        \\  "templates_dir": "/opt/tpl",
+        \\  "agents": ["claude", "vibe", "pi"]
+        \\}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "perithek/config.json",
+        .data = original,
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+
+    try saveTheme(std.testing.io, allocator, path, "catppuccin-latte");
+    var cfg = try load(std.testing.io, allocator, .{ .xdg_config_home = base });
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqualStrings("catppuccin-latte", cfg.theme);
+    var buf: [shortcut.Chord.max_canonical_len]u8 = undefined;
+    try std.testing.expectEqualStrings("Ctrl+Space", cfg.host_shortcut.canonical(&buf));
+    try std.testing.expectEqualStrings("Alt+V", cfg.guest_shortcut.canonical(&buf));
+    try std.testing.expect(cfg.bell_alert);
+    try std.testing.expectEqualStrings("/bin/zsh", cfg.vm_shell);
+    try std.testing.expectEqualStrings("/opt/tpl", cfg.templates_dir.?);
+    try std.testing.expectEqual(@as(usize, 3), cfg.agents.len);
+    try std.testing.expectEqualStrings("vibe", cfg.agents[1]);
+
+    // Updating an existing theme keeps a single key and no temp files remain.
+    try saveTheme(std.testing.io, allocator, path, "nord");
+    try saveTheme(std.testing.io, allocator, path, "auto");
+    var cfg2 = try load(std.testing.io, allocator, .{ .xdg_config_home = base });
+    defer cfg2.deinit(allocator);
+    try std.testing.expectEqualStrings("auto", cfg2.theme);
+    var dir = try tmp.dir.openDir(std.testing.io, "perithek", .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var entries: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        entries += 1;
+        try std.testing.expectEqualStrings("config.json", entry.name);
+    }
+    try std.testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "CFG-HST-001.I8 saveTheme creates missing config file and parent directories" {
+    // @test(CFG-HST-001.I8#473dd7de)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+    try saveTheme(std.testing.io, allocator, path, "gruvbox-light");
+    const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+    defer allocator.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("gruvbox-light", parsed.value.object.get("theme").?.string);
+}
+
+test "CFG-HST-001.I8 and E2 saveTheme rejects invalid names and leaves malformed/failed targets intact" {
+    // @test(CFG-HST-001.I8#473dd7de)
+    // @test(CFG-HST-001.E1#9eae27f6)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(path);
+
+    try std.testing.expectError(
+        error.InvalidThemeName,
+        saveTheme(std.testing.io, allocator, path, "bogus"),
+    );
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"theme\":" });
+    try std.testing.expectError(
+        error.MalformedJson,
+        saveTheme(std.testing.io, allocator, path, "dark"),
+    );
+    const preserved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+    defer allocator.free(preserved);
+    try std.testing.expectEqualStrings("{\"theme\":", preserved);
+
+    // A directory as target path fails cleanly without modifying it.
+    try tmp.dir.createDirPath(std.testing.io, "dir-target");
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/dir-target", .{base});
+    defer allocator.free(dir_path);
+    try std.testing.expectError(
+        error.ConfigWriteFailed,
+        saveTheme(std.testing.io, allocator, dir_path, "dark"),
+    );
 }
 
 test "CFG-HST-001.I1 resolves XDG config path with HOME fallback" {
@@ -416,7 +758,7 @@ test "CFG-HST-001.I1 loads config from HOME fallback when XDG is empty" {
 }
 
 test "CFG-HST-001.I2 defaults and strict unknown-key rejection" {
-    // @test(CFG-HST-001.I2#915cc4fe)
+    // @test(CFG-HST-001.I2#accaa3f9)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var cfg = try HostConfig.defaults(allocator, env);
@@ -575,7 +917,7 @@ test "CFG-HST-001.I5 property: differently cased duplicates always reject" {
 }
 
 test "CFG-HST-001.I6 validates vm_shell and templates_dir via security path rules" {
-    // @test(CFG-HST-001.I6#398543fb)
+    // @test(CFG-HST-001.I6#55d659b1)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var good = try parse(
@@ -688,7 +1030,7 @@ test "CFG-HST-001.S2 loads all six configured values from JSON file" {
 }
 
 test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid config" {
-    // @test(CFG-HST-001.E1#5205c55f)
+    // @test(CFG-HST-001.E1#9eae27f6)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -754,7 +1096,7 @@ test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid conf
 }
 
 test "CFG-HST-001.I2 default agents and agents JSON parsing" {
-    // @test(CFG-HST-001.I2#915cc4fe)
+    // @test(CFG-HST-001.I2#accaa3f9)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -795,7 +1137,7 @@ test "CFG-HST-001.I2 default agents and agents JSON parsing" {
 }
 
 test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
-    // @test(CFG-HST-001.I6#398543fb)
+    // @test(CFG-HST-001.I6#55d659b1)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
@@ -859,7 +1201,7 @@ test "CFG-HST-001.I6 validates agents as unique shell-safe identifiers" {
 }
 
 test "CFG-HST-001.I6 rejects zsh and fish reserved keywords" {
-    // @test(CFG-HST-001.I6#398543fb)
+    // @test(CFG-HST-001.I6#55d659b1)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const keywords = [_][]const u8{
@@ -874,7 +1216,7 @@ test "CFG-HST-001.I6 rejects zsh and fish reserved keywords" {
 }
 
 test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifier rules" {
-    // @test(CFG-HST-001.I6#398543fb)
+    // @test(CFG-HST-001.I6#55d659b1)
     const testutil = @import("testutil");
     const Runner = struct {
         var reserved_hits: usize = 0;
@@ -935,8 +1277,33 @@ test "CFG-HST-001.I6 property: wrapper agent acceptance matches strict identifie
     try std.testing.expect(Runner.perithek_hits > 0);
 }
 
+test "CFG-HST-001.I8 OOM: saveTheme frees all allocations on failure" {
+    // @test(CFG-HST-001.I8#473dd7de)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "perithek");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "perithek/config.json",
+        .data = "{\"bell_alert\":true,\"agents\":[\"claude\",\"vibe\"],\"theme\":\"auto\"}",
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/perithek/config.json", .{base});
+    defer allocator.free(path);
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, p: []const u8) !void {
+            saveTheme(std.testing.io, a, p, "nord") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.TestUnexpectedResult,
+            };
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{path});
+}
+
 test "CFG-HST-001 OOM: parse with agents frees allocations on failure" {
-    // @test(CFG-HST-001.I2#915cc4fe)
+    // @test(CFG-HST-001.I2#accaa3f9)
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const Runner = struct {
         fn run(allocator: std.mem.Allocator, e: Env) !void {

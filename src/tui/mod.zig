@@ -7,8 +7,10 @@ pub const terminal = @import("terminal");
 /// TUI domain module (TUI-NAV-001, TUI-NAV-002, TUI-BAR-001, TUI-OSC-001).
 pub const domain_name = "tui";
 
-/// Unified truecolor palette tokens (layout-and-tokens.md §4).
+/// Unified themeable palette tokens (layout-and-tokens.md §4, TUI-THM-001).
 pub const tokens = @import("tokens.zig");
+/// Interactive `[t]` Theme picker modal.
+pub const theme_dialog = @import("theme_dialog.zig");
 /// Focus state machine, menu dock, and input router.
 pub const focus = @import("focus.zig");
 /// Host action menu dock and chrome layout.
@@ -28,6 +30,7 @@ pub const session = @import("session.zig");
 
 test {
     _ = tokens;
+    _ = theme_dialog;
     _ = focus;
     _ = menu;
     _ = router;
