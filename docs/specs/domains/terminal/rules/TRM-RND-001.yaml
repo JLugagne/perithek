@@ -2,16 +2,17 @@ id: TRM-RND-001
 domain: terminal
 title: Headless VT emulation and TUI viewport display
 status: validated
-rev: 5
-validated_hash: 8cf23ba6
-glossary_hash: b8079385
+rev: 6
+validated_hash: e5595f0b
+glossary_hash: ce35106f
 statement: |
-  Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the agent PTY viewport, the centered floating VM window, and the startup splash screen through libvaxis.
+  Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the agent PTY viewport, the docked split console pane, the centered floating VM window, and the startup splash screen through libvaxis.
   The renderer must support truecolor, host mouse capture with PTY forwarding, bracketed paste, synchronized output, and resize geometry that reserves one row for the status bar.
 terms:
   - agent
   - agent PTY
   - VM console PTY
+  - split console PTY
   - active PTY
   - VT emulator
   - viewport
@@ -19,9 +20,9 @@ terms:
   - splash screen
 invariants:
   - id: TRM-RND-001.I1
-    text: For a host terminal of width W and height H (H >= 2), the agent PTY viewport and TIOCSWINSZ size are W by H - 1. When W >= 24 and H >= 10, the VM console PTY renders inside a bordered centered floating VM window over the visible agent viewport with outer margins margin_x = max(2, W / 12) and margin_y = max(1, (H - 1) / 10), and receives inner TIOCSWINSZ size (W - 2 * margin_x - 2) by ((H - 1) - 2 * margin_y - 2). When W < 24 or H < 10, the VM console PTY falls back to full viewport W by H - 1.
+    text: For a host terminal of width W and height H (H >= 2), when no docked split console is visible, the agent PTY viewport and TIOCSWINSZ size are W by H - 1. When the docked split console PTY is visible, perithek splits W by H - 1 along the configured split position (bottom, top, left, or right) and split_size_percent (20..70, default 35) with a 1-cell themed header/divider highlighting the focused pane, and applies exact TIOCSWINSZ sizes to both the agent PTY and split console PTY (falling back cleanly to single-pane display if either pane would fall below 4 rows or 16 columns). When W >= 24 and H >= 10, the floating VM console PTY renders inside a bordered centered floating VM window over the background panes with outer margins margin_x = max(2, W / 12) and margin_y = max(1, (H - 1) / 10), and receives inner TIOCSWINSZ size (W - 2 * margin_x - 2) by ((H - 1) - 2 * margin_y - 2).
   - id: TRM-RND-001.I2
-    text: Every host SIGWINCH event resizes the agent PTY and its VT emulator to W by H - 1, and resizes any open VM console PTY and its VT emulator to the computed floating VM window inner size.
+    text: Every host SIGWINCH event, split toggle, or live split position/size change recomputes pane geometry and resizes the agent PTY, any open split console PTY, any open floating VM console PTY, and their VT emulators to their exact inner cell dimensions.
   - id: TRM-RND-001.I3
     text: Cell attributes, 24-bit RGB truecolor values, cursor position, and cursor style transfer faithfully from libghostty-vt to libvaxis.
   - id: TRM-RND-001.I4
@@ -31,7 +32,7 @@ invariants:
   - id: TRM-RND-001.I6
     text: Perithek writes terminal capability and state query replies from libghostty-vt (DSR, DA, OSC 10/11) back to the source PTY master fd. This prevents TUI agents from probe stalls.
   - id: TRM-RND-001.I7
-    text: Before the agent PTY emits its first output byte, perithek renders a centered splash screen in the viewport. Before the VM console PTY emits its first output byte, perithek renders the centered splash screen inside the floating VM window. Each splash screen displays the perithek logo in 24-bit truecolor Unicode half-blocks and one sanitized status line. Small panes render a compact text fallback. The splash screen clears on the first PTY output byte.
+    text: Before the agent PTY emits its first output byte, perithek renders a centered splash screen in the viewport. Before the floating VM console PTY or docked split console PTY emits its first output byte, perithek renders the centered splash screen inside its pane. Each splash screen displays the perithek logo in 24-bit truecolor Unicode half-blocks and one sanitized status line. Small panes render a compact text fallback. The splash screen clears on the first PTY output byte.
 scenarios:
   - id: TRM-RND-001.S1
     given: The host terminal window has 120 columns and 40 rows.

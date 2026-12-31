@@ -2,9 +2,9 @@ id: TUI-NTF-001
 domain: tui
 title: Bottom-right notification toast overlay
 status: validated
-rev: 2
+rev: 3
 validated_hash: f99584ce
-glossary_hash: 1d109270
+glossary_hash: 0c2c091e
 statement: |
   Perithek must display compact toast card overlays in the bottom-right corner above the status bar when live alerts or approvals arrive.
   Toast cards must never capture keyboard focus and must allow a host-user left mouse click to open the Notifications and Approvals modal dialog.

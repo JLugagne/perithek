@@ -2,9 +2,9 @@ id: CFG-HST-001
 domain: config
 title: Host JSON configuration load, defaults, and validation
 status: validated
-rev: 4
-validated_hash: a4664efb
-glossary_hash: 34ca6d18
+rev: 5
+validated_hash: dc0b85c8
+glossary_hash: 712d675b
 statement: |
   Perithek must read optional host configuration from the host config file in JSON format with std.json.
   When the host config file is absent, perithek must apply built-in defaults for shortcuts, bell alert, VM shell, templates directory, and wrapper agents.
@@ -12,6 +12,9 @@ terms:
   - host config file
   - host shortcut
   - guest shortcut
+  - split shortcut
+  - split position
+  - focus shortcut
   - bell alert
   - VM shell
   - templates directory
@@ -20,17 +23,17 @@ invariants:
   - id: CFG-HST-001.I1
     text: Perithek resolves the host config file as $XDG_CONFIG_HOME/perithek/config.json, or $HOME/.config/perithek/config.json when XDG_CONFIG_HOME is empty. If both XDG_CONFIG_HOME and HOME are empty, perithek uses built-in defaults.
   - id: CFG-HST-001.I2
-    text: JSON keys are strictly snake_case ("host_shortcut", "guest_shortcut", "bell_alert", "vm_shell", "templates_dir", "agents", "theme"), and perithek rejects unknown keys. Built-in defaults are "Alt+H", "Alt+G", false, "bash", the default templates directory from CFG-HST-001.I3, ["claude", "opencode"], and "auto".
+    text: JSON keys are strictly snake_case ("host_shortcut", "guest_shortcut", "split_shortcut", "split_position", "split_size_percent", "focus_up_shortcut", "focus_down_shortcut", "focus_left_shortcut", "focus_right_shortcut", "bell_alert", "vm_shell", "templates_dir", "agents", "theme"), and perithek rejects unknown keys. Built-in defaults are "Alt+M", "Alt+I", "Alt+H", "bottom", 35, "Alt+Up", "Alt+Down", "Alt+Left", "Alt+Right", false, "bash", the default templates directory from CFG-HST-001.I3, ["claude", "opencode"], and "auto".
   - id: CFG-HST-001.I3
     text: The default templates directory is $XDG_CONFIG_HOME/perithek/templates/, or $HOME/.config/perithek/templates/ when XDG_CONFIG_HOME is empty. If both variables are empty, no default templates directory exists.
   - id: CFG-HST-001.I4
-    text: Shortcut parse logic is case-insensitive on modifiers and key names. Valid chords are "Alt+<key>" (printable non-space ASCII, Space, Tab, Enter, F1..F12), "Ctrl+<key>" (ASCII letter except I and M, Space, F1..F12), and "Shift+(Tab|F1..F12)". Bare Shift+<printable> is forbidden so normal uppercase input is never intercepted.
+    text: Shortcut parse logic is case-insensitive on modifiers and key names. Valid chords are "Alt+<key>" (printable non-space ASCII, Space, Tab, Enter, Up, Down, Left, Right, F1..F12), "Ctrl+<key>" (ASCII letter except I and M, Space, Up, Down, Left, Right, F1..F12), and "Shift+(Tab|Up|Down|Left|Right|F1..F12)". Bare Shift+<printable> is forbidden so normal uppercase input is never intercepted.
   - id: CFG-HST-001.I5
-    text: The configured host shortcut and guest shortcut must be valid and distinct after canonical normalization.
+    text: All seven configured shortcuts (host shortcut, guest shortcut, split shortcut, and the four focus shortcut bindings) must be valid and pairwise distinct after canonical normalization.
   - id: CFG-HST-001.I6
-    text: The configured vm_shell must be a single executable name or path with zero whitespace that passes SEC-INP-001.I5. The configured templates_dir must pass SEC-INP-001.I5. Every entry in agents must be a unique shell-safe identifier of 1 to 63 ASCII bytes that starts with an ASCII letter, contains only ASCII letters, digits, hyphens, or underscores, and is not a reserved shell keyword or "perithek". The configured color theme must be one of "auto", "dark", "light", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox-dark", "gruvbox-light", "nord", "high-contrast-dark", or "high-contrast-light".
+    text: The configured vm_shell must be a single executable name or path with zero whitespace that passes SEC-INP-001.I5. The configured templates_dir must pass SEC-INP-001.I5. Every entry in agents must be a unique shell-safe identifier of 1 to 63 ASCII bytes that starts with an ASCII letter, contains only ASCII letters, digits, hyphens, or underscores, and is not a reserved shell keyword or "perithek". The configured color theme must be one of "auto", "dark", "light", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox-dark", "gruvbox-light", "nord", "high-contrast-dark", or "high-contrast-light". The configured split position must be "bottom", "top", "left", or "right", and split_size_percent must be an integer from 20 to 70.
   - id: CFG-HST-001.I8
-    text: When the host-user persists an updated color theme from the Theme modal dialog, perithek writes the host config file via an atomic write (temporary file in the same directory, fsync, and rename) and preserves all other configured fields.
+    text: When the host-user persists an updated color theme, split position, split size, or shortcut setting from an interactive modal dialog, perithek writes the host config file via an atomic write (temporary file in the same directory, fsync, and rename) and preserves all other configured fields.
   - id: CFG-HST-001.I7
     text: The host config file never stores secret values. Non-interactive commands completion, init --no-wrappers, --help/-h, and --version dispatch before perithek reads the host config file; init with wrappers reads only the host config file and never local sbxenv.yaml.
 scenarios:
@@ -44,7 +47,7 @@ scenarios:
     then: Perithek applies all six configured values.
 errors:
   - id: CFG-HST-001.E1
-    when: The host config file is unreadable (other than absent) or has malformed JSON, unknown keys, or wrong value types. This error also triggers on invalid shortcut syntax, identical shortcuts, an invalid vm_shell or templates_dir, an unknown color theme name, or invalid or duplicate entries in agents.
+    when: The host config file is unreadable (other than absent) or has malformed JSON, unknown keys, or wrong value types. This error also triggers on invalid shortcut syntax, duplicate shortcuts among the seven configured chords, an invalid split position or split_size_percent outside 20..70, an invalid vm_shell or templates_dir, an unknown color theme name, or invalid or duplicate entries in agents.
     response: Perithek prints a concise error to standard error and exits with a non-zero status code before terminal initialization.
 links:
   - type: depends_on

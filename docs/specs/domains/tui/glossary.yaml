@@ -5,7 +5,7 @@ terms:
   - term: modal dialog
     definition: An on-demand interactive overlay opened only by explicit host-user action from the host action menu.
   - term: focus mode
-    definition: The current keyboard destination state. Values are AGENT, VM, MENU, and DIALOG.
+    definition: The current keyboard destination state. Values are AGENT, VM, SPLIT, MENU, and DIALOG.
   - term: status bar
     definition: The single bottom row of the TUI that displays the sandbox name, active focus badge, agent name, and live counters.
   - term: window title

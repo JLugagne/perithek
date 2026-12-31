@@ -2,30 +2,34 @@ id: TUI-NAV-002
 domain: tui
 title: Active PTY key passthrough and shortcut interception
 status: validated
-rev: 2
-validated_hash: 879e53e0
-glossary_hash: 8ae0a412
+rev: 3
+validated_hash: 8a0e4af1
+glossary_hash: feb807a6
 statement: |
-  When focus mode is AGENT or VM, perithek must intercept only the configured host shortcut, guest shortcut, and local VT scrollback keys (TRM-RND-001.I4).
+  When focus mode is AGENT, VM, or SPLIT, perithek must intercept only the configured host shortcut, guest shortcut, split shortcut, active directional focus shortcuts, and local VT scrollback keys (TRM-RND-001.I4).
   Perithek must forward every other keyboard event, control sequence, and bracketed paste payload directly to the active PTY.
 terms:
   - focus mode
 invariants:
   - id: TUI-NAV-002.I1
-    text: In focus mode AGENT or VM, every key event goes verbatim to the active PTY master fd. The only exceptions are the configured shortcuts and Shift+PageUp/Shift+PageDown when VT mouse mode is off (TRM-RND-001.I4).
+    text: In focus mode AGENT, VM, or SPLIT, every key event goes verbatim to the active PTY master fd. The only exceptions are the configured shortcuts (host, guest, split, and directional focus shortcuts when the split console is visible) and Shift+PageUp/Shift+PageDown when VT mouse mode is off (TRM-RND-001.I4).
   - id: TUI-NAV-002.I2
-    text: The guest shortcut in focus mode AGENT or VM toggles between the agent PTY and VM console PTY without PTY passthrough.
+    text: The guest shortcut (default Alt+I) toggles the floating VM console PTY (focus mode VM) and returns to the previous background pane (AGENT or SPLIT) when toggled off. The split shortcut (default Alt+H) toggles the docked split console PTY open (focus mode SPLIT) or hidden (returning focus to AGENT) without PTY passthrough.
   - id: TUI-NAV-002.I3
-    text: The host shortcut never forwards its bytes to the active PTY.
+    text: The host shortcut (default Alt+M) never forwards its bytes to the active PTY. When the docked split console is visible in focus mode AGENT or SPLIT, directional focus shortcuts (defaults Alt+Up, Alt+Down, Alt+Left, Alt+Right) move focus between AGENT and SPLIT according to split_position (bottom, top, left, right) without forwarding bytes to the PTY.
   - id: TUI-NAV-002.I4
-    text: In focus mode MENU, the menu consumes all keyboard events, mouse events, and bracketed paste payloads and sends zero bytes to either PTY.
+    text: In focus mode MENU, the menu consumes all keyboard events, mouse events, and bracketed paste payloads and sends zero bytes to any PTY.
   - id: TUI-NAV-002.I5
-    text: In focus mode DIALOG, keyboard events, mouse events, and bracketed paste payloads go only to the active dialog and never reach either PTY. Perithek consumes the configured host shortcut and guest shortcut without PTY switches, menu opens, or stray text.
+    text: In focus mode DIALOG, keyboard events, mouse events, and bracketed paste payloads go only to the active dialog and never reach any PTY. Perithek consumes all configured navigation shortcuts without PTY switches, menu opens, or stray text (except while recording a new shortcut inside the Settings modal).
 scenarios:
   - id: TUI-NAV-002.S1
-    given: Focus mode is AGENT with default shortcuts Alt+H and Alt+G.
+    given: Focus mode is AGENT with default shortcuts Alt+M, Alt+I, Alt+H, and Alt+Up/Down/Left/Right.
     when: The host-user presses Ctrl+C, Esc, or Alt+X.
     then: Perithek writes the encoded key bytes directly to the agent PTY.
+  - id: TUI-NAV-002.S4
+    given: Split position is bottom and the docked split console PTY is open with focus on AGENT.
+    when: The host-user presses Alt+Down and then Alt+Up.
+    then: Focus switches from AGENT to SPLIT on Alt+Down and back to AGENT on Alt+Up with zero bytes forwarded to either PTY.
   - id: TUI-NAV-002.S2
     given: Focus mode is DIALOG because the Secrets dialog is open.
     when: The host-user pastes a token via bracketed paste into the masked input field.

@@ -3,9 +3,15 @@ terms:
   - term: host config file
     definition: The JSON file at $XDG_CONFIG_HOME/perithek/config.json or $HOME/.config/perithek/config.json.
   - term: host shortcut
-    definition: The configurable key combination that opens or closes the host action menu. Its default is Alt+H.
+    definition: The configurable key combination that opens or closes the host action menu. Its default is Alt+M.
   - term: guest shortcut
-    definition: The configurable key combination that switches focus between the agent PTY and the VM console PTY. Its default is Alt+G.
+    definition: The configurable key combination that toggles the floating VM console PTY. Its default is Alt+I.
+  - term: split shortcut
+    definition: The configurable key combination that toggles the independent docked split console PTY alongside the agent PTY. Its default is Alt+H.
+  - term: split position
+    definition: The configured edge ("bottom", "top", "left", or "right") where the docked split console PTY attaches inside the viewport. Its default is bottom.
+  - term: focus shortcut
+    definition: One of four configurable directional key combinations (focus_up_shortcut, focus_down_shortcut, focus_left_shortcut, focus_right_shortcut; defaults Alt+Up, Alt+Down, Alt+Left, Alt+Right) that move keyboard focus between the agent PTY and docked split console PTY.
   - term: bell alert
     definition: An optional ASCII BEL byte (0x07) that perithek emits to the host terminal when a new approval request arrives.
   - term: VM shell

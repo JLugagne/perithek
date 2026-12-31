@@ -5,9 +5,11 @@ terms:
   - term: agent PTY
     definition: The primary pseudo-terminal on the host that runs sbx env run for the active project environment.
   - term: VM console PTY
-    definition: The secondary pseudo-terminal on the host that starts on demand via sbx env exec -it for an interactive shell.
+    definition: The secondary pseudo-terminal on the host that starts on demand via sbx env exec -it for the floating interactive shell.
+  - term: split console PTY
+    definition: The independent third pseudo-terminal on the host that starts on demand via sbx env exec -it for the docked split interactive shell alongside the agent PTY.
   - term: active PTY
-    definition: The pseudo-terminal that currently receives keyboard input and occupies the viewport. It is either the agent PTY or the VM console PTY.
+    definition: The pseudo-terminal that currently receives keyboard input. It is the agent PTY, the VM console PTY, or the split console PTY.
   - term: VT emulator
     definition: The headless in-memory libghostty-vt instance that parses terminal byte streams for one PTY.
   - term: viewport
