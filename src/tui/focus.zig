@@ -116,7 +116,7 @@ pub const Decision = enum {
 };
 
 /// Pure, allocation-free focus state machine for TUI-NAV-001 and TUI-NAV-002.
-/// @implements(TUI-NAV-001#e6cfeba3)
+/// @implements(TUI-NAV-001#9880c728)
 pub const FocusMachine = struct {
     mode: Focus = .agent,
     return_target: PtyTarget = .agent,
@@ -368,7 +368,7 @@ pub const FocusMachine = struct {
 
     /// Background daemon/agent/timer events never mutate focus or dialog state (SEC-AUT-001).
     /// Returns false if `origin` is not a background origin.
-    /// @implements(TUI-NAV-001.I4#54bd0c09)
+    /// @implements(TUI-NAV-001.I4#eb9a6627)
     pub fn onBackgroundEvent(self: *FocusMachine, origin: security.authz.Origin) bool {
         _ = self;
         return origin != .host_user_key;
@@ -597,7 +597,7 @@ test "TUI-NAV-001 S1 S2 S3 S4 and I4 background events never steal focus" {
     // @test(TUI-NAV-001.S2#8f3d718e)
     // @test(TUI-NAV-001.S3#921a7cc2)
     // @test(TUI-NAV-001.S4#67768b88)
-    // @test(TUI-NAV-001.I4#54bd0c09)
+    // @test(TUI-NAV-001.I4#eb9a6627)
     // S1: AGENT + Alt+H -> MENU, then n -> DIALOG (Network).
     var fm = FocusMachine.init();
     try expectEqual(Decision.open_menu, fm.handleKey(.{ .class = .host_shortcut }));
@@ -711,7 +711,7 @@ test "TUI-NAV-001 recreation locks Esc and shortcuts, recovery-error only r/q, V
 
 test "TUI-NAV-001 VM exit return-target updates across modes and property random walks" {
     // @test(TUI-NAV-001.I3#ea024270)
-    // @test(TUI-NAV-001.I4#54bd0c09)
+    // @test(TUI-NAV-001.I4#eb9a6627)
     const testutil = @import("testutil");
 
     // Deterministic spot checks for VM exit:

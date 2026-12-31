@@ -90,6 +90,7 @@ pub const Dialog = struct {
             dialog.selected = 0;
             dialog.mode = defaultModeFor(&dialog.discovery.items[0]);
         }
+        try dialog.ensureDefaultManualAgent();
         return dialog;
     }
 
@@ -160,6 +161,22 @@ pub const Dialog = struct {
         self.error_text = sanitized;
     }
 
+    fn candidateNeedsManualAgent(candidate: *const templates.Candidate) bool {
+        if (candidate.declared_agent) |declared| {
+            if (declared.len > 0) return false;
+        }
+        return true;
+    }
+
+    fn ensureDefaultManualAgent(self: *Dialog) Error!void {
+        if (self.options.cli_agent != null) return;
+        if (self.manual_agent.len > 0) return;
+        const candidate = self.selectedCandidate() orelse return;
+        if (!candidateNeedsManualAgent(candidate)) return;
+        if (self.options.agents.len == 0) return;
+        try self.setManualAgent(self.options.agents[0]);
+    }
+
     fn moveSelection(self: *Dialog, delta: isize) Error!void {
         if (self.discovery.items.len == 0) return;
         const len_i: isize = @intCast(self.discovery.items.len);
@@ -170,6 +187,7 @@ pub const Dialog = struct {
         self.editing_agent = false;
         self.edit_len = 0;
         self.clearError();
+        try self.ensureDefaultManualAgent();
     }
 
     fn beginEditingAgent(self: *Dialog) Error!void {
@@ -361,32 +379,52 @@ pub const Dialog = struct {
         const border_fg = tui.tokens.dialog_border_color;
         var col: u16 = 0;
         while (col < win.width) : (col += 1) {
+            const top_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+            const bottom_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{2570}" else if (col == win.width - 1) "\u{256F}" else "\u{2500}";
             win.writeCell(col, 0, .{
-                .char = .{ .grapheme = "-", .width = 1 },
+                .char = .{ .grapheme = top_glyph, .width = 1 },
                 .style = .{ .fg = border_fg.toVaxis(), .bg = bg.toVaxis(), .bold = true },
             });
             win.writeCell(col, win.height - 1, .{
-                .char = .{ .grapheme = "-", .width = 1 },
+                .char = .{ .grapheme = bottom_glyph, .width = 1 },
                 .style = .{ .fg = border_fg.toVaxis(), .bg = bg.toVaxis(), .bold = true },
             });
         }
         var row_index: u16 = 1;
         while (row_index + 1 < win.height) : (row_index += 1) {
             win.writeCell(0, row_index, .{
-                .char = .{ .grapheme = "|", .width = 1 },
+                .char = .{ .grapheme = "\u{2502}", .width = 1 },
                 .style = .{ .fg = border_fg.toVaxis(), .bg = bg.toVaxis(), .bold = true },
             });
-            win.writeCell(win.width - 1, row_index, .{
-                .char = .{ .grapheme = "|", .width = 1 },
-                .style = .{ .fg = border_fg.toVaxis(), .bg = bg.toVaxis(), .bold = true },
-            });
+            if (win.width > 1) {
+                win.writeCell(win.width - 1, row_index, .{
+                    .char = .{ .grapheme = "\u{2502}", .width = 1 },
+                    .style = .{ .fg = border_fg.toVaxis(), .bg = bg.toVaxis(), .bold = true },
+                });
+            }
         }
 
         if (win.width < 6 or win.height < 8) return;
-        const inner_x: u16 = 1;
-        const inner_w: u16 = win.width - 2;
+        const inner_x: u16 = 2;
+        const inner_w: u16 = win.width - 4;
+        if (inner_w == 0) return;
 
-        const title = "Startup template selection";
+        const body_top: u16 = 3;
+        const split_rows = win.height >= 9;
+        const footer_row: u16 = win.height - 2;
+        const status_row: u16 = if (split_rows) win.height - 3 else win.height - 2;
+        const badge_row: u16 = if (split_rows) win.height - 4 else win.height - 3;
+        const message_row: u16 = footer_row;
+        const body_end: u16 = badge_row;
+        const list_rows: usize = if (body_end > body_top) body_end - body_top else 0;
+
+        const title = if (self.discovery.items.len > list_rows and list_rows > 0) blk: {
+            break :blk std.fmt.allocPrint(
+                arena,
+                "Startup template selection  {d}/{d}",
+                .{ self.selected + 1, self.discovery.items.len },
+            ) catch return error.OutOfMemory;
+        } else "Startup template selection";
         try drawText(win, arena, inner_x, 1, title, inner_w, fg, bg, true);
 
         if (self.discovery.templates_dir_absent) {
@@ -402,11 +440,6 @@ pub const Dialog = struct {
             try drawText(win, arena, inner_x, 2, hint, inner_w, tui.tokens.warning_color, bg, false);
         }
 
-        const body_top: u16 = 3;
-        const badge_row: u16 = win.height - 3;
-        const message_row: u16 = win.height - 2;
-        const body_end: u16 = badge_row;
-
         const left_w: u16 = @min(@max(@as(u16, 8), inner_w / 3), inner_w -| 1);
         const sep_x: u16 = inner_x + left_w;
         const right_x: u16 = sep_x + 1;
@@ -415,12 +448,11 @@ pub const Dialog = struct {
         var body_row = body_top;
         while (body_row < body_end) : (body_row += 1) {
             win.writeCell(sep_x, body_row, .{
-                .char = .{ .grapheme = "|", .width = 1 },
+                .char = .{ .grapheme = "\u{2502}", .width = 1 },
                 .style = .{ .fg = border_fg.toVaxis(), .bg = bg.toVaxis() },
             });
         }
 
-        const list_rows: usize = body_end - body_top;
         if (list_rows > 0 and self.discovery.items.len > 0) {
             const start = if (self.selected >= list_rows) self.selected - list_rows + 1 else 0;
             for (self.discovery.items[start..], 0..) |*candidate, i| {
@@ -499,8 +531,9 @@ pub const Dialog = struct {
 
         if (self.error_text) |error_raw| {
             const error_clean = security.display.sanitizeUiText(arena, error_raw) catch return error.OutOfMemory;
-            try drawText(win, arena, inner_x, message_row, error_clean, inner_w, tui.tokens.danger_color, bg, true);
-        } else {
+            try drawText(win, arena, inner_x, status_row, error_clean, inner_w, tui.tokens.danger_color, bg, true);
+        }
+        if (split_rows or self.error_text == null) {
             const hint = "Up/Down move  Tab mode  a agent  Enter select  Esc cancel";
             try drawText(win, arena, inner_x, message_row, hint, inner_w, tui.tokens.text_secondary, bg, false);
         }
@@ -948,8 +981,6 @@ test "FLD-TPL-001.I3 dialog cycles presets and edits any open-ended agent name i
     });
     defer dialog.deinit();
     try std.testing.expect(dialog.canEditAgent());
-    try std.testing.expectEqualStrings("", dialog.resolvedAgent());
-    _ = try dialog.handleKey(std.testing.io, .{ .char = 'a' });
     try std.testing.expectEqualStrings("claude", dialog.resolvedAgent());
     _ = try dialog.handleKey(std.testing.io, .{ .char = 'a' });
     try std.testing.expectEqualStrings("opencode", dialog.resolvedAgent());
@@ -1211,6 +1242,11 @@ test "FLD-TPL-001.E2 I3 S3 vaxis dialog renders two panes, badges, sanitized wid
     var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(allocator);
     try dialog.renderIntoWindow(makeWindow(&screen));
+    try std.testing.expectEqualStrings("\u{256D}", screen.readCell(0, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256E}", screen.readCell(99, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{2570}", screen.readCell(0, 23).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256F}", screen.readCell(99, 23).?.char.grapheme);
+    try std.testing.expectEqualStrings(" ", screen.readCell(1, 1).?.char.grapheme);
     const text = try screenText(allocator, &screen);
     defer allocator.free(text);
     try expectDisplaySafe(text);
@@ -1268,6 +1304,30 @@ test "FLD-TPL-001.E2 I3 S3 vaxis dialog renders two panes, badges, sanitized wid
             }
         }
     }
+}
+
+test "FLD-TPL-001.I3 Minimal blank defaults manual agent to first preset so Enter selects immediately" {
+    // @test(FLD-TPL-001.I3#cb69dfaa)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    const local_path = try testAbsPath(&tmp, allocator, "work/sbxenv.yaml");
+    defer allocator.free(local_path);
+    const presets = [_][]const u8{ "claude", "opencode" };
+    var dialog = try Dialog.init(allocator, std.testing.io, .{
+        .agents = &presets,
+        .workdir_basename = "api",
+        .local_path = local_path,
+    });
+    defer dialog.deinit();
+    try std.testing.expectEqualStrings("Minimal blank", dialog.selectedCandidate().?.display_name);
+    try std.testing.expectEqualStrings("claude", dialog.resolvedAgent());
+    const outcome = try dialog.handleKey(std.testing.io, .enter);
+    try std.testing.expectEqual(Outcome.selected, outcome);
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "work/sbxenv.yaml", allocator, .limited(1024 * 1024));
+    defer allocator.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, "agent: claude") != null);
 }
 
 test "FLD-TPL-001.I3 property: dialog navigation always keeps valid selection and mode invariants" {

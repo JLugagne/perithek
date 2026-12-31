@@ -75,10 +75,24 @@ pub const Row = struct {
     }
 };
 
+/// Inclusive-start/exclusive-end rendered column span for a status bar hitbox.
+pub const ColSpan = struct {
+    start: u16,
+    end: u16,
+};
+
+/// Exact rendered column hitboxes for the approval and unread counters on row `H - 1`.
+pub const Hitboxes = struct {
+    row: u16 = 0,
+    apr: ?ColSpan = null,
+    unread: ?ColSpan = null,
+};
+
 /// Reusable status bar renderer retaining grapheme slices in an arena across
 /// `drawIntoWindow` calls (same lifetime model as `terminal.viewport.Viewport`).
 pub const StatusBarRenderer = struct {
     arena: std.heap.ArenaAllocator,
+    hitboxes: Hitboxes = .{},
 
     pub fn init(allocator: std.mem.Allocator) StatusBarRenderer {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -89,16 +103,33 @@ pub const StatusBarRenderer = struct {
         self.* = undefined;
     }
 
+    /// True iff `(col, row)` falls inside the rendered approval or unread counter
+    /// hitbox recorded during the last `drawIntoWindow` (`TUI-BAR-001.I5`).
+    /// @implements(TUI-BAR-001.I5#7c76be02)
+    pub fn hitTestApprovalsOrUnread(self: *const StatusBarRenderer, col: u16, row: u16) bool {
+        if (row != self.hitboxes.row) return false;
+        if (self.hitboxes.apr) |span| {
+            if (col >= span.start and col < span.end) return true;
+        }
+        if (self.hitboxes.unread) |span| {
+            if (col >= span.start and col < span.end) return true;
+        }
+        return false;
+    }
+
     /// Draw the status bar into the bottom row (`H - 1`) of `win`.
     /// @implements(TUI-BAR-001.I1#58e6563a)
     /// @implements(TUI-BAR-001.I4#42ff08dd)
     pub fn drawIntoWindow(self: *StatusBarRenderer, win: vaxis.Window, state: *const StatusBarState) Error!void {
+        self.hitboxes = .{};
         if (win.height == 0 or win.width == 0) return;
+        const host_row: u16 = @intCast(@max(@as(i32, win.y_off) + @as(i32, win.height) - 1, 0));
+        self.hitboxes.row = host_row;
         _ = self.arena.reset(.retain_capacity);
         const allocator = self.arena.allocator();
         const cells = allocator.alloc(Cell, win.width) catch return error.OutOfMemory;
         for (cells) |*cell| cell.* = .{};
-        try fillRow(allocator, allocator, cells, state);
+        try fillRow(allocator, allocator, cells, state, &self.hitboxes);
         const child = win.child(.{
             .x_off = 0,
             .y_off = win.height - 1,
@@ -318,6 +349,34 @@ fn drawBadge(cells: []Cell, arena: std.mem.Allocator, mode: focus.Focus) Error!v
     _ = try drawText(cells, arena, &col, badge_text, style.fg, style.bg, true, @min(cells.len, badge_width));
 }
 
+fn recordSegSpans(
+    segs: []const Seg,
+    start_col: usize,
+    cells_len: usize,
+    apr_idx: usize,
+    unread_idx: usize,
+    hitboxes: ?*Hitboxes,
+) void {
+    const hb = hitboxes orelse return;
+    const sep_w = displayWidth(separator);
+    var col = start_col;
+    for (segs, 0..) |seg, idx| {
+        if (idx > 0) {
+            col += sep_w;
+            if (col >= cells_len) return;
+        }
+        if (col >= cells_len) return;
+        const seg_w = displayWidth(seg.text);
+        const drawn = @min(seg_w, cells_len - col);
+        if (drawn > 0) {
+            if (idx == apr_idx) hb.apr = .{ .start = @intCast(col), .end = @intCast(col + drawn) };
+            if (idx == unread_idx) hb.unread = .{ .start = @intCast(col), .end = @intCast(col + drawn) };
+        }
+        col += drawn;
+        if (col >= cells_len) return;
+    }
+}
+
 fn renderStandard(
     cells: []Cell,
     arena: std.mem.Allocator,
@@ -328,6 +387,7 @@ fn renderStandard(
     apr: []const u8,
     unread: []const u8,
     hints: []const u8,
+    hitboxes: ?*Hitboxes,
 ) Error!void {
     try drawBadge(cells, arena, state.focus);
 
@@ -381,8 +441,14 @@ fn renderStandard(
         } else if (budget > 0) {
             try drawTextTruncated(cells, arena, &col, sbx, tokens.text_primary, tokens.bar_bg, true, budget);
         }
+        const apr_idx: usize = if (state.offline) 1 else 0;
+        const unread_idx: usize = apr_idx + 1;
+        recordSegSpans(right_segs, right_start, width, apr_idx, unread_idx, hitboxes);
         try drawSegsAt(cells, arena, right_start, right_segs);
     } else if (width > 10) {
+        const apr_idx: usize = if (state.offline) 1 else 0;
+        const unread_idx: usize = apr_idx + 1;
+        recordSegSpans(right_segs, 10, width, apr_idx, unread_idx, hitboxes);
         try drawSegsClipped(cells, arena, 10, right_segs);
     }
 }
@@ -394,6 +460,7 @@ fn renderNarrow(
     sbx: []const u8,
     apr: []const u8,
     unread_short: []const u8,
+    hitboxes: ?*Hitboxes,
 ) Error!void {
     try drawBadge(cells, arena, state.focus);
     const offline_seg = Seg{ .text = "OFFLINE", .fg = tokens.danger_color, .bg = tokens.danger_bg, .bold = true };
@@ -422,8 +489,14 @@ fn renderNarrow(
         if (text_avail > 0) {
             try drawTextTruncated(cells, arena, &col, sbx, tokens.text_primary, tokens.bar_bg, true, text_avail);
         }
+        const apr_idx: usize = if (state.offline) 1 else 0;
+        const unread_idx: usize = apr_idx + 1;
+        recordSegSpans(right_segs, right_start, width, apr_idx, unread_idx, hitboxes);
         try drawSegsAt(cells, arena, right_start, right_segs);
     } else if (width > 10) {
+        const apr_idx: usize = if (state.offline) 1 else 0;
+        const unread_idx: usize = apr_idx + 1;
+        recordSegSpans(right_segs, 10, width, apr_idx, unread_idx, hitboxes);
         try drawSegsClipped(cells, arena, 10, right_segs);
     }
 }
@@ -433,6 +506,7 @@ fn fillRow(
     arena: std.mem.Allocator,
     cells: []Cell,
     state: *const StatusBarState,
+    hitboxes: ?*Hitboxes,
 ) Error!void {
     const sbx = security.display.sanitizeUiText(outer_allocator, state.sandbox_name) catch return error.OutOfMemory;
     defer outer_allocator.free(sbx);
@@ -474,14 +548,15 @@ fn fillRow(
     const unread_short = std.fmt.bufPrint(&unread_short_buf, "✕ {d}", .{state.unread_count}) catch "";
 
     if (cells.len >= min_standard_width) {
-        try renderStandard(cells, arena, state, sbx, agent, tpl_buf, apr, unread_full, final_hints);
+        try renderStandard(cells, arena, state, sbx, agent, tpl_buf, apr, unread_full, final_hints, hitboxes);
     } else {
-        try renderNarrow(cells, arena, state, sbx, apr, unread_short);
+        try renderNarrow(cells, arena, state, sbx, apr, unread_short, hitboxes);
     }
 }
 
 /// Render one sanitized, truecolor status bar row of exact width `width`.
-/// @implements(TUI-BAR-001#e6c5ac37)
+/// @implements(TUI-BAR-001#5dabd38e)
+/// @implements(TUI-BAR-001.I5#7c76be02)
 /// @implements(TUI-BAR-001.I1#58e6563a)
 /// @implements(TUI-BAR-001.I2#1d411c0a)
 /// @implements(TUI-BAR-001.I3#91f3e156)
@@ -495,7 +570,7 @@ pub fn renderRow(allocator: std.mem.Allocator, state: *const StatusBarState, wid
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     for (cells) |*cell| cell.* = .{};
-    try fillRow(allocator, arena.allocator(), cells, state);
+    try fillRow(allocator, arena.allocator(), cells, state, null);
     return .{ .cells = cells, .width = width, .arena = arena };
 }
 
@@ -505,6 +580,18 @@ pub fn renderRow(allocator: std.mem.Allocator, state: *const StatusBarState, wid
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
+
+fn rootWindow(screen: *vaxis.Screen) vaxis.Window {
+    return .{
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = screen.width,
+        .height = screen.height,
+        .screen = screen,
+    };
+}
 
 fn expectSafeDisplay(text: []const u8) !void {
     try expect(std.unicode.utf8ValidateSlice(text));
@@ -1017,6 +1104,87 @@ test "TUI-BAR-001.I4 property: UTF-8/wide/combining states render and draw with 
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "TUI-BAR-001.I5 records exact apr/unread column hitboxes on row H-1 standard and narrow" {
+    // @test(TUI-BAR-001.I5#7c76be02)
+    const allocator = std.testing.allocator;
+    const Case = struct { width: u16, state: StatusBarState };
+    const cases = [_]Case{
+        .{ .width = 100, .state = .{
+            .focus = .agent,
+            .sandbox_name = "claude-demo",
+            .agent_name = "claude",
+            .template_name = "zig.yaml",
+            .open_approvals = 2,
+            .unread_count = 5,
+        } },
+        .{ .width = 55, .state = .{
+            .focus = .vm,
+            .sandbox_name = "claude-demo-long-box",
+            .agent_name = "opencode",
+            .offline = true,
+            .open_approvals = 12,
+            .unread_count = 7,
+        } },
+    };
+    for (cases) |case| {
+        var screen = try vaxis.Screen.init(allocator, .{ .rows = 4, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(allocator);
+        var renderer = StatusBarRenderer.init(allocator);
+        defer renderer.deinit();
+        try renderer.drawIntoWindow(rootWindow(&screen), &case.state);
+        const row: u16 = 3;
+        const apr_span = renderer.hitboxes.apr orelse return error.TestUnexpectedResult;
+        const unread_span = renderer.hitboxes.unread orelse return error.TestUnexpectedResult;
+        try expectEqual(row, renderer.hitboxes.row);
+        try std.testing.expect(apr_span.end > apr_span.start);
+        try std.testing.expect(unread_span.end > unread_span.start);
+
+        // Verify exact rendered marker columns and count text inside each span.
+        var apr_marker: ?u16 = null;
+        var unread_marker: ?u16 = null;
+        for (0..screen.width) |col_usize| {
+            const col: u16 = @intCast(col_usize);
+            const g = screen.readCell(col, row).?.char.grapheme;
+            if (std.mem.eql(u8, g, "▲")) apr_marker = col;
+            if (std.mem.eql(u8, g, "✕")) unread_marker = col;
+        }
+        try expectEqual(apr_span.start, apr_marker.?);
+        try expectEqual(unread_span.start, unread_marker.?);
+
+        var apr_buf: [64]u8 = undefined;
+        var used: usize = 0;
+        var col = apr_span.start;
+        while (col < apr_span.end) : (col += 1) {
+            const g = screen.readCell(col, row).?.char.grapheme;
+            @memcpy(apr_buf[used..][0..g.len], g);
+            used += g.len;
+        }
+        const apr_text = apr_buf[0..used];
+        try std.testing.expect(std.mem.startsWith(u8, apr_text, "▲ "));
+        try std.testing.expect(std.mem.endsWith(u8, apr_text, " apr"));
+
+        var unread_buf: [64]u8 = undefined;
+        used = 0;
+        col = unread_span.start;
+        while (col < unread_span.end) : (col += 1) {
+            const g = screen.readCell(col, row).?.char.grapheme;
+            @memcpy(unread_buf[used..][0..g.len], g);
+            used += g.len;
+        }
+        const unread_text = unread_buf[0..used];
+        try std.testing.expect(std.mem.startsWith(u8, unread_text, "✕ "));
+
+        try expect(renderer.hitTestApprovalsOrUnread(apr_span.start, row));
+        try expect(renderer.hitTestApprovalsOrUnread(apr_span.end - 1, row));
+        try expect(!renderer.hitTestApprovalsOrUnread(apr_span.end, row));
+        try expect(renderer.hitTestApprovalsOrUnread(unread_span.start, row));
+        try expect(renderer.hitTestApprovalsOrUnread(unread_span.end - 1, row));
+        try expect(!renderer.hitTestApprovalsOrUnread(unread_span.end, row));
+        try expect(!renderer.hitTestApprovalsOrUnread(apr_span.start, row - 1));
+        try expect(!renderer.hitTestApprovalsOrUnread(0, row));
+    }
 }
 
 test "TUI-BAR-001 status bar render and draw are OOM safe" {

@@ -9,6 +9,7 @@ const focus = @import("focus.zig");
 const menu = @import("menu.zig");
 const router_mod = @import("router.zig");
 const status_bar = @import("status_bar.zig");
+const toast = @import("toast.zig");
 const osc2 = @import("osc2.zig");
 const tokens = @import("tokens.zig");
 
@@ -432,6 +433,11 @@ pub const OverlayState = struct {
     provider: ?*const DialogProvider = null,
     dialog_host: ?*DialogHost = null,
     menu_open: bool = false,
+    toast_stack: ?*toast.ToastStack = null,
+    bar_renderer: ?*status_bar.StatusBarRenderer = null,
+    /// Worker resync generation observed when recreation started; startup
+    /// resync completion waits for a strictly newer generation.
+    recreation_base_generation: ?u64 = null,
 
     /// Build the `Router` overlay sink backed by this state.
     pub fn sink(self: *OverlayState) router_mod.OverlaySink {
@@ -483,6 +489,17 @@ pub const OverlayState = struct {
 
     fn overlayMouse(_: ?*anyopaque, _: focus.Focus, _: terminal.vt.MouseEvent) void {}
 
+    fn hostHitTest(ctx: ?*anyopaque, col: u16, row: u16) bool {
+        const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        if (self.toast_stack) |stack| {
+            if (stack.hitTest(col, row)) return true;
+        }
+        if (self.bar_renderer) |bar| {
+            if (bar.hitTestApprovalsOrUnread(col, row)) return true;
+        }
+        return false;
+    }
+
     fn notice(ctx: ?*anyopaque, note: router_mod.Notice) void {
         const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
         self.handleNotice(note);
@@ -493,6 +510,7 @@ pub const OverlayState = struct {
             .dialog_opened => {
                 if (note.dialog_kind) |kind| {
                     if (kind == .approvals) {
+                        if (self.toast_stack) |stack| stack.clearBlockedOnApprovalsOpen();
                         self.worker.setDialogOpen(true);
                         self.worker.clearUnread();
                         self.osc2_ctl.enterApprovalsDialog() catch {};
@@ -525,6 +543,8 @@ pub const OverlayState = struct {
                 }
             },
             .recreation_started => {
+                self.recreation_base_generation = self.worker.summary().resync_generation;
+                if (self.toast_stack) |stack| stack.clearBlockedOnApprovalsOpen();
                 self.osc2_ctl.resetForRecreation();
                 if (self.provider) |provider| {
                     if (provider.vtable.notice) |notice_fn| {
@@ -556,6 +576,7 @@ pub const OverlayState = struct {
         .dialogPaste = dialogPaste,
         .overlayMouse = overlayMouse,
         .notice = notice,
+        .hostHitTest = hostHitTest,
     };
 };
 
@@ -713,6 +734,98 @@ fn routerIsRecreating(router: *const router_mod.Router) bool {
     return dlg.layer == .recreating;
 }
 
+fn monotonicNowMs(io: std.Io) u64 {
+    const ns = std.Io.Clock.now(.awake, io).nanoseconds;
+    if (ns <= 0) return 0;
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+const max_seen_approvals: usize = 32;
+const approval_id_cap: usize = 128;
+
+const SeenApprovals = struct {
+    ids: [max_seen_approvals][approval_id_cap]u8 = undefined,
+    lens: [max_seen_approvals]usize = @splat(0),
+    count: usize = 0,
+
+    fn clear(self: *SeenApprovals) void {
+        self.count = 0;
+    }
+
+    fn idAt(self: *const SeenApprovals, index: usize) []const u8 {
+        return self.ids[index][0..self.lens[index]];
+    }
+
+    fn contains(self: *const SeenApprovals, id: []const u8) bool {
+        for (0..self.count) |i| {
+            if (std.mem.eql(u8, self.idAt(i), id)) return true;
+        }
+        return false;
+    }
+
+    fn add(self: *SeenApprovals, id: []const u8) void {
+        if (self.contains(id)) return;
+        var slot: usize = undefined;
+        if (self.count < max_seen_approvals) {
+            slot = self.count;
+            self.count += 1;
+        } else {
+            var i: usize = 0;
+            while (i + 1 < max_seen_approvals) : (i += 1) {
+                self.ids[i] = self.ids[i + 1];
+                self.lens[i] = self.lens[i + 1];
+            }
+            slot = max_seen_approvals - 1;
+        }
+        const n = @min(id.len, approval_id_cap);
+        @memcpy(self.ids[slot][0..n], id[0..n]);
+        self.lens[slot] = n;
+    }
+
+    fn removeAt(self: *SeenApprovals, index: usize) void {
+        if (index >= self.count) return;
+        var i = index;
+        while (i + 1 < self.count) : (i += 1) {
+            self.ids[i] = self.ids[i + 1];
+            self.lens[i] = self.lens[i + 1];
+        }
+        self.count -= 1;
+    }
+};
+
+fn approvalListContains(items: []const sandbox.backend.ApprovalRequest, id: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item.id, id)) return true;
+    }
+    return false;
+}
+
+fn isBlockedNetworkEvent(ev: *const sandbox.backend.Event) bool {
+    if (std.mem.eql(u8, ev.event_type, "network.blocked")) return true;
+    return std.mem.eql(u8, ev.event_type, "policy.network") and
+        if (ev.action) |action| std.mem.eql(u8, action, "blocked") else false;
+}
+
+fn isApprovalClosedEvent(ev: *const sandbox.backend.Event) bool {
+    if (std.mem.eql(u8, ev.event_type, "approval.resolved") or
+        std.mem.eql(u8, ev.event_type, "approval.dismissed") or
+        std.mem.eql(u8, ev.event_type, "approval.closed"))
+    {
+        return true;
+    }
+    return ringApprovalEvent(ev) and
+        if (ev.action) |action|
+            std.mem.eql(u8, action, "resolved") or std.mem.eql(u8, action, "dismissed") or std.mem.eql(u8, action, "closed")
+        else
+            false;
+}
+
+fn ringApprovalEvent(ev: *const sandbox.backend.Event) bool {
+    return std.mem.eql(u8, ev.event_type, "policy.approval") or
+        std.mem.eql(u8, ev.event_type, "approval.opened") or
+        std.mem.eql(u8, ev.event_type, "approval.created");
+}
+
 const max_recreation_stdin_drains: usize = 16;
 
 /// Drain queued host stdin bytes while recreation is active so Esc, Alt+H,
@@ -780,6 +893,8 @@ fn runSessionLoop(
 
     var vp = terminal.viewport.Viewport.init(allocator, dims.cols, dims.rows) catch return .{ .exit_code = 1 };
     defer vp.deinit();
+    var splash_renderer = terminal.splash.SplashRenderer.init(allocator);
+    defer splash_renderer.deinit();
 
     var fallback_env_map = std.process.Environ.Map.init(allocator);
     defer fallback_env_map.deinit();
@@ -799,6 +914,11 @@ fn runSessionLoop(
         .x_pixel = 0,
         .y_pixel = 0,
     }) catch return .{ .exit_code = 1 };
+    if (!mgr.agentHasOutput()) {
+        const root_win = vx.window();
+        const vp_win = if (vp.layout.paused) root_win else root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
+        splash_renderer.draw(vp_win, request.plan.resolved_agent, request.plan.resolved_name.slice()) catch return .{ .exit_code = 1 };
+    }
     vx.render(&frame_aw.writer) catch return .{ .exit_code = 1 };
     writeFrameAll(request.streams.stdout_fd, frame_aw.written()) catch |err| switch (err) {
         error.WouldBlock => {},
@@ -837,6 +957,13 @@ fn runSessionLoop(
     defer router.deinit();
     var bar_renderer = status_bar.StatusBarRenderer.init(allocator);
     defer bar_renderer.deinit();
+    var toast_stack = toast.ToastStack.init(allocator);
+    defer toast_stack.deinit();
+    overlay_state.toast_stack = &toast_stack;
+    overlay_state.bar_renderer = &bar_renderer;
+
+    var guest_label_buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
+    const guest_label = request.host_config.guest_shortcut.canonical(&guest_label_buf);
 
     var bar_state = status_bar.StatusBarState{
         .sandbox_name = request.plan.resolved_name.slice(),
@@ -869,6 +996,8 @@ fn runSessionLoop(
 
     var last_approval_epoch: u64 = 0;
     var last_network_log_generation: u64 = 0;
+    var last_offline: ?bool = null;
+    var seen_approvals = SeenApprovals{};
     var iterations: usize = 0;
 
     while (true) {
@@ -950,25 +1079,67 @@ fn runSessionLoop(
         }
 
         const sum = worker.summary();
+        const now_ms = monotonicNowMs(request.io);
         if (!osc2_ctl.startupComplete()) {
-            if (sum.initialized and sum.resync_generation > 0) {
+            const startup_ready = sum.initialized and if (overlay_state.recreation_base_generation) |base|
+                sum.resync_generation > base
+            else
+                sum.resync_generation > 0;
+            if (startup_ready) {
                 if (worker.cloneApprovals(allocator)) |items| {
                     defer sandbox.backend.freeItems(sandbox.backend.ApprovalRequest, allocator, items);
                     osc2_ctl.completeStartupResync(items) catch {};
                     last_approval_epoch = sum.approval_epoch;
+                    seen_approvals.clear();
+                    for (items) |item| seen_approvals.add(item.id);
+                    overlay_state.recreation_base_generation = null;
                 } else |_| {}
             }
         } else if (sum.approval_epoch != last_approval_epoch) {
             if (worker.cloneApprovals(allocator)) |items| {
                 defer sandbox.backend.freeItems(sandbox.backend.ApprovalRequest, allocator, items);
+                for (items) |item| {
+                    if (!seen_approvals.contains(item.id)) {
+                        toast_stack.pushApproval(item.id, item.title);
+                        seen_approvals.add(item.id);
+                    }
+                }
+                var seen_i: usize = 0;
+                while (seen_i < seen_approvals.count) {
+                    const sid = seen_approvals.idAt(seen_i);
+                    if (!approvalListContains(items, sid)) {
+                        toast_stack.resolveApproval(sid);
+                        seen_approvals.removeAt(seen_i);
+                        continue;
+                    }
+                    seen_i += 1;
+                }
                 osc2_ctl.observeApprovals(items) catch {};
                 last_approval_epoch = sum.approval_epoch;
             } else |_| {}
         }
+        if (osc2_ctl.startupComplete()) {
+            if (last_offline) |was_offline| {
+                if (!was_offline and sum.offline) {
+                    const detail = if (sum.offline_detail.len > 0)
+                        sum.offline_detail
+                    else if (sum.offline_label.len > 0)
+                        sum.offline_label
+                    else
+                        "daemon unavailable";
+                    var diag_buf: [256]u8 = undefined;
+                    const diag = std.fmt.bufPrint(&diag_buf, "sandboxd offline: {s}", .{detail}) catch "sandboxd offline";
+                    toast_stack.pushDiagnostic(diag, now_ms);
+                }
+            }
+            last_offline = sum.offline;
+        }
         if (sum.initialized and sum.resync_generation != last_network_log_generation) {
             if (dialog_host.refreshBlockedHosts()) last_network_log_generation = sum.resync_generation;
         }
-        _ = drainLiveEvents(worker, dialog_provider, &dialog_host);
+        const live_toasts_enabled = osc2_ctl.startupComplete();
+        _ = drainLiveEvents(worker, dialog_provider, &dialog_host, &toast_stack, now_ms, live_toasts_enabled);
+        toast_stack.expire(now_ms);
 
         const mode = router.currentFocus();
         bar_state.focus = mode;
@@ -976,8 +1147,26 @@ fn runSessionLoop(
         dialog_host.applyLiveCounters(sum);
 
         const root_win = vx.window();
-        if (displayVt(&mgr, &router)) |vt_state| {
-            const vp_win = if (vp.layout.paused) root_win else root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
+        const vp_win = if (vp.layout.paused) root_win else root_win.child(.{ .height = @min(root_win.height, vp.layout.rows) });
+        const agent_has_output = mgr.agentHasOutput();
+        const show_vm = (mode == .vm or ((mode == .menu or mode == .dialog) and router.returnTarget() == .vm)) and
+            mgr.vmVt() != null;
+        if (!agent_has_output) {
+            splash_renderer.draw(vp_win, request.plan.resolved_agent, request.plan.resolved_name.slice()) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+            };
+        } else if (show_vm) {
+            vp.drawFloatingVmFrame(
+                vp_win,
+                mgr.agentVt(),
+                mgr.vmVt().?,
+                request.plan.resolved_name.slice(),
+                guest_label,
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Failed,
+            };
+        } else if (displayVt(&mgr, &router)) |vt_state| {
             vp.drawIntoWindow(vp_win, vt_state) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Failed,
@@ -1014,6 +1203,11 @@ fn runSessionLoop(
         }
         if (mode == .menu or mode == .dialog) root_win.hideCursor();
 
+        const overlay_open = mode == .menu or mode == .dialog or routerIsRecreating(&router);
+        toast_stack.draw(root_win, root_win.width, root_win.height, overlay_open) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+        };
+
         bar_renderer.drawIntoWindow(root_win, &bar_state) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
         };
@@ -1047,6 +1241,9 @@ fn drainLiveEvents(
     worker: *sandbox.events.EventWorker,
     dialog_provider: ?*const DialogProvider,
     dialog_host: *DialogHost,
+    toast_stack: ?*toast.ToastStack,
+    now_ms: u64,
+    live_toasts_enabled: bool,
 ) usize {
     var ev_buf: [32]sandbox.backend.Event = undefined;
     var drained: usize = 0;
@@ -1055,6 +1252,15 @@ fn drainLiveEvents(
         const ev_count = worker.drainEvents(&ev_buf);
         if (ev_count == 0) break;
         for (ev_buf[0..ev_count]) |*ev| {
+            if (live_toasts_enabled) {
+                if (toast_stack) |stack| {
+                    if (isBlockedNetworkEvent(ev)) {
+                        stack.pushBlocked(ev.host orelse "<unknown>", now_ms);
+                    } else if (isApprovalClosedEvent(ev)) {
+                        if (ev.id) |id| stack.resolveApproval(id);
+                    }
+                }
+            }
             if (dialog_provider) |provider| {
                 if (provider.vtable.event) |event_fn| event_fn(provider.ctx, dialog_host, ev);
             }
@@ -2076,7 +2282,7 @@ test "session drainLiveEvents drains more than one 32-event batch in a bounded l
     var counting = CountingProvider{};
     const provider = DialogProvider{ .ctx = &counting, .vtable = &CountingProvider.vtable };
     var dummy_host: DialogHost = undefined;
-    const drained = drainLiveEvents(worker, &provider, &dummy_host);
+    const drained = drainLiveEvents(worker, &provider, &dummy_host, null, 0, false);
     try expect(drained >= 40);
     try expectEqual(drained, counting.count);
     try expectEqual(@as(usize, 0), worker.summary().queue_len);

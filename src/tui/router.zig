@@ -234,6 +234,9 @@ pub const OverlaySink = struct {
         dialogPaste: *const fn (ctx: ?*anyopaque, text: []const u8) void,
         overlayMouse: *const fn (ctx: ?*anyopaque, mode: focus.Focus, event: PtyMouseEvent) void,
         notice: *const fn (ctx: ?*anyopaque, notice: Notice) void,
+        /// Optional host chrome hitbox test (status bar counters + toast cards)
+        /// for opening the Approvals dialog on left mouse press.
+        hostHitTest: ?*const fn (ctx: ?*anyopaque, col: u16, row: u16) bool = null,
     };
 
     pub fn noop() OverlaySink {
@@ -683,7 +686,7 @@ pub const Router = struct {
     }
 
     /// Unified `TUI-IN-001` host-terminal-input event entry point.
-    /// @implements(TUI-IN-001#aec52756)
+    /// @implements(TUI-IN-001#b238bff5)
     pub fn handleEvent(self: *Router, event: Event) Error!Outcome {
         return switch (event) {
             .key => |k| self.handleKey(k),
@@ -846,12 +849,16 @@ pub const Router = struct {
     }
 
     /// Route viewport mouse events in AGENT/VM (VT mouse or local wheel scroll via Manager),
-    /// and consume mouse in overlays without touching either PTY.
+    /// open `[a]` on host status-bar/toast hitboxes, and consume mouse in overlays without touching either PTY.
     /// @implements(TUI-NAV-002.I4#49e6ead4)
     /// @implements(TUI-NAV-002.I5#dbb5f450)
+    /// @implements(TUI-NAV-001.I4#eb9a6627)
+    /// @implements(TUI-BAR-001.I5#7c76be02)
+    /// @implements(TUI-NTF-001.I5#4c0ef8a2)
     pub fn handleMouse(self: *Router, event: PtyMouseEvent) Error!Outcome {
         switch (self.focus.mode) {
             .agent, .vm => {
+                if (try self.maybeOpenApprovalsFromHitbox(event)) return .dialog_opened;
                 const target = focus.PtyTarget.fromFocus(self.focus.mode).?;
                 if (self.isTargetBlocked(target)) {
                     try self.pollLifecycleAndApply();
@@ -874,17 +881,30 @@ pub const Router = struct {
                     .ignored => .mouse_ignored,
                 };
             },
-            .menu, .dialog => {
+            .menu => {
+                if (try self.maybeOpenApprovalsFromHitbox(event)) return .dialog_opened;
+                self.overlay.vtable.overlayMouse(self.overlay.ctx, self.focus.mode, event);
+                return .mouse_overlay;
+            },
+            .dialog => {
                 self.overlay.vtable.overlayMouse(self.overlay.ctx, self.focus.mode, event);
                 return .mouse_overlay;
             },
         }
     }
 
+    fn maybeOpenApprovalsFromHitbox(self: *Router, event: PtyMouseEvent) Error!bool {
+        if (event.button != .left or event.action != .press) return false;
+        const hit_test = self.overlay.vtable.hostHitTest orelse return false;
+        if (!hit_test(self.overlay.ctx, event.col, event.row)) return false;
+        self.openDialogForHost(.approvals) catch return false;
+        return true;
+    }
+
     /// Raw host terminal byte stream adapter using `vaxis.Parser` (Alt chords, Kitty CSI u, SGR mouse, bracketed paste).
     /// Streams input incrementally with bounded `pending` storage: never drops a leading ESC/OSC/paste
     /// prefix to re-parse its tail, and drains oversized sequences to their real terminators in O(1) state.
-    /// @implements(TUI-IN-001#aec52756)
+    /// @implements(TUI-IN-001#b238bff5)
     pub fn feedHostBytes(self: *Router, bytes: []const u8) Error!FeedSummary {
         var summary = FeedSummary{};
         var in_pos: usize = 0;
@@ -1262,7 +1282,7 @@ pub const Router = struct {
     }
 
     /// Background `sbx` daemon / agent PTY / timer events: update counters only, never focus or dialogs (`SEC-AUT-001`).
-    /// @implements(TUI-NAV-001.I4#54bd0c09)
+    /// @implements(TUI-NAV-001.I4#eb9a6627)
     pub fn handleBackgroundEvent(self: *Router, origin: security.authz.Origin, update: BackgroundUpdate) Error!void {
         if (origin == .host_user_key) return error.ExplicitHostUserActionRequired;
         if (!self.focus.onBackgroundEvent(origin)) return error.ExplicitHostUserActionRequired;
@@ -1620,6 +1640,10 @@ const FakeOverlay = struct {
     mouse_calls: usize = 0,
     last_mouse_mode: focus.Focus = .menu,
 
+    host_hit: bool = false,
+    host_hit_col: u16 = 0,
+    host_hit_row: u16 = 0,
+
     notice_calls: usize = 0,
     kind_counts: [32]usize = @splat(0),
 
@@ -1662,6 +1686,13 @@ const FakeOverlay = struct {
         if (idx < self.kind_counts.len) self.kind_counts[idx] += 1;
     }
 
+    fn hostHitTest(ctx: ?*anyopaque, col: u16, row: u16) bool {
+        const self = from(ctx);
+        self.host_hit_col = col;
+        self.host_hit_row = row;
+        return self.host_hit;
+    }
+
     fn countNotice(self: *const FakeOverlay, kind: NoticeKind) usize {
         return self.kind_counts[@backingInt(kind)];
     }
@@ -1675,6 +1706,7 @@ const FakeOverlay = struct {
         .dialogPaste = dialogPaste,
         .overlayMouse = overlayMouse,
         .notice = notice,
+        .hostHitTest = hostHitTest,
     };
 };
 
@@ -1958,6 +1990,68 @@ test "TUI-NAV-002.I5 DIALOG consumes shortcuts, routes keys/paste/mouse only to 
     try expectEqual(toggle_before, ft.toggle_calls);
 }
 
+test "TUI-NAV-001.I4 I5 TUI-BAR-001.I5 S3 TUI-NTF-001.I5 S2 host mouse click opens approvals with zero PTY bytes" {
+    // @test(TUI-NAV-001.I4#eb9a6627)
+    // @test(TUI-NAV-001.I5#d726f6c2)
+    // @test(TUI-BAR-001.I5#7c76be02)
+    // @test(TUI-BAR-001.S3#a33ddd6a)
+    // @test(TUI-NTF-001.I5#4c0ef8a2)
+    // @test(TUI-NTF-001.S2#a078c749)
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+
+    // Left press on a host hitbox from AGENT opens approvals in DIALOG with zero PTY mouse bytes.
+    fo.host_hit = true;
+    try expectEqual(Outcome.dialog_opened, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .press }));
+    try expectEqual(focus.Focus.dialog, r.currentFocus());
+    try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
+    try expectEqual(@as(usize, 0), ft.mouse_calls);
+    try expectEqual(@as(usize, 0), ft.agent_write_calls + ft.vm_write_calls);
+    try expectEqual(@as(usize, 1), fo.countNotice(.dialog_opened));
+    try expectEqual(@as(u16, 70), fo.host_hit_col);
+    try expectEqual(@as(u16, 23), fo.host_hit_row);
+
+    // Dialog open ignores host hitboxes (mouse consumed by overlay only).
+    const mouse_calls_before = fo.mouse_calls;
+    try expectEqual(Outcome.mouse_overlay, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .press }));
+    try expectEqual(@as(usize, mouse_calls_before + 1), fo.mouse_calls);
+    try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
+    try expectEqual(@as(usize, 0), ft.mouse_calls);
+
+    // Esc closes; non-left or release clicks do not open, from AGENT they follow normal routing.
+    _ = try r.handleKey(charByteKey(vaxis.Key.escape));
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+    try expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 70, .row = 23, .button = .right, .action = .press }));
+    try expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .release }));
+    try expectEqual(@as(usize, 2), ft.mouse_calls);
+    try expectEqual(focus.Focus.agent, r.currentFocus());
+    const pty_mouse_after_nonleft = ft.mouse_calls;
+
+    // From VM mode the same status-bar hitbox opens approvals and returns to VM on close.
+    _ = try r.handleKey(altChar('g'));
+    try expectEqual(focus.Focus.vm, r.currentFocus());
+    try expectEqual(Outcome.dialog_opened, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .press }));
+    try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
+    _ = try r.handleKey(charByteKey(vaxis.Key.escape));
+    try expectEqual(focus.Focus.vm, r.currentFocus());
+
+    // From MENU mode a click on status bar/toast hitbox opens approvals directly.
+    _ = try r.handleKey(altChar('h'));
+    try expectEqual(focus.Focus.menu, r.currentFocus());
+    try expectEqual(Outcome.dialog_opened, try r.handleMouse(.{ .col = 10, .row = 20, .button = .left, .action = .press }));
+    try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
+    try expectEqual(pty_mouse_after_nonleft, ft.mouse_calls);
+
+    // Active recreation layer ignores hitboxes and never opens another dialog.
+    try r.beginRecreation(.host_user_key);
+    try expectEqual(focus.DialogLayer.recreating, r.focus.dialog.?.layer);
+    try expectEqual(Outcome.mouse_overlay, try r.handleMouse(.{ .col = 70, .row = 23, .button = .left, .action = .press }));
+    try expectEqual(focus.DialogKind.approvals, r.focus.dialog.?.kind);
+    try expectEqual(pty_mouse_after_nonleft, ft.mouse_calls);
+}
+
 test "TUI-NAV-002.S2 Secrets masked input bracketed paste via feedHostBytes and handleEvent" {
     // @test(TUI-NAV-002.S2#bce8b03b)
     var ft = FakeTerminal{};
@@ -2130,7 +2224,7 @@ test "TUI-NAV-002.E1 EPIPE/EIO write failures stop writes to fd and delegate to 
 }
 
 test "TUI-IN-001 unit ingress handleEvent and feedHostBytes sequences" {
-    // @test(TUI-IN-001#aec52756)
+    // @test(TUI-IN-001#b238bff5)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);
@@ -2172,7 +2266,7 @@ test "TUI-IN-001 unit ingress handleEvent and feedHostBytes sequences" {
 }
 
 test "TUI-NAV-001.I4 and SEC-AUT-001 background events update badges only, zero focus/mutation side effects" {
-    // @test(TUI-NAV-001.I4#54bd0c09)
+    // @test(TUI-NAV-001.I4#eb9a6627)
     // @test(TUI-NAV-001.S4#67768b88)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
@@ -2551,7 +2645,7 @@ test "TUI-NAV-002.S2 S3 integration: paste routing with both PTYs alive in Manag
 }
 
 test "TUI-IN-001 integration: host-terminal-input end-to-end mouse, paste, scrollback, authorization" {
-    // @integration(TUI-IN-001#aec52756)
+    // @integration(TUI-IN-001#b238bff5)
     const allocator = std.testing.allocator;
     var spawner = FakeManagerSpawner{};
     var mgr: Manager = undefined;
@@ -2616,7 +2710,7 @@ test "TUI-IN-001 integration: host-terminal-input end-to-end mouse, paste, scrol
 }
 
 test "TUI-IN-001 integration: real /bin/cat PTY passthrough end-to-end" {
-    // @integration(TUI-IN-001#aec52756)
+    // @integration(TUI-IN-001#b238bff5)
     const allocator = std.testing.allocator;
     const CatSpawner = struct {
         fn spawn(_: ?*anyopaque, alloc: std.mem.Allocator, req: terminal.manager.SpawnRequest) terminal.manager.Error!*terminal.pty.PtyHandle {
@@ -3023,7 +3117,7 @@ test "TUI-NAV-002.I4 I5 S2 S3 property: adversarial paste/key/mouse streams neve
 }
 
 test "TUI-NAV-001.I4 SEC-AUT-001 property: background event bursts never mutate focus or trigger actions" {
-    // @test(TUI-NAV-001.I4#54bd0c09)
+    // @test(TUI-NAV-001.I4#eb9a6627)
     const testutil = @import("testutil");
     const Runner = struct {
         fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
@@ -3291,7 +3385,7 @@ test "Router error propagation for non-EPIPE write errors, guest spawn rollback 
 }
 
 test "handleBackgroundEvent counter arithmetic exact and saturating" {
-    // @test(TUI-NAV-001.I4#54bd0c09)
+    // @test(TUI-NAV-001.I4#eb9a6627)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);

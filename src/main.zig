@@ -126,26 +126,18 @@ const CompositeDialogProvider = struct {
 /// @implements(CRT-IN-001#0b6b1b00)
 /// @implements(FLD-IN-001#d711577c)
 pub fn main(init: std.process.Init) u8 {
-    const env = config.config.Env{
-        .xdg_config_home = init.environ_map.get("XDG_CONFIG_HOME") orelse "",
-        .home = init.environ_map.get("HOME") orelse "",
-    };
-    var host_cfg: ?config.config.HostConfig = config.config.load(init.io, init.gpa, env) catch null;
-    defer if (host_cfg) |*cfg| cfg.deinit(init.gpa);
-    const templates_dir: ?[]const u8 = if (host_cfg) |cfg| cfg.templates_dir else null;
-
+    // Avoid eager host config loading before CLI dispatch: `--help`, `--version`,
+    // `completion`, `init --no-wrappers`, and `run` load config only on demand.
     var network_dialogs = network.network_dialog.SessionDialogs.init();
     defer network_dialogs.deinit();
     var secrets_dialogs = secrets.dialog.SessionSecretsDialog.init(.{
         .io = init.io,
         .local_path = "./sbxenv.yaml",
-        .templates_dir = templates_dir,
     });
     defer secrets_dialogs.deinit();
     var folders_dialogs = folders.folders_dialog.SessionFoldersDialog.init(.{
         .io = init.io,
         .local_path = "./sbxenv.yaml",
-        .templates_dir = templates_dir,
     });
     defer folders_dialogs.deinit();
 

@@ -636,19 +636,25 @@ pub const SecretsDialogRenderer = struct {
 
     fn drawBorder(win: vaxis.Window, boundary: tui.tokens.Rgb, bg: tui.tokens.Rgb) void {
         const border_style = vaxis.Cell.Style{ .fg = boundary.toVaxis(), .bg = bg.toVaxis(), .bold = true };
+        if (win.width == 0 or win.height == 0) return;
         var col: u16 = 0;
         while (col < win.width) : (col += 1) {
-            win.writeCell(col, 0, .{ .char = .{ .grapheme = "-", .width = 1 }, .style = border_style });
-            if (win.height > 1) {
-                win.writeCell(col, win.height - 1, .{ .char = .{ .grapheme = "-", .width = 1 }, .style = border_style });
+            if (win.height == 1) {
+                const glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+                win.writeCell(col, 0, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = border_style });
+                continue;
             }
+            const top_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+            const bottom_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{2570}" else if (col == win.width - 1) "\u{256F}" else "\u{2500}";
+            win.writeCell(col, 0, .{ .char = .{ .grapheme = top_glyph, .width = 1 }, .style = border_style });
+            win.writeCell(col, win.height - 1, .{ .char = .{ .grapheme = bottom_glyph, .width = 1 }, .style = border_style });
         }
         if (win.height > 2) {
             var row: u16 = 1;
             while (row + 1 < win.height) : (row += 1) {
-                win.writeCell(0, row, .{ .char = .{ .grapheme = "|", .width = 1 }, .style = border_style });
+                win.writeCell(0, row, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = border_style });
                 if (win.width > 1) {
-                    win.writeCell(win.width - 1, row, .{ .char = .{ .grapheme = "|", .width = 1 }, .style = border_style });
+                    win.writeCell(win.width - 1, row, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = border_style });
                 }
             }
         }
@@ -677,8 +683,9 @@ pub const SecretsDialogRenderer = struct {
         drawBorder(win, boundary, bg);
         if (win.width < 6 or win.height < 4) return;
 
-        const inner_x: u16 = 1;
-        const inner_w: u16 = win.width - 2;
+        const inner_x: u16 = 2;
+        const inner_w: u16 = win.width - 4;
+        if (inner_w == 0) return;
         switch (dialog.layer) {
             .root => try self.drawRoot(win, arena, dialog, inner_x, inner_w, bg),
             .add_form => try self.drawAddForm(win, arena, dialog, inner_x, inner_w, bg),
@@ -699,18 +706,22 @@ pub const SecretsDialogRenderer = struct {
         _ = self;
         const fg = tui.tokens.text_primary;
         const clean_sandbox = try cleanField(arena, dialog.manager.sandboxName());
-        const title = std.fmt.allocPrint(arena, "Secrets [sandbox: {s}]", .{clean_sandbox}) catch return error.OutOfMemory;
-        _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
         const has_footer = win.height >= 6;
+        const has_status = win.height >= 7;
         const content_top: u16 = 2;
-        const content_bottom: u16 = if (has_footer) win.height - 2 else win.height - 1;
-        if (content_top >= content_bottom) return;
-        const rows: usize = content_bottom - content_top;
+        const content_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
+        const rows: usize = if (content_bottom > content_top) content_bottom - content_top else 0;
         const total = dialog.count();
+        const start = scrollStart(dialog.selected, total, rows);
+        const title = if (total > rows and rows > 0) blk: {
+            const end = @min(start + rows, total);
+            break :blk std.fmt.allocPrint(arena, "Secrets [sandbox: {s}] {d}-{d} / {d}", .{ clean_sandbox, start + 1, end, total }) catch return error.OutOfMemory;
+        } else std.fmt.allocPrint(arena, "Secrets [sandbox: {s}]", .{clean_sandbox}) catch return error.OutOfMemory;
+        _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
+        if (content_top >= content_bottom) return;
         if (total == 0) {
             _ = drawCleanText(win, inner_x, content_top, "(no sandbox secrets)", inner_w, tui.tokens.text_secondary, bg, false);
         } else {
-            const start = scrollStart(dialog.selected, total, rows);
             const visible = @min(rows, total - start);
             for (0..visible) |offset| {
                 const index = start + offset;
@@ -758,26 +769,28 @@ pub const SecretsDialogRenderer = struct {
                 _ = drawCleanText(win, inner_x, row, line, inner_w, row_fg, bg, selected);
             }
         }
-        if (has_footer) {
-            const footer_row: u16 = win.height - 2;
+        if (has_status) {
+            const status_row: u16 = win.height - 3;
             if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.warning_color, bg, false);
-            } else {
-                _ = drawCleanText(
-                    win,
-                    inner_x,
-                    footer_row,
-                    "j/k move  a add  d delete  Esc close",
-                    inner_w,
-                    tui.tokens.text_secondary,
-                    bg,
-                    false,
-                );
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
             }
+        }
+        if (has_footer) {
+            const footer_row: u16 = win.height - 2;
+            _ = drawCleanText(
+                win,
+                inner_x,
+                footer_row,
+                "j/k move  a add  d delete  Esc close",
+                inner_w,
+                tui.tokens.text_secondary,
+                bg,
+                false,
+            );
         }
     }
 
@@ -852,21 +865,23 @@ pub const SecretsDialogRenderer = struct {
 
         if (win.height >= 6) {
             const footer_row: u16 = win.height - 2;
-            if (dialog.inlineError()) |text| {
-                const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.danger_color, bg, true);
-            } else {
-                _ = drawCleanText(
-                    win,
-                    inner_x,
-                    footer_row,
-                    "Tab next/toggle  Enter submit  Esc cancel",
-                    inner_w,
-                    tui.tokens.text_secondary,
-                    bg,
-                    false,
-                );
+            if (win.height >= 7) {
+                const status_row: u16 = win.height - 3;
+                if (dialog.inlineError()) |text| {
+                    const clean = try cleanField(arena, text);
+                    _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                }
             }
+            _ = drawCleanText(
+                win,
+                inner_x,
+                footer_row,
+                "Tab next/toggle  Enter submit  Esc cancel",
+                inner_w,
+                tui.tokens.text_secondary,
+                bg,
+                false,
+            );
         }
     }
 
@@ -985,9 +1000,11 @@ pub const SessionSecretsDialog = struct {
             }
         }
         if (self.dialog == null) {
+            const local_path = if (host.local_sbxenv_path.len > 0) host.local_sbxenv_path else self.localPath();
+            const templates_dir = host.templates_dir orelse self.templatesDir();
             self.dialog = try SecretsDialog.init(alloc, self.io, host.sandbox_name, .{
-                .local_path = self.localPath(),
-                .templates_dir = self.templatesDir(),
+                .local_path = local_path,
+                .templates_dir = templates_dir,
             });
             if (self.renderer == null) self.renderer = SecretsDialogRenderer.init(alloc);
         }
@@ -1710,6 +1727,11 @@ test "CRT-MGT-001.I1 SEC-DSP-001 renderer sanitizes each field and never shows r
     var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(allocator);
     try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqualStrings("\u{256D}", screen.readCell(0, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256E}", screen.readCell(119, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{2570}", screen.readCell(0, 19).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256F}", screen.readCell(119, 19).?.char.grapheme);
+    try std.testing.expectEqualStrings(" ", screen.readCell(1, 1).?.char.grapheme);
     const text = try screenText(allocator, &screen);
     defer allocator.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "badsvc") != null);
@@ -2173,6 +2195,63 @@ test "CRT-IN-001 SessionSecretsDialog provider opens, keys, draws, closes and up
     try std.testing.expectEqual(tui.focus.DialogLayer.root, provider.vtable.layer.?(provider.ctx, .secrets));
     provider.vtable.close.?(provider.ctx, .secrets);
     try std.testing.expect(controller.dialog.?.form.secret.isWiped());
+}
+
+test "CRT-IN-001 SessionSecretsDialog prefers host local_sbxenv_path and templates_dir" {
+    // @test(CRT-IN-001#0b6b1b00)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    const host_local = try testAbsPath(&tmp, allocator, "host-sbxenv.yaml");
+    defer allocator.free(host_local);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "host-sbxenv.yaml",
+        .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n",
+    });
+    const host_templates = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(host_templates);
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json =
+        \\{"secrets":[{"scope":"claude-demo","type":"service","name":"anthropic","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
+    ;
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = backend.asBackend(),
+        .worker = &dummy_worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = host_local,
+        .templates_dir = host_templates,
+    };
+    var controller = SessionSecretsDialog.init(.{
+        .io = std.testing.io,
+        .local_path = "/ignored/sbxenv.yaml",
+        .templates_dir = null,
+    });
+    defer controller.deinit();
+    const provider = controller.provider();
+    provider.vtable.open.?(provider.ctx, &host, .secrets);
+    try std.testing.expect(controller.dialog != null);
+    try std.testing.expectEqualStrings(host_local, controller.dialog.?.manager.local_path);
+    try std.testing.expect(controller.dialog.?.manager.templates_dir != null);
+    try std.testing.expectEqualStrings(host_templates, controller.dialog.?.manager.templates_dir.?);
 }
 
 test "CRT-MGT-001 mapKey resolves shifted vaxis keys" {

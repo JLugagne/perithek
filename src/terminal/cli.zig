@@ -732,6 +732,42 @@ fn writeDiag(stderr_fd: ?c_int, text: []const u8) void {
     if (stderr_fd) |fd| writeFdBestEffort(fd, text);
 }
 
+fn isBareAgentFolderName(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, host, '/') != null) return false;
+    if (std.mem.indexOfScalar(u8, host, '.') != null) return false;
+    return validateAgentName(host);
+}
+
+fn writeFolderResolutionDiag(
+    stderr_fd: ?c_int,
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    specs: []const FolderSpec,
+) void {
+    for (specs) |spec| {
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (base_dir.realPathFile(io, spec.host, &real_buf)) |_| {
+            continue;
+        } else |_| {
+            if (isBareAgentFolderName(spec.host)) {
+                var msg_buf: [512]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "perithek: folder \"{s}\" not found (to select an agent, use: perithek run -a {s})\n",
+                    .{ spec.host, spec.host },
+                ) catch "";
+                if (msg.len > 0) {
+                    writeDiag(stderr_fd, msg);
+                    return;
+                }
+            }
+            break;
+        }
+    }
+    writeDiag(stderr_fd, "perithek: folder path validation or realpath check failed\n");
+}
+
 fn readMergedOrDiag(
     store: EnvStore,
     options: PrepareOptions,
@@ -827,7 +863,7 @@ pub fn prepareEnvironment(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            writeDiag(options.stderr_fd, "perithek: folder path validation or realpath check failed\n");
+            writeFolderResolutionDiag(options.stderr_fd, options.io, options.base_dir, specs_buf);
             return err;
         },
     };
@@ -1062,8 +1098,8 @@ pub const TerminalSession = struct {
     termios_restored: bool = true,
     title_restored: bool = true,
 
-    pub const enter_sequence = "\x1b[?1049h\x1b[?2004h";
-    pub const exit_sequence = "\x1b[?2004l\x1b[?25h\x1b[?1049l";
+    pub const enter_sequence = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h";
+    pub const exit_sequence = "\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l";
     pub const title_clear_sequence = "\x1b]2;\x07";
 
     pub fn init(streams: Streams) TerminalSession {
@@ -1744,7 +1780,7 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                             return 1;
                         },
                         else => {
-                            writeFdBestEffort(ctx.streams.stderr_fd, "perithek: folder path validation or realpath check failed\n");
+                            writeFolderResolutionDiag(ctx.streams.stderr_fd, ctx.io, ctx.base_dir, specs_buf);
                             return 1;
                         },
                     };
@@ -3442,6 +3478,50 @@ test "TRM-CLI-001.E4 invalid folder syntax, SEC-INP-001 failures, and missing pa
     }
 }
 
+test "TRM-CLI-001.E4 bare agent identifier as folder prints helpful -a hint" {
+    // @test(TRM-CLI-001.E4#0cd5fed0)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: \"1\"\nagent: claude\nworkspace: .\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const sbxenv_abs = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root_buf[0..root_n]});
+    defer allocator.free(sbxenv_abs);
+
+    for ([_][]const u8{ "claude", "opencode" }) |agent_name| {
+        var st = FakeEnvStore{ .local_exists = true };
+        st.setAgent("claude");
+        st.setEnvPaths(&.{sbxenv_abs});
+        var fake_backend = FakeListBackend{ .ls_json = "[]" };
+        var host_pty = try HostPty.open();
+        defer host_pty.deinit();
+        var err_pipe = try PipePair.init();
+        defer err_pipe.deinit();
+        const argv = [_][]const u8{ "perithek", "run", "--agent", "claude", agent_name };
+        const code = runCli(allocator, .{
+            .io = std.testing.io,
+            .streams = .{ .stdin_fd = host_pty.slave, .stdout_fd = host_pty.slave, .stderr_fd = err_pipe.fds[1] },
+            .base_dir = tmp.dir,
+            .local_path = sbxenv_abs,
+            .env_store = st.asStore(),
+            .backend = fake_backend.asBackend(),
+        }, &argv);
+        try std.testing.expectEqual(@as(u8, 1), code);
+        var err_buf: [4096]u8 = undefined;
+        const err_bytes = try err_pipe.readAll(&err_buf);
+        const expected = try std.fmt.allocPrint(
+            allocator,
+            "perithek: folder \"{s}\" not found (to select an agent, use: perithek run -a {s})",
+            .{ agent_name, agent_name },
+        );
+        defer allocator.free(expected);
+        try std.testing.expect(std.mem.indexOf(u8, err_bytes, expected) != null);
+        try std.testing.expectEqual(@as(usize, 0), st.write_calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_backend.list_calls);
+    }
+}
+
 test "TRM-CLI-001.I3 launches only sbx env run without guest installs or tmux" {
     // @test(TRM-CLI-001.I3#31d38aa2)
     const allocator = std.testing.allocator;
@@ -3770,6 +3850,24 @@ test "TRM-CLI-001.I2 TerminalSession enters alternate screen on PTY and restores
     const first_exit = std.mem.indexOf(u8, bytes, exit_seq).?;
     try std.testing.expect(std.mem.lastIndexOf(u8, bytes, exit_seq).? == first_exit);
     try std.testing.expect(first_exit > std.mem.indexOf(u8, bytes, TerminalSession.enter_sequence).?);
+}
+
+test "TRM-RND-001.I4 TerminalSession enables SGR mouse mode on entry and disables it on teardown" {
+    // @test(TRM-RND-001.I4#d56173be)
+    try std.testing.expect(std.mem.indexOf(u8, TerminalSession.enter_sequence, "\x1b[?1000h\x1b[?1006h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, TerminalSession.exit_sequence, "\x1b[?1006l\x1b[?1000l") != null);
+
+    var host = try HostPty.open();
+    defer host.deinit();
+    var session = TerminalSession.init(.{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = 2 });
+    try session.enter(std.testing.allocator, "perithek");
+    session.deinit();
+    var captured: [16384]u8 = undefined;
+    const n = host.readMaster(&captured);
+    const bytes = captured[0..n];
+    const enable_pos = std.mem.indexOf(u8, bytes, "\x1b[?1000h\x1b[?1006h") orelse return error.TestUnexpectedResult;
+    const disable_pos = std.mem.indexOf(u8, bytes, "\x1b[?1006l\x1b[?1000l") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(disable_pos > enable_pos);
 }
 
 test "TRM-CLI-001.E1 TerminalSession refuses non-TTY stdin or stdout with zero escape writes" {

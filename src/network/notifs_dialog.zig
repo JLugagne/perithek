@@ -256,6 +256,45 @@ pub const NotifsDialogRenderer = struct {
         self.* = undefined;
     }
 
+    fn drawBorder(win: vaxis.Window, border_fg: tui.tokens.Rgb, bg: tui.tokens.Rgb) void {
+        const border_style = vaxis.Cell.Style{
+            .fg = border_fg.toVaxis(),
+            .bg = bg.toVaxis(),
+            .bold = true,
+        };
+        if (win.width == 0 or win.height == 0) return;
+        var col: u16 = 0;
+        while (col < win.width) : (col += 1) {
+            if (win.height == 1) {
+                const glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+                win.writeCell(col, 0, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = border_style });
+                continue;
+            }
+            const top_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+            const bottom_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{2570}" else if (col == win.width - 1) "\u{256F}" else "\u{2500}";
+            win.writeCell(col, 0, .{ .char = .{ .grapheme = top_glyph, .width = 1 }, .style = border_style });
+            win.writeCell(col, win.height - 1, .{ .char = .{ .grapheme = bottom_glyph, .width = 1 }, .style = border_style });
+        }
+        if (win.height > 2) {
+            var border_row: u16 = 1;
+            while (border_row + 1 < win.height) : (border_row += 1) {
+                win.writeCell(0, border_row, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = border_style });
+                if (win.width > 1) {
+                    win.writeCell(win.width - 1, border_row, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = border_style });
+                }
+            }
+        }
+    }
+
+    fn textWidth(text: []const u8) u16 {
+        var total: usize = 0;
+        var it = vaxis.unicode.graphemeIterator(text);
+        while (it.next()) |g| {
+            total += vaxis.gwidth.gwidth(text[g.start .. g.start + g.len], .unicode);
+        }
+        return @intCast(@min(total, std.math.maxInt(u16)));
+    }
+
     /// Draw the full modal dialog into `win` with zero column overflow.
     pub fn drawIntoWindow(self: *NotifsDialogRenderer, win: vaxis.Window, dialog: *const NotifsDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
@@ -269,49 +308,18 @@ pub const NotifsDialogRenderer = struct {
             .char = .{ .grapheme = " ", .width = 1 },
             .style = .{ .fg = fg.toVaxis(), .bg = bg.toVaxis() },
         });
-
-        const border_style = vaxis.Cell.Style{
-            .fg = border_fg.toVaxis(),
-            .bg = bg.toVaxis(),
-            .bold = true,
-        };
-        var col: u16 = 0;
-        while (col < win.width) : (col += 1) {
-            win.writeCell(col, 0, .{
-                .char = .{ .grapheme = "-", .width = 1 },
-                .style = border_style,
-            });
-            if (win.height > 1) {
-                win.writeCell(col, win.height - 1, .{
-                    .char = .{ .grapheme = "-", .width = 1 },
-                    .style = border_style,
-                });
-            }
-        }
-        if (win.height > 2) {
-            var border_row: u16 = 1;
-            while (border_row + 1 < win.height) : (border_row += 1) {
-                win.writeCell(0, border_row, .{
-                    .char = .{ .grapheme = "|", .width = 1 },
-                    .style = border_style,
-                });
-                if (win.width > 1) {
-                    win.writeCell(win.width - 1, border_row, .{
-                        .char = .{ .grapheme = "|", .width = 1 },
-                        .style = border_style,
-                    });
-                }
-            }
-        }
+        drawBorder(win, border_fg, bg);
         if (win.width < 6 or win.height < 4) return;
 
-        const inner_x: u16 = 1;
-        const inner_w: u16 = win.width - 2;
+        const inner_x: u16 = 2;
+        const inner_w: u16 = win.width - 4;
+        if (inner_w == 0) return;
         _ = try drawSanitizedText(win, arena, inner_x, 1, "Approvals & Notifications", inner_w, fg, bg, true);
 
         const has_footer = win.height >= 6;
+        const has_status = win.height >= 7;
         const content_top: u16 = 2;
-        const content_bottom: u16 = if (has_footer) win.height - 2 else win.height - 1;
+        const content_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
         if (content_top >= content_bottom) return;
         const content_rows: usize = content_bottom - content_top;
         const approvals_rows: usize = if (content_rows <= 1) content_rows else (content_rows + 1) / 2;
@@ -319,11 +327,15 @@ pub const NotifsDialogRenderer = struct {
 
         if (approvals_rows > 0) {
             const header_fg = if (dialog.section == .approvals) tui.tokens.warning_color else tui.tokens.text_secondary;
-            const header = std.fmt.allocPrint(arena, "Pinned approvals ({d})", .{dialog.approvals.count()}) catch return error.OutOfMemory;
-            _ = try drawSanitizedText(win, arena, inner_x, content_top, header, inner_w, header_fg, bg, dialog.section == .approvals);
+            const total = dialog.approvals.count();
             const list_rows = approvals_rows - 1;
+            const header = if (list_rows > 0 and total > list_rows) blk: {
+                const start = scrollStart(dialog.approvals.selectedIndex(), total, list_rows);
+                const end = @min(start + list_rows, total);
+                break :blk std.fmt.allocPrint(arena, "Pinned approvals ({d}) {d}-{d} / {d}", .{ total, start + 1, end, total }) catch return error.OutOfMemory;
+            } else std.fmt.allocPrint(arena, "Pinned approvals ({d})", .{total}) catch return error.OutOfMemory;
+            _ = try drawSanitizedText(win, arena, inner_x, content_top, header, inner_w, header_fg, bg, dialog.section == .approvals);
             if (list_rows > 0) {
-                const total = dialog.approvals.count();
                 if (total == 0) {
                     _ = try drawSanitizedText(win, arena, inner_x, content_top + 1, "(no open approvals)", inner_w, tui.tokens.text_secondary, bg, false);
                 } else {
@@ -388,13 +400,22 @@ pub const NotifsDialogRenderer = struct {
         if (feed_rows > 0) {
             const feed_top: u16 = content_top + @as(u16, @intCast(approvals_rows));
             const header_fg = if (dialog.section == .feed) tui.tokens.danger_color else tui.tokens.text_secondary;
-            const header = std.fmt.allocPrint(
+            const feed_list_rows = feed_rows - 1;
+            const header = if (feed_list_rows > 0 and dialog.feed.len > feed_list_rows) blk: {
+                const start = scrollStart(dialog.feed.selected, dialog.feed.len, feed_list_rows);
+                const end = @min(start + feed_list_rows, dialog.feed.len);
+                break :blk std.fmt.allocPrint(
+                    arena,
+                    "Notifications ({d}/{d}) {d}-{d}",
+                    .{ dialog.feed.len, notifications.capacity, start + 1, end },
+                ) catch return error.OutOfMemory;
+            } else std.fmt.allocPrint(
                 arena,
                 "Notifications ({d}/{d})",
                 .{ dialog.feed.len, notifications.capacity },
             ) catch return error.OutOfMemory;
             _ = try drawSanitizedText(win, arena, inner_x, feed_top, header, inner_w, header_fg, bg, dialog.section == .feed);
-            const list_rows = feed_rows - 1;
+            const list_rows = feed_list_rows;
             if (list_rows > 0) {
                 if (dialog.feed.len == 0) {
                     _ = try drawSanitizedText(win, arena, inner_x, feed_top + 1, "(no notifications)", inner_w, tui.tokens.text_secondary, bg, false);
@@ -420,25 +441,27 @@ pub const NotifsDialogRenderer = struct {
             }
         }
 
+        if (has_status) {
+            const status_row: u16 = win.height - 3;
+            if (dialog.approvals.inlineError()) |text| {
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.danger_color, bg, true);
+            } else if (dialog.approvals.notice()) |text| {
+                _ = try drawSanitizedText(win, arena, inner_x, status_row, text, inner_w, tui.tokens.warning_color, bg, false);
+            }
+        }
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
-            if (dialog.approvals.inlineError()) |text| {
-                _ = try drawSanitizedText(win, arena, inner_x, footer_row, text, inner_w, tui.tokens.danger_color, bg, true);
-            } else if (dialog.approvals.notice()) |text| {
-                _ = try drawSanitizedText(win, arena, inner_x, footer_row, text, inner_w, tui.tokens.warning_color, bg, false);
-            } else {
-                _ = try drawSanitizedText(
-                    win,
-                    arena,
-                    inner_x,
-                    footer_row,
-                    "Tab section  j/k move  y approve  x dismiss  d ack  D clear  a allow",
-                    inner_w,
-                    tui.tokens.text_secondary,
-                    bg,
-                    false,
-                );
-            }
+            _ = try drawSanitizedText(
+                win,
+                arena,
+                inner_x,
+                footer_row,
+                "Tab section  j/k move  y approve  x dismiss  d ack  D clear  a allow",
+                inner_w,
+                tui.tokens.text_secondary,
+                bg,
+                false,
+            );
         }
     }
 };
@@ -742,6 +765,11 @@ test "NET-NTF-001.I4 modal renderer sanitizes every string, uses tokens, and nev
     try std.testing.expectEqual(tui.tokens.dialog_border_color.toVaxis(), border_cell.style.fg);
     const interior = screen.readCell(1, 1).?;
     try std.testing.expectEqual(tui.tokens.dialog_bg_color.toVaxis(), interior.style.bg);
+    try std.testing.expectEqualStrings("\u{256D}", screen.readCell(0, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256E}", screen.readCell(119, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{2570}", screen.readCell(0, 29).?.char.grapheme);
+    try std.testing.expectEqualStrings("\u{256F}", screen.readCell(119, 29).?.char.grapheme);
+    try std.testing.expectEqualStrings(" ", screen.readCell(1, 1).?.char.grapheme);
 
     var found_wide = false;
     var found_warning = false;

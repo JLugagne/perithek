@@ -262,7 +262,7 @@ pub fn dialogBorderColor(layer: focus.DialogLayer) Rgb {
 
 /// Pure layout geometry (`TUI-NAV-001.I5`, layout-and-tokens.md §2):
 /// no sidebar — viewport spans full width W; overlays are on-demand only.
-/// @implements(TUI-NAV-001.I5#61ab12ce)
+/// @implements(TUI-NAV-001.I5#d726f6c2)
 pub fn computeChromeLayout(host_cols: u16, host_rows: u16, mode: focus.Focus, dialog: ?focus.DialogState) ChromeLayout {
     const paused = host_cols < min_cols or host_rows < min_rows;
     const view_h: u16 = if (host_rows > 0) host_rows - 1 else 0;
@@ -421,7 +421,7 @@ test "menu render shows live count badges, #facc15 top border and updates on cou
 }
 
 test "menu drawAt renders into libvaxis screen above status bar when MENU" {
-    // @test(TUI-NAV-001.I5#61ab12ce)
+    // @test(TUI-NAV-001.I5#d726f6c2)
     const allocator = std.testing.allocator;
     var model = MenuModel{};
     model.counts.open_approvals = 2;
@@ -469,7 +469,7 @@ test "menu drawAt renders into libvaxis screen above status bar when MENU" {
 }
 
 test "TUI-NAV-001.I5 chrome layout has zero sidebar and on-demand overlays only (property)" {
-    // @test(TUI-NAV-001.I5#61ab12ce)
+    // @test(TUI-NAV-001.I5#d726f6c2)
     const testutil = @import("testutil");
     const Runner = struct {
         fn check(_: std.mem.Allocator, rng: std.Random, _: u32) !void {
@@ -556,7 +556,7 @@ test "menu and layout OOM safety via checkAllAllocationFailures" {
 
 test "menu chrome exact geometry literals and badge color tokens" {
     // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I5#61ab12ce)
+    // @test(TUI-NAV-001.I5#d726f6c2)
     const l1 = computeChromeLayout(100, 30, .menu, null);
     try expect(!l1.paused);
     try expectEqual(Rect{ .x = 0, .y = 0, .width = 100, .height = 29 }, l1.viewport);

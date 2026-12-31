@@ -1063,19 +1063,25 @@ pub const FoldersDialogRenderer = struct {
 
     fn drawBorder(win: vaxis.Window, boundary: tui.tokens.Rgb, bg: tui.tokens.Rgb) void {
         const border_style = vaxis.Cell.Style{ .fg = boundary.toVaxis(), .bg = bg.toVaxis(), .bold = true };
+        if (win.width == 0 or win.height == 0) return;
         var col: u16 = 0;
         while (col < win.width) : (col += 1) {
-            win.writeCell(col, 0, .{ .char = .{ .grapheme = "-", .width = 1 }, .style = border_style });
-            if (win.height > 1) {
-                win.writeCell(col, win.height - 1, .{ .char = .{ .grapheme = "-", .width = 1 }, .style = border_style });
+            if (win.height == 1) {
+                const glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+                win.writeCell(col, 0, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = border_style });
+                continue;
             }
+            const top_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{256D}" else if (col == win.width - 1) "\u{256E}" else "\u{2500}";
+            const bottom_glyph: []const u8 = if (win.width == 1) "\u{2500}" else if (col == 0) "\u{2570}" else if (col == win.width - 1) "\u{256F}" else "\u{2500}";
+            win.writeCell(col, 0, .{ .char = .{ .grapheme = top_glyph, .width = 1 }, .style = border_style });
+            win.writeCell(col, win.height - 1, .{ .char = .{ .grapheme = bottom_glyph, .width = 1 }, .style = border_style });
         }
         if (win.height > 2) {
             var row: u16 = 1;
             while (row + 1 < win.height) : (row += 1) {
-                win.writeCell(0, row, .{ .char = .{ .grapheme = "|", .width = 1 }, .style = border_style });
+                win.writeCell(0, row, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = border_style });
                 if (win.width > 1) {
-                    win.writeCell(win.width - 1, row, .{ .char = .{ .grapheme = "|", .width = 1 }, .style = border_style });
+                    win.writeCell(win.width - 1, row, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = border_style });
                 }
             }
         }
@@ -1107,8 +1113,9 @@ pub const FoldersDialogRenderer = struct {
         drawBorder(win, boundary, bg);
         if (win.width < 6 or win.height < 4) return;
 
-        const inner_x: u16 = 1;
-        const inner_w: u16 = win.width - 2;
+        const inner_x: u16 = 2;
+        const inner_w: u16 = win.width - 4;
+        if (inner_w == 0) return;
         switch (dialog.layer) {
             .root => try self.drawRoot(win, arena, dialog, inner_x, inner_w, bg),
             .add_form => try self.drawAddForm(win, arena, dialog, inner_x, inner_w, bg),
@@ -1130,15 +1137,19 @@ pub const FoldersDialogRenderer = struct {
         _ = self;
         const fg = tui.tokens.text_primary;
         const clean_sandbox = try cleanField(arena, dialog.sandbox_name);
-        const title = std.fmt.allocPrint(arena, "Folders [sandbox: {s}]", .{clean_sandbox}) catch return error.OutOfMemory;
-        _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
         const has_footer = win.height >= 6;
+        const has_status = win.height >= 7;
         const content_top: u16 = 2;
-        const content_bottom: u16 = if (has_footer) win.height - 2 else win.height - 1;
-        if (content_top >= content_bottom) return;
-        const rows: usize = content_bottom - content_top;
+        const content_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
+        const rows: usize = if (content_bottom > content_top) content_bottom - content_top else 0;
         const total = dialog.totalRows();
         const start = scrollStart(dialog.selected, total, rows);
+        const title = if (total > rows and rows > 0) blk: {
+            const end = @min(start + rows, total);
+            break :blk std.fmt.allocPrint(arena, "Folders [sandbox: {s}] {d}-{d} / {d}", .{ clean_sandbox, start + 1, end, total }) catch return error.OutOfMemory;
+        } else std.fmt.allocPrint(arena, "Folders [sandbox: {s}]", .{clean_sandbox}) catch return error.OutOfMemory;
+        _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
+        if (content_top >= content_bottom) return;
         const visible = @min(rows, total - start);
         for (0..visible) |offset| {
             const index = start + offset;
@@ -1191,26 +1202,28 @@ pub const FoldersDialogRenderer = struct {
             }
             _ = drawCleanText(win, inner_x, content_top + @as(u16, @intCast(offset)), line, inner_w, fg, bg, selected);
         }
-        if (has_footer) {
-            const footer_row: u16 = win.height - 2;
+        if (has_status) {
+            const status_row: u16 = win.height - 3;
             if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
             } else if (dialog.notice()) |text| {
                 const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.warning_color, bg, false);
-            } else {
-                _ = drawCleanText(
-                    win,
-                    inner_x,
-                    footer_row,
-                    "j/k move  a add  r toggle RO/RW  d remove  Esc close",
-                    inner_w,
-                    tui.tokens.text_secondary,
-                    bg,
-                    false,
-                );
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.warning_color, bg, false);
             }
+        }
+        if (has_footer) {
+            const footer_row: u16 = win.height - 2;
+            _ = drawCleanText(
+                win,
+                inner_x,
+                footer_row,
+                "j/k move  a add  r toggle RO/RW  d remove  Esc close",
+                inner_w,
+                tui.tokens.text_secondary,
+                bg,
+                false,
+            );
         }
     }
 
@@ -1250,21 +1263,23 @@ pub const FoldersDialogRenderer = struct {
         _ = drawCleanText(win, inner_x, row, ro_line, inner_w, fg, bg, dialog.form.field == .read_only);
         if (win.height >= 6) {
             const footer_row: u16 = win.height - 2;
-            if (dialog.inlineError()) |text| {
-                const clean = try cleanField(arena, text);
-                _ = drawCleanText(win, inner_x, footer_row, clean, inner_w, tui.tokens.danger_color, bg, true);
-            } else {
-                _ = drawCleanText(
-                    win,
-                    inner_x,
-                    footer_row,
-                    "Tab next field  Space toggle :ro  Enter submit  Esc cancel",
-                    inner_w,
-                    tui.tokens.text_secondary,
-                    bg,
-                    false,
-                );
+            if (win.height >= 7) {
+                const status_row: u16 = win.height - 3;
+                if (dialog.inlineError()) |text| {
+                    const clean = try cleanField(arena, text);
+                    _ = drawCleanText(win, inner_x, status_row, clean, inner_w, tui.tokens.danger_color, bg, true);
+                }
             }
+            _ = drawCleanText(
+                win,
+                inner_x,
+                footer_row,
+                "Tab next field  Space toggle :ro  Enter submit  Esc cancel",
+                inner_w,
+                tui.tokens.text_secondary,
+                bg,
+                false,
+            );
         }
     }
 
@@ -2007,6 +2022,11 @@ test "FLD-REC-001.S2 I4 I2 I3 confirmation cancel keeps mounts, file, backend an
     defer screen.deinit(allocator);
     try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
     try expectEqual(tui.tokens.danger_color.toVaxis(), screen.readCell(0, 0).?.style.fg);
+    try expectEqualStrings("\u{256D}", screen.readCell(0, 0).?.char.grapheme);
+    try expectEqualStrings("\u{256E}", screen.readCell(119, 0).?.char.grapheme);
+    try expectEqualStrings("\u{2570}", screen.readCell(0, 19).?.char.grapheme);
+    try expectEqualStrings("\u{256F}", screen.readCell(119, 19).?.char.grapheme);
+    try expectEqualStrings(" ", screen.readCell(1, 1).?.char.grapheme);
     const text = try screenText(allocator, &screen);
     defer allocator.free(text);
     try expect(std.mem.indexOf(u8, text, "ephemeral container state") != null);

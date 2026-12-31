@@ -17,6 +17,8 @@ pub const menu = @import("menu.zig");
 pub const router = @import("router.zig");
 /// Bottom status bar renderer.
 pub const status_bar = @import("status_bar.zig");
+/// Bottom-right notification toast card overlay (`TUI-NTF-001`).
+pub const toast = @import("toast.zig");
 /// OSC 2 window title and optional BEL controller.
 pub const osc2 = @import("osc2.zig");
 /// Live interactive TUI session loop.
@@ -28,6 +30,7 @@ test {
     _ = menu;
     _ = router;
     _ = status_bar;
+    _ = toast;
     _ = osc2;
     _ = session;
 }
