@@ -502,7 +502,7 @@ pub const Dialog = struct {
                 const row_bg = if (selected) theme.surface_selection else bg;
                 if (selected) {
                     var paint_x: u16 = 1;
-                    while (paint_x + 1 < win.width) : (paint_x += 1) {
+                    while (paint_x < sep_x) : (paint_x += 1) {
                         win.writeCell(paint_x, y, .{
                             .char = .{ .grapheme = " ", .width = 1 },
                             .style = .{ .bg = row_bg.toVaxis() },
@@ -590,10 +590,20 @@ const KeyParserState = enum { normal, escape, csi, ss3 };
 
 const KeyParser = struct {
     state: KeyParserState = .normal,
-    csi_param: u8 = 0,
+    csi_param: u16 = 0,
+    csi_param_seen: bool = false,
+    csi_first_param_done: bool = false,
+    csi_private: bool = false,
 
     fn emit(out: *std.ArrayList(Key), allocator: std.mem.Allocator, key: Key) Error!void {
         out.append(allocator, key) catch return error.OutOfMemory;
+    }
+
+    fn resetCsi(self: *KeyParser) void {
+        self.csi_param = 0;
+        self.csi_param_seen = false;
+        self.csi_first_param_done = false;
+        self.csi_private = false;
     }
 
     fn feedByte(self: *KeyParser, allocator: std.mem.Allocator, byte: u8, out: *std.ArrayList(Key)) Error!void {
@@ -601,6 +611,7 @@ const KeyParser = struct {
             .normal => try self.feedNormal(allocator, byte, out),
             .escape => {
                 if (byte == '[') {
+                    self.resetCsi();
                     self.state = .csi;
                 } else if (byte == 'O') {
                     self.state = .ss3;
@@ -614,20 +625,36 @@ const KeyParser = struct {
                 }
             },
             .csi => {
-                if (byte >= 0x30 and byte <= 0x3f) {
-                    self.csi_param = byte;
+                if (byte >= '0' and byte <= '9') {
+                    if (!self.csi_first_param_done and !self.csi_private) {
+                        self.csi_param_seen = true;
+                        if (self.csi_param > 999) {
+                            self.csi_param = 9999;
+                        } else {
+                            self.csi_param = self.csi_param * 10 + @as(u16, byte - '0');
+                        }
+                    }
+                } else if (byte == ';') {
+                    self.csi_first_param_done = true;
+                } else if (byte >= 0x3c and byte <= 0x3f) {
+                    self.csi_private = true;
                 } else if (byte >= 0x40 and byte <= 0x7e) {
+                    const first_param = if (self.csi_param_seen and !self.csi_private) self.csi_param else 0;
                     switch (byte) {
-                        'A' => try emit(out, allocator, .up),
-                        'B' => try emit(out, allocator, .down),
-                        '~' => switch (self.csi_param) {
-                            '5' => try emit(out, allocator, .page_up),
-                            '6' => try emit(out, allocator, .page_down),
+                        'A' => {
+                            if (!self.csi_private) try emit(out, allocator, .up);
+                        },
+                        'B' => {
+                            if (!self.csi_private) try emit(out, allocator, .down);
+                        },
+                        '~' => switch (first_param) {
+                            5 => try emit(out, allocator, .page_up),
+                            6 => try emit(out, allocator, .page_down),
                             else => {},
                         },
                         else => {},
                     }
-                    self.csi_param = 0;
+                    self.resetCsi();
                     self.state = .normal;
                 }
             },
@@ -665,7 +692,7 @@ const KeyParser = struct {
         if (self.state == .escape) {
             try emit(out, allocator, .escape);
         }
-        self.csi_param = 0;
+        self.resetCsi();
         self.state = .normal;
     }
 };
@@ -1593,7 +1620,6 @@ test "FLD-TPL-001.E1 startup template header failure exits non-zero without fall
 }
 
 test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog PageUp/PageDown moves by page, parses CSI 5~/6~, and enforces host authz" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
     // @test(TUI-NAV-001.I7#458bca78)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1646,6 +1672,132 @@ test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog PageUp/PageDown move
     try std.testing.expectEqual(Key.page_up, keys.items[1]);
 }
 
+test "FLD-TPL-001.I3 TUI-NAV-001.I7 KeyParser parses PageUp/PageDown CSI first parameter and rejects F-keys" {
+    // @test(FLD-TPL-001.I3#a7990dc2)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const Case = struct { bytes: []const u8, expected: ?Key };
+    const cases = [_]Case{
+        .{ .bytes = "\x1b[5~", .expected = .page_up },
+        .{ .bytes = "\x1b[6~", .expected = .page_down },
+        .{ .bytes = "\x1b[5;2~", .expected = .page_up },
+        .{ .bytes = "\x1b[6;2~", .expected = .page_down },
+        .{ .bytes = "\x1b[15~", .expected = null },
+        .{ .bytes = "\x1b[25~", .expected = null },
+        .{ .bytes = "\x1b[26~", .expected = null },
+        .{ .bytes = "\x1b[1;5~", .expected = null },
+    };
+    for (cases) |case| {
+        var parser = KeyParser{};
+        var keys: std.ArrayList(Key) = .empty;
+        defer keys.deinit(allocator);
+        try parser.feed(allocator, case.bytes, &keys);
+        if (case.expected) |expected| {
+            try std.testing.expectEqual(@as(usize, 1), keys.items.len);
+            try std.testing.expectEqual(expected, keys.items[0]);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), keys.items.len);
+        }
+    }
+}
+
+test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog rendered window advances on PageUp/PageDown" {
+    // @test(FLD-TPL-001.I3#a7990dc2)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    for (0..9) |i| {
+        const name = try std.fmt.allocPrint(allocator, "templates/tpl-{d}.yaml", .{i});
+        defer allocator.free(name);
+        var content_buf: [64]u8 = undefined;
+        const content = try std.fmt.bufPrint(&content_buf, "agent: claude\nkits:\n  - k{d}\n", .{i});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = content });
+    }
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try Dialog.init(allocator, std.testing.io, .{
+        .templates_dir = templates_dir,
+        .workdir_basename = "demo",
+        .local_path = local_path,
+    });
+    defer dialog.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 10, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(makeWindow(&screen));
+    try std.testing.expectEqual(@as(usize, 3), dialog.visible_rows); // page size = 2
+    {
+        var text_buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        for (0..screen.height) |r| {
+            var c: u16 = 0;
+            while (c < screen.width) : (c += 1) {
+                const cell = screen.readCell(c, @intCast(r)).?;
+                if (cell.char.grapheme.len > 0 and len + cell.char.grapheme.len < text_buf.len) {
+                    @memcpy(text_buf[len .. len + cell.char.grapheme.len], cell.char.grapheme);
+                    len += cell.char.grapheme.len;
+                }
+                if (cell.char.width == 2) c += 1;
+            }
+            text_buf[len] = '\n';
+            len += 1;
+        }
+        const initial = text_buf[0..len];
+        try std.testing.expect(std.mem.indexOf(u8, initial, "tpl-0.yaml") != null);
+        try std.testing.expect(std.mem.indexOf(u8, initial, "tpl-4.yaml") == null);
+    }
+    _ = try dialog.handleKey(std.testing.io, .page_down);
+    _ = try dialog.handleKey(std.testing.io, .page_down);
+    try std.testing.expectEqual(@as(usize, 4), dialog.selected);
+    try dialog.renderIntoWindow(makeWindow(&screen));
+    {
+        var text_buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        for (0..screen.height) |r| {
+            var c: u16 = 0;
+            while (c < screen.width) : (c += 1) {
+                const cell = screen.readCell(c, @intCast(r)).?;
+                if (cell.char.grapheme.len > 0 and len + cell.char.grapheme.len < text_buf.len) {
+                    @memcpy(text_buf[len .. len + cell.char.grapheme.len], cell.char.grapheme);
+                    len += cell.char.grapheme.len;
+                }
+                if (cell.char.width == 2) c += 1;
+            }
+            text_buf[len] = '\n';
+            len += 1;
+        }
+        const advanced = text_buf[0..len];
+        try std.testing.expect(std.mem.indexOf(u8, advanced, "tpl-0.yaml") == null);
+        try std.testing.expect(std.mem.indexOf(u8, advanced, "tpl-4.yaml") != null);
+    }
+    _ = try dialog.handleKey(std.testing.io, .page_up);
+    _ = try dialog.handleKey(std.testing.io, .page_up);
+    try std.testing.expectEqual(@as(usize, 0), dialog.selected);
+    try dialog.renderIntoWindow(makeWindow(&screen));
+    {
+        var text_buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        for (0..screen.height) |r| {
+            var c: u16 = 0;
+            while (c < screen.width) : (c += 1) {
+                const cell = screen.readCell(c, @intCast(r)).?;
+                if (cell.char.grapheme.len > 0 and len + cell.char.grapheme.len < text_buf.len) {
+                    @memcpy(text_buf[len .. len + cell.char.grapheme.len], cell.char.grapheme);
+                    len += cell.char.grapheme.len;
+                }
+                if (cell.char.width == 2) c += 1;
+            }
+            text_buf[len] = '\n';
+            len += 1;
+        }
+        const back = text_buf[0..len];
+        try std.testing.expect(std.mem.indexOf(u8, back, "tpl-0.yaml") != null);
+    }
+}
+
 test "FLD-TPL-001.E2 Startup template dialog renders active light theme surfaces, selection, and border" {
     // @test(FLD-TPL-001.E2#319b78e3)
     const allocator = std.testing.allocator;
@@ -1674,11 +1826,15 @@ test "FLD-TPL-001.E2 Startup template dialog renders active light theme surfaces
     try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
     try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(1, 1).?.style.bg);
     try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, 3).?.style.bg);
+    // Selection fill is clipped strictly to the left pane: divider and right preview retain their styles.
+    try std.testing.expectEqualStrings("\u{2502}", screen.readCell(34, 3).?.char.grapheme);
+    try std.testing.expectEqual(light.border_dialog.toVaxis(), screen.readCell(34, 3).?.style.fg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(35, 3).?.style.bg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(34, 3).?.style.bg);
     try std.testing.expect(dialog.visible_rows >= 1);
 }
 
 test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog page keys and renderer pass checkAllAllocationFailures" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
     // @test(TUI-NAV-001.I7#458bca78)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

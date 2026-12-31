@@ -3907,6 +3907,22 @@ fn gatherScreen(allocator: std.mem.Allocator, screen: *vaxis.Screen) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn screenRowContaining(allocator: std.mem.Allocator, screen: *vaxis.Screen, needle: []const u8) !?u16 {
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(allocator);
+    for (0..screen.height) |row| {
+        row_buf.clearRetainingCapacity();
+        var col: u16 = 0;
+        while (col < screen.width) : (col += 1) {
+            const cell = screen.readCell(col, @intCast(row)).?;
+            if (cell.char.grapheme.len > 0) try row_buf.appendSlice(allocator, cell.char.grapheme);
+            if (cell.char.width == 2) col += 1;
+        }
+        if (std.mem.indexOf(u8, row_buf.items, needle) != null) return @intCast(row);
+    }
+    return null;
+}
+
 fn screenRowText(allocator: std.mem.Allocator, screen: *vaxis.Screen, row: u16) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -6894,6 +6910,198 @@ test "NET-POL-001.I9 S5 Connections renders allowed host green with red historic
     try std.testing.expectEqual(tui.tokens.dark_theme.danger.toVaxis(), screen.readCell(count_col, api).?.style.fg);
 }
 
+test "NET-POL-001.I9 outer deny shadows sandbox allow and renders host, blocked count, and DENIED in danger red" {
+    // @test(NET-POL-001.I9#24810f6b)
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    const allocator = std.testing.allocator;
+    const log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"api.github.com:443\",\"count\":2,\"reason\":\"denied\"}]}";
+    const scope_values = [_][]const u8{ "global", "org:platform", "kit:base" };
+    for (scope_values) |scope| {
+        const ls_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"rules\":[" ++
+                "{{\"id\":\"allow-api\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"api.github.com:443\"],\"editable\":true,\"status\":\"active\",\"provenance\":{{\"created_via\":\"added\"}}}}," ++
+                "{{\"id\":\"deny-outer\",\"scope\":\"{s}\",\"resource_type\":\"network\",\"decision\":\"deny\",\"resources\":[\"api.github.com\"],\"editable\":false,\"status\":\"active\"}}]}}",
+            .{scope},
+        );
+        defer allocator.free(ls_json);
+        var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+            .policy_log_json = log_json,
+            .policy_ls_json = ls_json,
+            .approvals_json = "[]",
+        });
+        var dialog = try NetworkDialog.init(allocator, "claude-demo");
+        defer dialog.deinit();
+        try dialog.refreshFromBackend(fake.asBackend());
+        var renderer = NetworkDialogRenderer.init(allocator);
+        defer renderer.deinit();
+        var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(allocator);
+        try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+        const row = (try screenRowContaining(allocator, &screen, "api.github.com:443")) orelse return error.TestUnexpectedResult;
+        const line = try screenRowText(allocator, &screen, row);
+        defer allocator.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "api.github.com:443") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "(blocked x2)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "[DENIED]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "[ALLOWED]") == null);
+        try std.testing.expect(screenRowHasStyledAscii(&screen, row, "api.github.com:443", tui.tokens.dark_theme.danger));
+        try std.testing.expect(screenRowHasStyledAscii(&screen, row, "(blocked x2)", tui.tokens.dark_theme.danger));
+        try std.testing.expect(screenRowHasStyledAscii(&screen, row, "[DENIED]", tui.tokens.dark_theme.danger));
+        try std.testing.expect(!screenRowHasStyledAscii(&screen, row, "api.github.com:443", tui.tokens.dark_theme.success));
+        try std.testing.expect(!screenRowHasStyledAscii(&screen, row, "[DENIED]", tui.tokens.dark_theme.success));
+    }
+}
+
+test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog rendered scroll window advances on PageDown/PageUp using computed visible_rows" {
+    // @test(NET-POL-001.I8#e9c74b12)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var log_buf: std.ArrayList(u8) = .empty;
+    defer log_buf.deinit(allocator);
+    try log_buf.appendSlice(allocator, "{\"updated_at\":null,\"allowed\":[],\"blocked\":[");
+    for (0..12) |i| {
+        if (i > 0) try log_buf.append(allocator, ',');
+        const entry = try std.fmt.allocPrint(allocator, "{{\"host\":\"host{d}.example.com\",\"count\":1,\"reason\":\"denied\"}}", .{i});
+        defer allocator.free(entry);
+        try log_buf.appendSlice(allocator, entry);
+    }
+    try log_buf.appendSlice(allocator, "]}");
+    var ls_buf: std.ArrayList(u8) = .empty;
+    defer ls_buf.deinit(allocator);
+    try ls_buf.appendSlice(allocator, "{\"rules\":[");
+    for (0..12) |i| {
+        if (i > 0) try ls_buf.append(allocator, ',');
+        const rule = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"rule-{d}\",\"scope\":\"sandbox:claude-demo\",\"applies_to\":\"sandbox:claude-demo\",\"resource_type\":\"network\",\"decision\":\"allow\",\"resources\":[\"rule{d}.example.com\"],\"editable\":true,\"status\":\"active\"}}",
+            .{ i, i },
+        );
+        defer allocator.free(rule);
+        try ls_buf.appendSlice(allocator, rule);
+    }
+    try ls_buf.appendSlice(allocator, "]}");
+    var apr_buf: std.ArrayList(u8) = .empty;
+    defer apr_buf.deinit(allocator);
+    try apr_buf.appendSlice(allocator, "[");
+    for (0..12) |i| {
+        if (i > 0) try apr_buf.append(allocator, ',');
+        const apr = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"apr-{d}\",\"title\":\"Request {d}\",\"sandbox_name\":\"claude-demo\",\"options\":[{{\"id\":\"allow-{d}\",\"label\":\"Allow\"}},{{\"id\":\"dismiss-{d}\",\"label\":\"Dismiss\"}}]}}",
+            .{ i, i, i, i },
+        );
+        defer allocator.free(apr);
+        try apr_buf.appendSlice(allocator, apr);
+    }
+    try apr_buf.appendSlice(allocator, "]");
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = log_buf.items,
+        .policy_ls_json = ls_buf.items,
+        .approvals_json = apr_buf.items,
+    });
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.refreshFromBackend(sx);
+    var renderer = NetworkDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 12, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try std.testing.expectEqual(notifs_dialog.Key.page_up, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.page_up }).?);
+    try std.testing.expectEqual(notifs_dialog.Key.page_down, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.page_down }).?);
+
+    // Connections: select row 1, then a page jump uses renderer-computed visible_rows.
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected_connection);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 6), dialog.visible_rows);
+    {
+        const before = try gatherScreen(allocator, &screen);
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, "host0.example.com") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "host6.example.com") == null);
+    }
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected_connection);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const after = try gatherScreen(allocator, &screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "host0.example.com") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "host6.example.com") != null);
+    }
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected_connection);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const back = try gatherScreen(allocator, &screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "host0.example.com") != null);
+        try std.testing.expect(std.mem.indexOf(u8, back, "host6.example.com") == null);
+    }
+
+    // Active Rules.
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected_rule);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 6), dialog.visible_rows);
+    {
+        const before = try gatherScreen(allocator, &screen);
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, "rule0.example.com") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "rule6.example.com") == null);
+    }
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.selected_rule);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const after = try gatherScreen(allocator, &screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "rule0.example.com") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "rule6.example.com") != null);
+    }
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected_rule);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const back = try gatherScreen(allocator, &screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "rule0.example.com") != null);
+    }
+
+    // Approvals.
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.selectedIndex());
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 6), dialog.visible_rows);
+    {
+        const before = try gatherScreen(allocator, &screen);
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, "Request 0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "Request 6") == null);
+    }
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 6), dialog.approvals.selectedIndex());
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const after = try gatherScreen(allocator, &screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "Request 0") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "Request 6") != null);
+    }
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.approvals.selectedIndex());
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const back = try gatherScreen(allocator, &screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "Request 0") != null);
+    }
+}
+
 test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog PageUp/PageDown across Connections, Active Rules, and Approvals with authz" {
     // @test(NET-POL-001.I8#e9c74b12)
     // @test(TUI-NAV-001.I7#458bca78)
@@ -6949,6 +7157,7 @@ test "NET-POL-001.I8 TUI-NAV-001.I7 NetworkDialog PageUp/PageDown across Connect
 
     try std.testing.expectEqual(Key.page_down, SessionDialogs.mapKey(.{ .codepoint = vaxis.Key.page_down }).?);
     try std.testing.expectEqual(Key.page_up, SessionDialogs.mapKey(.{ .codepoint = vaxis.Key.page_up }).?);
+    try std.testing.expectEqual(notifs_dialog.Key.page_up, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.page_up }).?);
     try std.testing.expectEqual(notifs_dialog.Key.page_down, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.page_down }).?);
 
     // Connections page movement clamps at bounds and rejects non-host origins.

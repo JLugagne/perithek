@@ -548,6 +548,7 @@ pub const FoldersDialog = struct {
         self.pending_mounts = pending;
         self.pending_action = action;
         self.clearFeedback();
+        self.clampSelected();
         self.layer = .confirm_recreate;
     }
 
@@ -555,6 +556,7 @@ pub const FoldersDialog = struct {
         self.freePending();
         self.form.reset();
         self.clearFeedback();
+        self.clampSelected();
         self.layer = .root;
     }
 
@@ -1086,7 +1088,15 @@ pub const FoldersDialog = struct {
                 'd' => try self.removeSelected(host),
                 else => {},
             },
-            .page_up, .page_down, .tab, .backspace => {},
+            .page_up => {
+                self.movePage(false);
+                self.clearError();
+            },
+            .page_down => {
+                self.movePage(true);
+                self.clearError();
+            },
+            .tab, .backspace => {},
         }
     }
 
@@ -1275,6 +1285,86 @@ pub const FoldersDialogRenderer = struct {
         }
     }
 
+    fn formatMountLine(
+        arena: std.mem.Allocator,
+        dialog: *const FoldersDialog,
+        index: usize,
+        selected: bool,
+    ) Error![]const u8 {
+        if (index == 0) {
+            const raw_primary = dialog.primary_workspace orelse ".";
+            const clean_primary = try cleanField(arena, raw_primary);
+            return std.fmt.allocPrint(arena, "{s}Workspace: {s}  RW (primary)", .{
+                if (selected) "> " else "  ",
+                clean_primary,
+            }) catch return error.OutOfMemory;
+        }
+        if (index <= dialog.inherited_mounts.len) {
+            const mount = dialog.inherited_mounts[index - 1];
+            const clean_path = try cleanField(arena, mount.path);
+            const ro = if (mount.read_only) "RO (:ro)" else "RW";
+            if (mount.target) |target| {
+                const clean_target = try cleanField(arena, target);
+                return std.fmt.allocPrint(arena, "{s}{s} -> {s}  {s}  (inherited)", .{
+                    if (selected) "> " else "  ",
+                    clean_path,
+                    clean_target,
+                    ro,
+                }) catch return error.OutOfMemory;
+            }
+            return std.fmt.allocPrint(arena, "{s}{s}  {s}  (inherited)", .{
+                if (selected) "> " else "  ",
+                clean_path,
+                ro,
+            }) catch return error.OutOfMemory;
+        }
+        const local_index = index - 1 - dialog.inherited_mounts.len;
+        const mount = dialog.effectiveMounts()[local_index];
+        const clean_path = try cleanField(arena, mount.path);
+        const ro = if (mount.read_only) "RO (:ro)" else "RW";
+        if (mount.target) |target| {
+            const clean_target = try cleanField(arena, target);
+            return std.fmt.allocPrint(arena, "{s}{s} -> {s}  {s}", .{
+                if (selected) "> " else "  ",
+                clean_path,
+                clean_target,
+                ro,
+            }) catch return error.OutOfMemory;
+        }
+        return std.fmt.allocPrint(arena, "{s}{s}  {s}", .{
+            if (selected) "> " else "  ",
+            clean_path,
+            ro,
+        }) catch return error.OutOfMemory;
+    }
+
+    fn drawMountRow(
+        win: vaxis.Window,
+        arena: std.mem.Allocator,
+        dialog: *const FoldersDialog,
+        index: usize,
+        row: u16,
+        inner_x: u16,
+        inner_w: u16,
+        selected: bool,
+        fg: tui.tokens.Rgb,
+        bg: tui.tokens.Rgb,
+    ) Error!void {
+        const theme = tui.tokens.activeTheme();
+        const row_bg = if (selected) theme.surface_selection else bg;
+        if (selected) {
+            var paint_x: u16 = 1;
+            while (paint_x + 1 < win.width) : (paint_x += 1) {
+                win.writeCell(paint_x, row, .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = .{ .bg = row_bg.toVaxis() },
+                });
+            }
+        }
+        const line = try formatMountLine(arena, dialog, index, selected);
+        _ = drawCleanText(win, inner_x, row, line, inner_w, fg, row_bg, selected);
+    }
+
     fn drawRoot(
         self: *FoldersDialogRenderer,
         win: vaxis.Window,
@@ -1306,68 +1396,11 @@ pub const FoldersDialogRenderer = struct {
         _ = drawCleanText(win, inner_x, 1, title, inner_w, fg, bg, true);
         if (content_top >= content_bottom) return;
         const visible = @min(rows, total - start);
-        const effective_mounts = dialog.effectiveMounts();
         for (0..visible) |offset| {
             const index = start + offset;
             const selected = index == dialog.selected;
             const row: u16 = content_top + @as(u16, @intCast(offset));
-            const row_bg = if (selected) theme.surface_selection else bg;
-            if (selected) {
-                var paint_x: u16 = 1;
-                while (paint_x + 1 < win.width) : (paint_x += 1) {
-                    win.writeCell(paint_x, row, .{
-                        .char = .{ .grapheme = " ", .width = 1 },
-                        .style = .{ .bg = row_bg.toVaxis() },
-                    });
-                }
-            }
-            var line: []const u8 = "";
-            if (index == 0) {
-                const raw_primary = dialog.primary_workspace orelse ".";
-                const clean_primary = try cleanField(arena, raw_primary);
-                line = std.fmt.allocPrint(arena, "{s}Workspace: {s}  RW (primary)", .{
-                    if (selected) "> " else "  ",
-                    clean_primary,
-                }) catch return error.OutOfMemory;
-            } else if (index <= dialog.inherited_mounts.len) {
-                const mount = dialog.inherited_mounts[index - 1];
-                const clean_path = try cleanField(arena, mount.path);
-                if (mount.target) |target| {
-                    const clean_target = try cleanField(arena, target);
-                    line = std.fmt.allocPrint(arena, "{s}{s} -> {s}  {s}  (inherited)", .{
-                        if (selected) "> " else "  ",
-                        clean_path,
-                        clean_target,
-                        if (mount.read_only) "RO (:ro)" else "RW",
-                    }) catch return error.OutOfMemory;
-                } else {
-                    line = std.fmt.allocPrint(arena, "{s}{s}  {s}  (inherited)", .{
-                        if (selected) "> " else "  ",
-                        clean_path,
-                        if (mount.read_only) "RO (:ro)" else "RW",
-                    }) catch return error.OutOfMemory;
-                }
-            } else {
-                const local_index = index - 1 - dialog.inherited_mounts.len;
-                const mount = effective_mounts[local_index];
-                const clean_path = try cleanField(arena, mount.path);
-                if (mount.target) |target| {
-                    const clean_target = try cleanField(arena, target);
-                    line = std.fmt.allocPrint(arena, "{s}{s} -> {s}  {s}", .{
-                        if (selected) "> " else "  ",
-                        clean_path,
-                        clean_target,
-                        if (mount.read_only) "RO (:ro)" else "RW",
-                    }) catch return error.OutOfMemory;
-                } else {
-                    line = std.fmt.allocPrint(arena, "{s}{s}  {s}", .{
-                        if (selected) "> " else "  ",
-                        clean_path,
-                        if (mount.read_only) "RO (:ro)" else "RW",
-                    }) catch return error.OutOfMemory;
-                }
-            }
-            _ = drawCleanText(win, inner_x, row, line, inner_w, fg, row_bg, selected);
+            try drawMountRow(win, arena, dialog, index, row, inner_x, inner_w, selected, fg, bg);
         }
         if (has_status) {
             const status_row: u16 = win.height - 3;
@@ -1385,7 +1418,7 @@ pub const FoldersDialogRenderer = struct {
                 win,
                 inner_x,
                 footer_row,
-                "j/k PgUp/PgDn move  a add  e edit  r toggle RO/RW  d remove  Enter confirm  Esc close",
+                "j/k PgUp/PgDn move  a add  e edit  r toggle RO/RW  d remove  Esc close",
                 inner_w,
                 theme.text_secondary,
                 bg,
@@ -1465,25 +1498,63 @@ pub const FoldersDialogRenderer = struct {
         const danger = theme.danger;
         _ = drawCleanText(win, inner_x, 1, "Confirm Sandbox Recreation", inner_w, danger, bg, true);
         var row: u16 = 2;
-        if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Lost: ephemeral container state, current agent session, any active VM console PTY", inner_w, theme.text_primary, bg, false);
-        row += 1;
-        if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Lost: static sandbox secrets are deleted by sbx env rm", inner_w, danger, bg, false);
-        row += 1;
-        if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Preserved: host files, # perithek-template header, other ./sbxenv.yaml sections", inner_w, theme.text_secondary, bg, false);
-        row += 1;
-        if (row >= win.height - 1) return;
-        _ = drawCleanText(win, inner_x, row, "Preserved: command secrets in ./sbxenv.yaml re-provision", inner_w, theme.text_secondary, bg, false);
-        row += 1;
-        if (row < win.height - 1 and dialog.pending_mounts != null) {
-            const staged_count = dialog.pending_mounts.?.len;
-            const staged_line = std.fmt.allocPrint(arena, "Staged local mounts: {d} (a/e/r/d stage more)", .{staged_count}) catch return error.OutOfMemory;
-            _ = drawCleanText(win, inner_x, row, staged_line, inner_w, theme.text_secondary, bg, false);
+        if (row < win.height - 1) {
+            _ = drawCleanText(win, inner_x, row, "Lost: ephemeral container state, current agent session, any active VM console PTY", inner_w, theme.text_primary, bg, false);
+            row += 1;
         }
-        if (win.height >= 6) {
-            _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, danger, bg, true);
+        if (row < win.height - 1) {
+            _ = drawCleanText(win, inner_x, row, "Lost: static sandbox secrets are deleted by sbx env rm", inner_w, danger, bg, false);
+            row += 1;
+        }
+        if (row < win.height - 1) {
+            _ = drawCleanText(win, inner_x, row, "Preserved: host files, # perithek-template header, other ./sbxenv.yaml sections", inner_w, theme.text_secondary, bg, false);
+            row += 1;
+        }
+        if (row < win.height - 1) {
+            _ = drawCleanText(win, inner_x, row, "Preserved: command secrets in ./sbxenv.yaml re-provision", inner_w, theme.text_secondary, bg, false);
+            row += 1;
+        }
+
+        const has_footer = win.height >= 6;
+        const has_status = win.height >= 7;
+        const list_top: u16 = 6;
+        const list_bottom: u16 = if (has_status) win.height - 3 else if (has_footer) win.height - 2 else win.height - 1;
+        const list_rows: usize = if (list_bottom > list_top) list_bottom - list_top else 0;
+        dialog.visible_rows = if (list_rows > 0) list_rows else 1;
+        if (list_rows > 0 and dialog.totalRows() > 0) {
+            const total = dialog.totalRows();
+            const start = scrollStart(dialog.selected, total, list_rows);
+            const visible = @min(list_rows, total - start);
+            for (0..visible) |offset| {
+                const index = start + offset;
+                const mount_row: u16 = list_top + @as(u16, @intCast(offset));
+                try drawMountRow(
+                    win,
+                    arena,
+                    dialog,
+                    index,
+                    mount_row,
+                    inner_x,
+                    inner_w,
+                    index == dialog.selected,
+                    theme.text_primary,
+                    bg,
+                );
+            }
+        }
+
+        if (has_status) {
+            const status_row: u16 = win.height - 3;
+            if (dialog.inlineError()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, danger, bg, true);
+            } else if (dialog.notice()) |text| {
+                const clean = try cleanField(arena, text);
+                _ = drawCleanText(win, inner_x, status_row, clean, inner_w, theme.warning, bg, false);
+            }
+        }
+        if (has_footer) {
+            _ = drawCleanText(win, inner_x, win.height - 2, "j/k PgUp/PgDn move  a/e/r/d stage  Enter/y confirm   Esc/n cancel", inner_w, danger, bg, true);
         }
     }
 
@@ -1877,6 +1948,44 @@ fn screenText(allocator: std.mem.Allocator, screen: *vaxis.Screen) ![]u8 {
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn screenRowContaining(allocator: std.mem.Allocator, screen: *vaxis.Screen, needle: []const u8) !?u16 {
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(allocator);
+    for (0..screen.height) |row| {
+        row_buf.clearRetainingCapacity();
+        var col: u16 = 0;
+        while (col < screen.width) : (col += 1) {
+            const cell = screen.readCell(col, @intCast(row)).?;
+            if (cell.char.grapheme.len > 0) try row_buf.appendSlice(allocator, cell.char.grapheme);
+            if (cell.char.width == 2) col += 1;
+        }
+        if (std.mem.indexOf(u8, row_buf.items, needle) != null) return @intCast(row);
+    }
+    return null;
+}
+
+fn screenRowHasStyledAscii(screen: *vaxis.Screen, row: u16, needle: []const u8, fg: tui.tokens.Rgb) bool {
+    if (needle.len == 0 or needle.len > screen.width) return false;
+    var start_col: u16 = 0;
+    while (start_col + needle.len <= screen.width) : (start_col += 1) {
+        var matched = true;
+        for (needle, 0..) |byte, i| {
+            const cell = screen.readCell(start_col + @as(u16, @intCast(i)), row) orelse {
+                matched = false;
+                break;
+            };
+            if (cell.char.width != 1 or cell.char.grapheme.len != 1 or cell.char.grapheme[0] != byte or
+                !cell.style.fg.eql(fg.toVaxis()))
+            {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
 }
 
 const TestSpawner = struct {
@@ -3844,6 +3953,282 @@ test "FLD-REC-001.I1 FoldersDialog renders active light theme surfaces, selectio
     try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
     try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
     try std.testing.expectEqual(light.border_danger.toVaxis(), screen.readCell(0, 0).?.style.fg);
+}
+
+test "FLD-REC-001.I4 cancel staged multi-folder confirmation via Esc and n clamps selected with zero mutation" {
+    // @test(FLD-REC-001.I4#307404c8)
+    // @test(FLD-REC-001.I1#22e1bafe)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const dir_a = try testAbsPath(&tmp, allocator, "dir-a");
+    defer allocator.free(dir_a);
+    const dir_b = try testAbsPath(&tmp, allocator, "dir-b");
+    defer allocator.free(dir_b);
+    const dir_c = try testAbsPath(&tmp, allocator, "dir-c");
+    defer allocator.free(dir_c);
+    try tmp.dir.createDirPath(std.testing.io, "dir-a");
+    try tmp.dir.createDirPath(std.testing.io, "dir-b");
+    try tmp.dir.createDirPath(std.testing.io, "dir-c");
+    const original = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{ dir_a, dir_b });
+    defer allocator.free(original);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    rig.host.env_paths = &.{local_path};
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    try std.testing.expectEqual(@as(usize, 3), dialog.totalRows());
+
+    // Stage removal of dir-b and addition of dir-c, then move selection onto the new staged row.
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), dialog.pending_mounts.?.len);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
+    try dialog.handlePaste(dir_c, .host_user_key);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 2), dialog.pending_mounts.?.len);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+    try dialog.handleKey(.escape, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(dialog.pending_mounts == null);
+    try std.testing.expect(dialog.selected < dialog.totalRows());
+    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+
+    // Repeat staging through 'n' cancel.
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
+    try dialog.handlePaste(dir_c, .host_user_key);
+    try dialog.handleKey(.enter, .host_user_key, &rig.host);
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+    try dialog.handleKey(.{ .char = 'n' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(dialog.pending_mounts == null);
+    try std.testing.expect(dialog.selected < dialog.totalRows());
+    try std.testing.expectEqual(@as(usize, 2), dialog.selected);
+
+    try std.testing.expectEqual(@as(usize, 0), rig.fake.environment_removals);
+    try std.testing.expectEqual(@as(usize, 0), rig.fake.environment_runs);
+    try std.testing.expectEqual(@as(usize, 0), rig.fake.secret_removals);
+    try std.testing.expectEqual(@as(usize, 0), rig.fake.secret_lists);
+    const after = try readFile(allocator, local_path);
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings(original, after);
+}
+
+test "FLD-REC-001.I1 removing the last local mount clamps selection to the new last row" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const dir_a = try testAbsPath(&tmp, allocator, "dir-a");
+    defer allocator.free(dir_a);
+    const dir_b = try testAbsPath(&tmp, allocator, "dir-b");
+    defer allocator.free(dir_b);
+    try tmp.dir.createDirPath(std.testing.io, "dir-a");
+    try tmp.dir.createDirPath(std.testing.io, "dir-b");
+    const original = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{ dir_a, dir_b });
+    defer allocator.free(original);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    try std.testing.expectEqual(@as(usize, 3), dialog.totalRows());
+
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 1), dialog.pending_mounts.?.len);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+
+    // Editing the clamped row edits dir-a, not a bogus inherited mount.
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.edit_form, dialog.layer);
+    try std.testing.expectEqualStrings(dir_a, dialog.form.host());
+    try dialog.handleKey(.escape, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expect(dialog.inlineError() == null);
+
+    // Toggling the clamped row toggles dir-a cleanly.
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expect(dialog.inlineError() == null);
+    try std.testing.expect(!dialog.pending_mounts.?[0].read_only);
+
+    // Removing the final local mount clamps selection to the primary row.
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), dialog.pending_mounts.?.len);
+    try std.testing.expectEqual(@as(usize, 0), dialog.selected);
+}
+
+test "FLD-REC-001.I1 TUI-NAV-001.I7 confirm_recreate renders staged mounts, selection, and inline error in danger" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    // @test(FLD-REC-001.E1#d773eb01)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const dir_a = try testAbsPath(&tmp, allocator, "dir-a");
+    defer allocator.free(dir_a);
+    const dir_b = try testAbsPath(&tmp, allocator, "dir-b");
+    defer allocator.free(dir_b);
+    try tmp.dir.createDirPath(std.testing.io, "dir-a");
+    try tmp.dir.createDirPath(std.testing.io, "dir-b");
+    const original = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\    readOnly: true
+        \\  - path: {s}
+        \\    readOnly: true
+        \\
+    , .{ dir_a, dir_b });
+    defer allocator.free(original);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    dialog.selected = 2;
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expect(dialog.pending_mounts != null);
+    try dialog.handleKey(.{ .char = 'k' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expect(dialog.visible_rows >= 1);
+    const selected_row = (try screenRowContaining(allocator, &screen, dir_a)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, selected_row).?.style.bg);
+    const other_row = (try screenRowContaining(allocator, &screen, dir_b)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(2, other_row).?.style.bg);
+
+    // Refused mutation on the primary row renders inlineError in theme.danger.
+    try dialog.handleKey(.{ .char = 'k' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 0), dialog.selected);
+    try dialog.handleKey(.{ .char = 'r' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.confirm_recreate, dialog.layer);
+    try std.testing.expect(dialog.inlineError() != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "primary") != null);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const error_row = (try screenRowContaining(allocator, &screen, "refused:")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(screenRowHasStyledAscii(&screen, error_row, "refused:", light.danger));
+}
+
+test "FLD-REC-001.I1 TUI-NAV-001.I7 FoldersDialog rendered scroll window advances on PageDown/PageUp" {
+    // @test(FLD-REC-001.I1#22e1bafe)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var yaml_buf: std.ArrayList(u8) = .empty;
+    defer yaml_buf.deinit(allocator);
+    try yaml_buf.appendSlice(allocator, "schemaVersion: 1\nname: claude-demo\nagent: claude\nworkspace: .\nadditionalWorkspaces:\n");
+    for (0..8) |i| {
+        const name = try std.fmt.allocPrint(allocator, "mount-{d}", .{i});
+        defer allocator.free(name);
+        try tmp.dir.createDirPath(std.testing.io, name);
+        const path = try testAbsPath(&tmp, allocator, name);
+        defer allocator.free(path);
+        const line = try std.fmt.allocPrint(allocator, "  - path: {s}\n    readOnly: true\n", .{path});
+        defer allocator.free(line);
+        try yaml_buf.appendSlice(allocator, line);
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml_buf.items });
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.refresh();
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 8, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    try dialog.handleKey(.down, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 3), dialog.visible_rows); // page size = 2
+    {
+        const before = try screenText(allocator, &screen);
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, "Workspace: .") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "mount-2") == null);
+    }
+    try dialog.handleKey(.page_down, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 3), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const after = try screenText(allocator, &screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "Workspace: .") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "mount-2") != null);
+    }
+    try dialog.handleKey(.page_up, .host_user_key, &rig.host);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const back = try screenText(allocator, &screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "Workspace: .") != null);
+        try std.testing.expect(std.mem.indexOf(u8, back, "mount-2") == null);
+    }
 }
 
 test "FLD-REC-001.I1 staged edit/remove flow and renderer pass checkAllAllocationFailures" {

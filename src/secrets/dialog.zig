@@ -3183,6 +3183,65 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog PageUp/PageDown moves selecti
     try std.testing.expectEqual(@as(usize, 5), dialog.selected);
 }
 
+test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog rendered scroll window advances on PageDown/PageUp using computed visible_rows" {
+    // @test(CRT-MGT-001.I11#d08576d5)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(allocator);
+    try json_buf.appendSlice(allocator, "{\"secrets\":[");
+    for (0..9) |i| {
+        if (i > 0) try json_buf.append(allocator, ',');
+        const entry = try std.fmt.allocPrint(
+            allocator,
+            "{{\"scope\":\"sandbox\",\"type\":\"service\",\"name\":\"svc-{d}\",\"secret\":\"(stored)\"}}",
+            .{i},
+        );
+        defer allocator.free(entry);
+        try json_buf.appendSlice(allocator, entry);
+    }
+    try json_buf.appendSlice(allocator, "],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}");
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json = json_buf.items;
+    const sx = backend.asBackend();
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    var renderer = SecretsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 10, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 5), dialog.visible_rows); // page size = 4
+    {
+        const before = try screenText(allocator, &screen);
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, "svc-0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "svc-5") == null);
+    }
+    try dialog.handleKey(.page_down, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 5), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const after = try screenText(allocator, &screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "svc-0") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "svc-5") != null);
+    }
+    try dialog.handleKey(.page_up, .host_user_key, sx);
+    try std.testing.expectEqual(@as(usize, 1), dialog.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const back = try screenText(allocator, &screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "svc-0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, back, "svc-5") == null);
+    }
+}
+
 test "CRT-MGT-001.I11 SecretsDialog renders active light theme surfaces, selection, and borders" {
     // @test(CRT-MGT-001.I11#d08576d5)
     const allocator = std.testing.allocator;

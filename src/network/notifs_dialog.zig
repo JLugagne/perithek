@@ -58,6 +58,8 @@ pub const NotifsDialog = struct {
     unread_count: u32 = 0,
     loading: tui.loader.Display = .{},
     visible_rows: usize = 1,
+    approvals_visible_rows: usize = 1,
+    feed_visible_rows: usize = 1,
 
     /// Initialize the dialog for one active sandbox.
     pub fn init(allocator: std.mem.Allocator, sandbox_name: []const u8) Error!NotifsDialog {
@@ -125,10 +127,14 @@ pub const NotifsDialog = struct {
         if (self.osc2) |osc| self.approvals.applyToOsc2(osc, self.unread_count);
     }
 
-    /// Page size for PageUp/PageDown: `max(1, visible_rows - 1)`.
+    /// Page size for PageUp/PageDown: `max(1, active_visible_rows - 1)`.
     pub fn pageSize(self: *const NotifsDialog) usize {
-        if (self.visible_rows <= 1) return 1;
-        return self.visible_rows - 1;
+        const active = switch (self.section) {
+            .approvals => self.approvals_visible_rows,
+            .feed => self.feed_visible_rows,
+        };
+        if (active <= 1) return 1;
+        return active - 1;
     }
 
     /// Handle one normalized key event. `Tab` switches sections; navigation and
@@ -351,11 +357,14 @@ pub const NotifsDialogRenderer = struct {
         const content_rows: usize = content_bottom - content_top;
         const approvals_rows: usize = if (content_rows <= 1) content_rows else (content_rows + 1) / 2;
         const feed_rows: usize = content_rows - approvals_rows;
-        const focused_rows = switch (dialog.section) {
-            .approvals => if (approvals_rows > 0) approvals_rows - 1 else 0,
-            .feed => if (feed_rows > 0) feed_rows - 1 else 0,
+        const approvals_list_rows: usize = if (approvals_rows > 0) approvals_rows - 1 else 0;
+        const feed_list_rows: usize = if (feed_rows > 0) feed_rows - 1 else 0;
+        dialog.approvals_visible_rows = if (approvals_list_rows > 0) approvals_list_rows else 1;
+        dialog.feed_visible_rows = if (feed_list_rows > 0) feed_list_rows else 1;
+        dialog.visible_rows = switch (dialog.section) {
+            .approvals => dialog.approvals_visible_rows,
+            .feed => dialog.feed_visible_rows,
         };
-        dialog.visible_rows = if (focused_rows > 0) focused_rows else 1;
 
         if (approvals_rows > 0) {
             const header_fg = if (dialog.section == .approvals) theme.warning else theme.text_secondary;
@@ -383,9 +392,10 @@ pub const NotifsDialogRenderer = struct {
                         const item = dialog.approvals.itemAt(index).?;
                         const row: u16 = content_top + 1 + @as(u16, @intCast(offset));
                         const selected = index == dialog.approvals.selectedIndex();
+                        const focused_selected = selected and dialog.section == .approvals;
                         const marker = if (selected) "> " else "  ";
-                        const row_bg = if (selected) theme.surface_selection else bg;
-                        if (selected) {
+                        const row_bg = if (focused_selected) theme.surface_selection else bg;
+                        if (focused_selected) {
                             var paint_x: u16 = 1;
                             while (paint_x + 1 < win.width) : (paint_x += 1) {
                                 win.writeCell(paint_x, row, .{
@@ -464,7 +474,6 @@ pub const NotifsDialogRenderer = struct {
         if (feed_rows > 0) {
             const feed_top: u16 = content_top + @as(u16, @intCast(approvals_rows));
             const header_fg = if (dialog.section == .feed) theme.danger else theme.text_secondary;
-            const feed_list_rows = feed_rows - 1;
             const header = if (feed_list_rows > 0 and dialog.feed.len > feed_list_rows) blk: {
                 const start = scrollStart(dialog.feed.selected, dialog.feed.len, feed_list_rows);
                 const end = @min(start + feed_list_rows, dialog.feed.len);
@@ -492,6 +501,7 @@ pub const NotifsDialogRenderer = struct {
                         const entry = dialog.feed.entryAt(index).?;
                         const row: u16 = feed_top + 1 + @as(u16, @intCast(offset));
                         const selected = index == dialog.feed.selected;
+                        const focused_selected = selected and dialog.section == .feed;
                         const marker = if (selected) "> " else "  ";
                         const formatted = entry.formatLine(&line_buf);
                         const composite = std.fmt.allocPrint(arena, "{s}{s}", .{ marker, formatted }) catch return error.OutOfMemory;
@@ -499,8 +509,8 @@ pub const NotifsDialogRenderer = struct {
                             .blocked_host => theme.danger,
                             .diagnostic => theme.text_primary,
                         };
-                        const row_bg = if (selected) theme.surface_selection else bg;
-                        if (selected) {
+                        const row_bg = if (focused_selected) theme.surface_selection else bg;
+                        if (focused_selected) {
                             var paint_x: u16 = 1;
                             while (paint_x + 1 < win.width) : (paint_x += 1) {
                                 win.writeCell(paint_x, row, .{
@@ -1421,7 +1431,8 @@ test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog PageUp/PageDown moves approvals
         defer allocator.free(host);
         try dialog.pushBlocked(host, @intCast(i + 1), null);
     }
-    dialog.visible_rows = 4; // page size = 3
+    dialog.approvals_visible_rows = 4;
+    dialog.feed_visible_rows = 4; // page size = 3
 
     // Approvals section.
     try dialog.handleKey(.page_down, .host_user_key, sx, .{});
@@ -1491,6 +1502,101 @@ test "NET-NTF-001.I4 TUI-NAV-001.I7 NotifsDialog renders active light theme surf
     try std.testing.expect(std.mem.indexOf(u8, feed_text, "blocked.example.com") != null);
 }
 
+test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog paints surface_selection only on the focused section" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const previous = tui.tokens.activeTheme();
+    defer tui.tokens.setActiveTheme(previous);
+    tui.tokens.setActiveTheme(tui.tokens.light_theme);
+    const light = tui.tokens.light_theme;
+    const json =
+        "[{\"id\":\"apr-1\",\"title\":\"Apr One\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Apr Two\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a2-allow\",\"label\":\"Allow\"},{\"id\":\"a2-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    try dialog.pushBlocked("blocked-a.example.com", 1, null);
+    try dialog.pushBlocked("blocked-b.example.com", 2, null);
+    var renderer = NotifsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const apr_row = (try screenRowIndexContaining(allocator, &screen, "Apr One")) orelse return error.TestUnexpectedResult;
+    const feed_row = (try screenRowIndexContaining(allocator, &screen, "blocked-b.example.com")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, apr_row).?.style.bg);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(2, feed_row).?.style.bg);
+
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(light.surface_panel.toVaxis(), screen.readCell(2, apr_row).?.style.bg);
+    try std.testing.expectEqual(light.surface_selection.toVaxis(), screen.readCell(2, feed_row).?.style.bg);
+}
+
+test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog Tab then PageDown uses feed page size immediately and advances rendered window" {
+    // @test(NET-APR-001.I3#c1d58a35)
+    // @test(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const json =
+        "[{\"id\":\"apr-1\",\"title\":\"Apr One\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"a1-allow\",\"label\":\"Allow\"},{\"id\":\"a1-dismiss\",\"label\":\"Dismiss\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "s");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(sx);
+    var i: usize = 8;
+    while (i > 0) {
+        i -= 1;
+        const host = try std.fmt.allocPrint(allocator, "host{d}.example.com", .{i});
+        defer allocator.free(host);
+        try dialog.pushBlocked(host, @intCast(i + 1), null);
+    }
+    // Odd-height layout: approvals list has 5 rows, feed list has 4 rows.
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try dialog.handleKey(.{ .char = 'j' }, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 1), dialog.feed.selected);
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    var renderer = NotifsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 16, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 5), dialog.approvals_visible_rows);
+    try std.testing.expectEqual(@as(usize, 4), dialog.feed_visible_rows);
+    {
+        const before = try gatherScreenText(allocator, &screen);
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, "host0.example.com") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "host4.example.com") == null);
+    }
+
+    // Tab immediately followed by PageDown, with no redraw between them.
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try dialog.handleKey(.page_down, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 4), dialog.feed.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    try std.testing.expectEqual(@as(usize, 4), dialog.visible_rows);
+    {
+        const after = try gatherScreenText(allocator, &screen);
+        defer allocator.free(after);
+        try std.testing.expect(std.mem.indexOf(u8, after, "host0.example.com") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after, "host4.example.com") != null);
+    }
+
+    try dialog.handleKey(.page_up, .host_user_key, sx, .{});
+    try std.testing.expectEqual(@as(usize, 1), dialog.feed.selected);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const back = try gatherScreenText(allocator, &screen);
+        defer allocator.free(back);
+        try std.testing.expect(std.mem.indexOf(u8, back, "host0.example.com") != null);
+    }
+}
+
 test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog page navigation and renderer pass checkAllAllocationFailures" {
     // @test(NET-APR-001.I3#c1d58a35)
     // @test(TUI-NAV-001.I7#458bca78)
@@ -1518,6 +1624,22 @@ test "NET-APR-001.I3 TUI-NAV-001.I7 NotifsDialog page navigation and renderer pa
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+fn screenRowIndexContaining(allocator: std.mem.Allocator, screen: *vaxis.Screen, needle: []const u8) !?u16 {
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(allocator);
+    for (0..screen.height) |row| {
+        row_buf.clearRetainingCapacity();
+        var col: u16 = 0;
+        while (col < screen.width) : (col += 1) {
+            const cell = screen.readCell(col, @intCast(row)).?;
+            if (cell.char.grapheme.len > 0) try row_buf.appendSlice(allocator, cell.char.grapheme);
+            if (cell.char.width == 2) col += 1;
+        }
+        if (std.mem.indexOf(u8, row_buf.items, needle) != null) return @intCast(row);
+    }
+    return null;
 }
 
 fn gatherScreenText(allocator: std.mem.Allocator, screen: *vaxis.Screen) ![]u8 {
