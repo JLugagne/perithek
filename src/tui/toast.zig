@@ -164,7 +164,7 @@ pub const ToastStack = struct {
     }
 
     fn insertFront(self: *ToastStack, card: Card) void {
-        if (self.count == max_visible and card.kind != .approval) {
+        if (self.count == max_visible) {
             var victim: ?usize = null;
             var i: usize = self.count;
             while (i > 0) {
@@ -176,7 +176,7 @@ pub const ToastStack = struct {
             }
             if (victim) |idx| {
                 self.removeAt(idx);
-            } else {
+            } else if (card.kind != .approval) {
                 // All visible slots are persistent approvals: drop the transient card.
                 return;
             }
@@ -622,11 +622,23 @@ test "TUI-NTF-001.I3 persistent approval cards survive transient blocked pressur
         const card = stack.cardAt(idx).?;
         try expect(std.mem.indexOf(u8, card.host(), "one.example.com") == null);
     }
-    stack.resolveApproval("apr-keep");
-    try expectEqual(@as(usize, 2), stack.visibleCount());
+    // A second approval arriving while full must evict the oldest transient card, not apr-keep.
+    stack.pushApproval("apr-second", "Second approval");
+    try expectEqual(max_visible, stack.visibleCount());
+    var keep_still_seen = false;
+    var second_seen = false;
     for (0..stack.visibleCount()) |idx| {
-        try expect(stack.cardAt(idx).?.kind == .blocked);
+        const card = stack.cardAt(idx).?;
+        if (card.kind == .approval and std.mem.eql(u8, card.id(), "apr-keep")) keep_still_seen = true;
+        if (card.kind == .approval and std.mem.eql(u8, card.id(), "apr-second")) second_seen = true;
     }
+    try expect(keep_still_seen);
+    try expect(second_seen);
+
+    stack.resolveApproval("apr-second");
+    stack.resolveApproval("apr-keep");
+    try expectEqual(@as(usize, 1), stack.visibleCount());
+    try expect(stack.cardAt(0).?.kind == .blocked);
 
     // When all slots are approvals, transient cards must not evict them.
     var approval_only = ToastStack.init(allocator);
