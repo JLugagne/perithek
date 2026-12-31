@@ -180,6 +180,51 @@ pub const Manager = struct {
         self.focus = .agent;
     }
 
+    /// Step 1 of hot recreation: close any open VM console PTY using the
+    /// `ADR-0003` teardown order (self-pipe wake, SIGTERM/1500ms/SIGKILL,
+    /// waitpid, thread join, close master fd).
+    /// @implements(FLD-REC-001.I5#f6e28d80)
+    pub fn closeVmForRecreation(self: *Manager) void {
+        if (self.vm) |handle| {
+            _ = handle.terminate();
+            handle.resetVt();
+            handle.deinit();
+            self.vm = null;
+        }
+        self.vm_fallback_active = false;
+        self.vm_input_received = false;
+        if (self.focus == .vm) self.focus = .agent;
+    }
+
+    /// Step 2 of hot recreation: detach and reap the agent PTY in the same
+    /// `ADR-0003` teardown order.
+    /// @implements(FLD-REC-001.I5#f6e28d80)
+    pub fn detachAndReapAgentForRecreation(self: *Manager) void {
+        if (self.agent) |handle| {
+            _ = handle.terminate();
+            handle.resetVt();
+            handle.deinit();
+            self.agent = null;
+        }
+    }
+
+    /// Step 5 of hot recreation: launch a fresh agent PTY via `sbx env run`
+    /// omitting `--force` and omitting initial CLI agent args (`-- <args...>`).
+    /// @implements(FLD-REC-001.I6#38d831ed)
+    /// @implements(FLD-REC-001.I7#d51cac22)
+    pub fn relaunchAgentForRecreation(self: *Manager) Error!void {
+        if (self.agent != null) return error.AgentAlreadyRunning;
+        var argv = try buildRecreationAgentArgv(self.allocator, self.options.context);
+        defer argv.deinit();
+        const handle = try self.spawnPty(.agent, argv.slice());
+        self.agent_generation += 1;
+        self.agent = handle;
+        self.focus = .agent;
+        self.overlay_return = .agent;
+        self.vm_fallback_active = false;
+        self.vm_input_received = false;
+    }
+
     /// @implements(TRM-PTY-002.I1#2724c628)
     /// @implements(TRM-PTY-002.S1#c110713d)
     pub fn guestShortcut(self: *Manager) Error!void {
@@ -407,6 +452,25 @@ pub const Manager = struct {
         self.restoreHostTerminal(true);
         self.vm_fallback_active = false;
         self.vm_input_received = false;
+    }
+
+    /// Immediate teardown for the recreation recovery `Exit (q)` path
+    /// (`FLD-REC-001.E2`): stop the event worker, reap PTYs, and restore the
+    /// host terminal and window title before the process exits non-zero.
+    /// @implements(FLD-REC-001.E2#67917890)
+    pub fn shutdownForExit(self: *Manager) void {
+        if (self.vm) |vm_handle| {
+            _ = vm_handle.terminate();
+            vm_handle.deinit();
+            self.vm = null;
+        }
+        self.stopEventWorkerOnce();
+        if (self.agent) |agent_handle| {
+            _ = agent_handle.terminate();
+            agent_handle.deinit();
+            self.agent = null;
+        }
+        self.restoreHostTerminal(true);
     }
 
     fn stopEventWorkerOnce(self: *Manager) void {
@@ -686,6 +750,15 @@ pub fn buildAgentArgv(allocator: std.mem.Allocator, context: Context) Error!Owne
     return buildArgvInternal(allocator, context, .run, null);
 }
 
+/// Build the hot-recreation relaunch argv (`sbx env run`), omitting initial
+/// CLI `-- <agent_args...>` and never adding `--force` (`FLD-REC-001.I6`).
+/// @implements(FLD-REC-001.I6#38d831ed)
+pub fn buildRecreationAgentArgv(allocator: std.mem.Allocator, context: Context) Error!OwnedArgv {
+    var recreation_context = context;
+    recreation_context.agent_args = &.{};
+    return buildAgentArgv(allocator, recreation_context);
+}
+
 /// @implements(TRM-PTY-002.I2#266b6802)
 pub fn buildVmArgv(allocator: std.mem.Allocator, context: Context, shell: []const u8) Error!OwnedArgv {
     return buildArgvInternal(allocator, context, .exec_it, shell);
@@ -904,6 +977,96 @@ test "TRM-PTY-001.I1 startAgent spawns agent PTY with deterministic backend argv
     try expectArgv(spawner.lastOf(.agent), &.{
         "sbx", "env", "run", "first.yaml", "second.yaml", "--", "--resume", "--model", "x",
     });
+}
+
+test "FLD-REC-001.I5 I6 I7 manager recreation helpers reap PTYs and relaunch without --force or initial agent args" {
+    // @test(FLD-REC-001.I5#f6e28d80)
+    // @test(FLD-REC-001.I6#38d831ed)
+    // @test(FLD-REC-001.I7#d51cac22)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &.{ "template.yaml", "./sbxenv.yaml" },
+            .cli_name = "custom-name",
+            .sbxenv_name = "ignored-yaml",
+            .agent = "claude",
+            .workdir_basename = "Demo",
+            .agent_args = &.{ "--resume", "--model", "x" },
+        },
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    try std.testing.expect(manager.hasAgent());
+    try std.testing.expect(manager.hasVm());
+
+    manager.closeVmForRecreation();
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expect(manager.hasAgent());
+    manager.detachAndReapAgentForRecreation();
+    try std.testing.expect(!manager.hasAgent());
+
+    try manager.relaunchAgentForRecreation();
+    try std.testing.expect(manager.hasAgent());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    try std.testing.expectEqual(@as(usize, 2), spawner.countKind(.agent));
+    const recorded = spawner.lastOf(.agent);
+    try expectArgv(recorded, &.{
+        "sbx", "env", "run", "--name", "custom-name", "template.yaml", "./sbxenv.yaml",
+    });
+    for (0..recorded.argc) |i| {
+        try std.testing.expect(!std.mem.eql(u8, recorded.arg(i), "--force"));
+        try std.testing.expect(!std.mem.eql(u8, recorded.arg(i), "--resume"));
+    }
+
+    var merged_spawner = FakeSpawner{};
+    var merged = Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &.{ "template.yaml", "./sbxenv.yaml" },
+            .sbxenv_name = "from-yaml",
+            .agent = "claude",
+            .workdir_basename = "demo",
+            .agent_args = &.{"--resume"},
+        },
+        .spawner = .{ .ctx = &merged_spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer merged.deinit();
+    try merged.startup();
+    merged.closeVmForRecreation();
+    merged.detachAndReapAgentForRecreation();
+    try merged.relaunchAgentForRecreation();
+    try expectArgv(merged_spawner.lastOf(.agent), &.{
+        "sbx", "env", "run", "template.yaml", "./sbxenv.yaml",
+    });
+}
+
+test "FLD-REC-001.I5 I6 manager shutdownForExit stops worker once and restores terminal and title" {
+    // @test(FLD-REC-001.I5#f6e28d80)
+    // @test(FLD-REC-001.I6#38d831ed)
+    const allocator = std.testing.allocator;
+    var log = HookLog{};
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        .hooks = .{
+            .event_worker_ctx = &log,
+            .stop_event_worker = HookLog.stopWorker,
+            .host_terminal = log.hostTerminal(),
+        },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    manager.shutdownForExit();
+    manager.shutdownForExit();
+    try std.testing.expect(!manager.hasAgent());
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expectEqual(@as(usize, 1), log.stop_count);
+    try std.testing.expectEqual(@as(usize, 1), log.restore_count);
+    try std.testing.expectEqual(@as(usize, 1), log.title_count);
 }
 
 test "TRM-PTY-001.S1 replaceAgent terminates old handle and starts fresh VT state" {

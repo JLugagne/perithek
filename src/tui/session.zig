@@ -218,6 +218,16 @@ pub const DialogHost = struct {
     approval_override: ?u32 = null,
     approval_override_generation: u64 = 0,
     approval_override_epoch: u64 = 0,
+    /// PTY manager for hot sandbox recreation (`FLD-REC-001.I5..I6`).
+    manager: ?*terminal.manager.Manager = null,
+    /// Ordered env config paths for `sbx env rm` / `sbx env run` (`I7`).
+    env_paths: []const []const u8 = &.{},
+    cli_name: ?[]const u8 = null,
+    sbxenv_name: ?[]const u8 = null,
+    local_sbxenv_path: []const u8 = "./sbxenv.yaml",
+    templates_dir: ?[]const u8 = null,
+    /// Set by the recreation recovery `Exit (q)` path (`FLD-REC-001.E2`).
+    exit_with_code: ?u8 = null,
 
     /// Record a successful host-user approval response so stale worker
     /// summaries cannot restore the pre-response count before resync finishes.
@@ -295,6 +305,7 @@ pub const DialogProvider = struct {
         draw: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, win: vaxis.Window, kind: focus.DialogKind) bool = null,
         layer: ?*const fn (ctx: ?*anyopaque, kind: focus.DialogKind) focus.DialogLayer = null,
         escapeSublayer: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, kind: focus.DialogKind) void = null,
+        notice: ?*const fn (ctx: ?*anyopaque, host: *DialogHost, note: router_mod.Notice) void = null,
     };
 };
 
@@ -499,6 +510,26 @@ pub const OverlayState = struct {
             },
             .recreation_started => {
                 self.osc2_ctl.resetForRecreation();
+                if (self.provider) |provider| {
+                    if (provider.vtable.notice) |notice_fn| {
+                        if (self.dialog_host) |host| notice_fn(provider.ctx, host, note);
+                    }
+                }
+            },
+            .recreation_retry, .recreation_failed, .recreation_finished => {
+                if (self.provider) |provider| {
+                    if (provider.vtable.notice) |notice_fn| {
+                        if (self.dialog_host) |host| notice_fn(provider.ctx, host, note);
+                    }
+                }
+            },
+            .exit_nonzero => {
+                if (self.dialog_host) |host| host.exit_with_code = 1;
+                if (self.provider) |provider| {
+                    if (provider.vtable.notice) |notice_fn| {
+                        if (self.dialog_host) |host| notice_fn(provider.ctx, host, note);
+                    }
+                }
             },
             else => {},
         }
@@ -762,6 +793,12 @@ fn runSessionLoop(
         .host_shortcut = request.host_config.host_shortcut,
         .guest_shortcut = request.host_config.guest_shortcut,
     };
+    const local_sbxenv_path = blk: {
+        if (request.plan.snapshot.env_paths.len > 0) {
+            break :blk request.plan.snapshot.env_paths[request.plan.snapshot.env_paths.len - 1];
+        }
+        break :blk "./sbxenv.yaml";
+    };
     var dialog_host = DialogHost{
         .allocator = allocator,
         .backend = request.backend,
@@ -771,6 +808,12 @@ fn runSessionLoop(
         .osc2 = &osc2_ctl,
         .menu_model = &router.menu_model,
         .router = &router,
+        .manager = &mgr,
+        .env_paths = request.plan.snapshot.env_paths,
+        .cli_name = request.command.cli_name,
+        .sbxenv_name = request.plan.snapshot.name,
+        .local_sbxenv_path = local_sbxenv_path,
+        .templates_dir = request.host_config.templates_dir,
     };
     overlay_state.dialog_host = &dialog_host;
 
@@ -836,6 +879,11 @@ fn runSessionLoop(
         }
 
         router.pollTick() catch |err| return mapRouterError(err);
+        if (dialog_host.exit_with_code) |code| {
+            mgr.shutdownForExit();
+            result.exit_code = code;
+            return result;
+        }
         if (router.exitRequested()) {
             result.exit_code = router.exitCode();
             if (result.exit_code != 0) {
@@ -1914,4 +1962,50 @@ test "session drainLiveEvents drains more than one 32-event batch in a bounded l
     try expect(drained >= 40);
     try expectEqual(drained, counting.count);
     try expectEqual(@as(usize, 0), worker.summary().queue_len);
+}
+
+test "FLD-REC-001.I6 E2 session routes recreation retry notice and records exit_with_code" {
+    // @test(FLD-REC-001.I6#38d831ed)
+    // @test(FLD-REC-001.E2#67917890)
+    const allocator = std.testing.allocator;
+    const Recorder = struct {
+        retries: usize = 0,
+        exit_notices: usize = 0,
+        last_kind: ?router_mod.NoticeKind = null,
+        fn notice(ctx: ?*anyopaque, _: *DialogHost, note: router_mod.Notice) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.last_kind = note.kind;
+            switch (note.kind) {
+                .recreation_retry => self.retries += 1,
+                .exit_nonzero => self.exit_notices += 1,
+                else => {},
+            }
+        }
+        const vtable = DialogProvider.VTable{ .notice = notice };
+    };
+    var recorder = Recorder{};
+    const provider = DialogProvider{ .ctx = &recorder, .vtable = &Recorder.vtable };
+    var host: DialogHost = undefined;
+    host.allocator = allocator;
+    host.exit_with_code = null;
+    host.manager = null;
+    host.env_paths = &.{ "template.yaml", "./sbxenv.yaml" };
+    host.cli_name = null;
+    host.sbxenv_name = "demo";
+    host.local_sbxenv_path = "./sbxenv.yaml";
+    host.templates_dir = "/tmp/templates";
+    var overlay: OverlayState = undefined;
+    overlay.provider = &provider;
+    overlay.dialog_host = &host;
+
+    overlay.handleNotice(.{ .kind = .recreation_retry, .dialog_kind = .folders });
+    try expectEqual(@as(usize, 1), recorder.retries);
+    try expectEqual(router_mod.NoticeKind.recreation_retry, recorder.last_kind.?);
+    try expectEqual(@as(?u8, null), host.exit_with_code);
+
+    overlay.handleNotice(.{ .kind = .exit_nonzero, .dialog_kind = .folders });
+    try expectEqual(@as(usize, 1), recorder.exit_notices);
+    try expectEqual(@as(?u8, 1), host.exit_with_code);
+    try expectEqualStrings("template.yaml", host.env_paths[0]);
+    try expectEqualStrings("./sbxenv.yaml", host.local_sbxenv_path);
 }

@@ -296,6 +296,11 @@ pub const SbxBackend = struct {
         runEnvironment: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8) Outcome(void),
         execEnvironment: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, command: []const []const u8) Outcome(void),
         streamEvents: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, callback: EventCallback) Outcome(void),
+        /// Optional `--name <name>` variant for `sbx env rm`; legacy callers and
+        /// vtable stubs may omit it and keep using `removeEnvironment`.
+        removeEnvironmentNamed: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, name: ?[]const u8) Outcome(void) = null,
+        /// Optional `--name <name>` variant for `sbx env run`.
+        runEnvironmentNamed: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8, name: ?[]const u8) Outcome(void) = null,
     };
 
     pub fn listSandboxes(self: SbxBackend, allocator: std.mem.Allocator) Outcome([]SandboxInfo) {
@@ -346,7 +351,25 @@ pub const SbxBackend = struct {
         return self.vtable.removeEnvironment(self.ctx, allocator, paths);
     }
 
+    /// `sbx env rm --no-input --force [--name <name>] <paths...>` (`FLD-REC-001.I7`).
+    pub fn removeEnvironmentNamed(self: SbxBackend, allocator: std.mem.Allocator, paths: []const []const u8, name: ?[]const u8) Outcome(void) {
+        if (self.vtable.removeEnvironmentNamed) |func| {
+            return func(self.ctx, allocator, paths, name);
+        }
+        if (name != null) return .{ .err = .{ .kind = .invalid_argument } };
+        return self.vtable.removeEnvironment(self.ctx, allocator, paths);
+    }
+
     pub fn runEnvironment(self: SbxBackend, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8) Outcome(void) {
+        return self.vtable.runEnvironment(self.ctx, allocator, paths, args);
+    }
+
+    /// `sbx env run [--name <name>] <paths...> [-- <args...>]` (`FLD-REC-001.I7`).
+    pub fn runEnvironmentNamed(self: SbxBackend, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8, name: ?[]const u8) Outcome(void) {
+        if (self.vtable.runEnvironmentNamed) |func| {
+            return func(self.ctx, allocator, paths, args, name);
+        }
+        if (name != null) return .{ .err = .{ .kind = .invalid_argument } };
         return self.vtable.runEnvironment(self.ctx, allocator, paths, args);
     }
 

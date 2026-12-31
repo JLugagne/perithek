@@ -21,14 +21,19 @@ const DrawArgs = std.meta.ArgsTuple(DrawFn);
 const VaxisWindow = @typeInfo(DrawArgs).@"struct".field_types[2];
 
 /// Composition-root dialog provider routing `[a]`/`[n]` to the network
-/// controller and `[s]` to the sandbox-scoped secrets dialog, leaving `[f]`
-/// ready for SL-02.
+/// controller, `[s]` to the sandbox-scoped secrets dialog, and `[f]` to the
+/// Folders dialog (`FLD-IN-001`).
 const CompositeDialogProvider = struct {
     network: tui.session.DialogProvider,
     secrets: tui.session.DialogProvider,
+    folders: tui.session.DialogProvider,
 
     fn select(self: *const CompositeDialogProvider, kind: tui.focus.DialogKind) tui.session.DialogProvider {
-        return if (kind == .secrets) self.secrets else self.network;
+        return switch (kind) {
+            .secrets => self.secrets,
+            .folders => self.folders,
+            else => self.network,
+        };
     }
 
     fn provider(self: *CompositeDialogProvider) tui.session.DialogProvider {
@@ -84,6 +89,12 @@ const CompositeDialogProvider = struct {
         if (selected.vtable.escapeSublayer) |func| func(selected.ctx, host, kind);
     }
 
+    fn notice(ctx: ?*anyopaque, host: *tui.session.DialogHost, note: tui.router.Notice) void {
+        const self: *CompositeDialogProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = if (note.dialog_kind) |kind| self.select(kind) else self.network;
+        if (selected.vtable.notice) |func| func(selected.ctx, host, note);
+    }
+
     const vtable = tui.session.DialogProvider.VTable{
         .open = open,
         .close = close,
@@ -93,6 +104,7 @@ const CompositeDialogProvider = struct {
         .draw = draw,
         .layer = layer,
         .escapeSublayer = escapeSublayer,
+        .notice = notice,
     };
 };
 
@@ -104,6 +116,7 @@ const CompositeDialogProvider = struct {
 /// @implements(TRM-IN-002#9157cd1b)
 /// @implements(NET-IN-001#94a69b9d)
 /// @implements(CRT-IN-001#0b6b1b00)
+/// @implements(FLD-IN-001#d711577c)
 pub fn main(init: std.process.Init) u8 {
     const env = config.config.Env{
         .xdg_config_home = init.environ_map.get("XDG_CONFIG_HOME") orelse "",
@@ -121,10 +134,17 @@ pub fn main(init: std.process.Init) u8 {
         .templates_dir = templates_dir,
     });
     defer secrets_dialogs.deinit();
+    var folders_dialogs = folders.folders_dialog.SessionFoldersDialog.init(.{
+        .io = init.io,
+        .local_path = "./sbxenv.yaml",
+        .templates_dir = templates_dir,
+    });
+    defer folders_dialogs.deinit();
 
     var composite = CompositeDialogProvider{
         .network = network_dialogs.provider(),
         .secrets = secrets_dialogs.provider(),
+        .folders = folders_dialogs.provider(),
     };
     const provider = composite.provider();
     return terminal.cli.runFromInitWithHooks(init, build_options.version, .{

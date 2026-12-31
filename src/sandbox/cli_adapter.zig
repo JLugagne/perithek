@@ -328,9 +328,18 @@ pub const CliSbxBackend = struct {
     }
 
     fn removeEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8) backend.Outcome(void) {
+        return removeEnvironmentImpl(ctx, allocator, paths, null);
+    }
+
+    fn removeEnvironmentNamed(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, name: ?[]const u8) backend.Outcome(void) {
+        return removeEnvironmentImpl(ctx, allocator, paths, name);
+    }
+
+    fn removeEnvironmentImpl(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, name: ?[]const u8) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
         for (paths) |path| security.input.validateHostPath(path) catch return .{ .err = invalidArgument() };
-        const argv = buildEnvRmArgv(allocator, self.options.program, paths) catch return .{ .err = ioFailed() };
+        if (name) |value| security.input.validateSandboxName(value) catch return .{ .err = invalidArgument() };
+        const argv = buildEnvRmNamedArgv(allocator, self.options.program, paths, name) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
             .ok => |value| value,
@@ -341,9 +350,24 @@ pub const CliSbxBackend = struct {
     }
 
     fn runEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, args: []const []const u8) backend.Outcome(void) {
+        return runEnvironmentImpl(ctx, allocator, paths, args, null);
+    }
+
+    fn runEnvironmentNamed(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, args: []const []const u8, name: ?[]const u8) backend.Outcome(void) {
+        return runEnvironmentImpl(ctx, allocator, paths, args, name);
+    }
+
+    fn runEnvironmentImpl(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        paths: []const []const u8,
+        args: []const []const u8,
+        name: ?[]const u8,
+    ) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
         for (paths) |path| security.input.validateHostPath(path) catch return .{ .err = invalidArgument() };
-        const argv = buildEnvRunArgv(allocator, self.options.program, paths, args) catch return .{ .err = ioFailed() };
+        if (name) |value| security.input.validateSandboxName(value) catch return .{ .err = invalidArgument() };
+        const argv = buildEnvRunNamedArgv(allocator, self.options.program, paths, args, name) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv, .interactive = true })) {
             .ok => |value| value,
@@ -478,6 +502,8 @@ pub const CliSbxBackend = struct {
         .runEnvironment = runEnvironment,
         .execEnvironment = execEnvironment,
         .streamEvents = streamEvents,
+        .removeEnvironmentNamed = removeEnvironmentNamed,
+        .runEnvironmentNamed = runEnvironmentNamed,
     };
 };
 
@@ -732,17 +758,39 @@ fn buildSecretRmArgv(allocator: Allocator, program: []const u8, service: []const
 }
 
 fn buildEnvRmArgv(allocator: Allocator, program: []const u8, paths: []const []const u8) ![][]const u8 {
+    return buildEnvRmNamedArgv(allocator, program, paths, null);
+}
+
+/// @implements(FLD-REC-001.I7#d51cac22)
+fn buildEnvRmNamedArgv(allocator: Allocator, program: []const u8, paths: []const []const u8, name: ?[]const u8) ![][]const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     defer list.deinit(allocator);
     try list.appendSlice(allocator, &.{ program, "env", "rm", "--no-input", "--force" });
+    if (name) |value| {
+        try list.appendSlice(allocator, &.{ "--name", value });
+    }
     try list.appendSlice(allocator, paths);
     return list.toOwnedSlice(allocator);
 }
 
 fn buildEnvRunArgv(allocator: Allocator, program: []const u8, paths: []const []const u8, args: []const []const u8) ![][]const u8 {
+    return buildEnvRunNamedArgv(allocator, program, paths, args, null);
+}
+
+/// @implements(FLD-REC-001.I7#d51cac22)
+fn buildEnvRunNamedArgv(
+    allocator: Allocator,
+    program: []const u8,
+    paths: []const []const u8,
+    args: []const []const u8,
+    name: ?[]const u8,
+) ![][]const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     defer list.deinit(allocator);
     try list.appendSlice(allocator, &.{ program, "env", "run" });
+    if (name) |value| {
+        try list.appendSlice(allocator, &.{ "--name", value });
+    }
     try list.appendSlice(allocator, paths);
     if (args.len > 0) {
         try list.append(allocator, "--");
@@ -1081,6 +1129,58 @@ test "SBX-BCK-001.I5 interactive env commands omit --no-input and --force on run
         .ok => {},
         .err => return error.TestUnexpectedResult,
     }
+}
+
+test "FLD-REC-001.I7 env rm and env run support optional --name after force and before paths" {
+    // @test(FLD-REC-001.I7#d51cac22)
+    const allocator = std.testing.allocator;
+
+    const rm_named = try buildEnvRmNamedArgv(allocator, "sbx", &.{ "tpl.yaml", "./sbxenv.yaml" }, "claude-demo");
+    defer allocator.free(rm_named);
+    try expectOwnedArgv(allocator, rm_named, &.{
+        "sbx", "env", "rm", "--no-input", "--force", "--name", "claude-demo", "tpl.yaml", "./sbxenv.yaml",
+    });
+
+    const rm_default = try buildEnvRmArgv(allocator, "sbx", &.{"tpl.yaml"});
+    defer allocator.free(rm_default);
+    try expectOwnedArgv(allocator, rm_default, &.{ "sbx", "env", "rm", "--no-input", "--force", "tpl.yaml" });
+
+    const run_named = try buildEnvRunNamedArgv(allocator, "sbx", &.{ "tpl.yaml", "./sbxenv.yaml" }, &.{}, "claude-demo");
+    defer allocator.free(run_named);
+    try expectOwnedArgv(allocator, run_named, &.{
+        "sbx", "env", "run", "--name", "claude-demo", "tpl.yaml", "./sbxenv.yaml",
+    });
+    for (run_named) |arg| try std.testing.expect(!std.mem.eql(u8, arg, "--force"));
+
+    var capture = TestCapture{};
+    var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
+    switch (cli.asBackend().removeEnvironmentNamed(allocator, &.{ "tpl.yaml", "./sbxenv.yaml" }, "claude-demo")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{
+        "sbx", "env", "rm", "--no-input", "--force", "--name", "claude-demo", "tpl.yaml", "./sbxenv.yaml",
+    });
+
+    switch (cli.asBackend().runEnvironmentNamed(allocator, &.{ "tpl.yaml", "./sbxenv.yaml" }, &.{}, "claude-demo")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{
+        "sbx", "env", "run", "--name", "claude-demo", "tpl.yaml", "./sbxenv.yaml",
+    });
+
+    const calls_before = capture.calls;
+    switch (cli.asBackend().removeEnvironmentNamed(allocator, &.{"./sbxenv.yaml"}, "-bad")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    try std.testing.expectEqual(calls_before, capture.calls);
+    switch (cli.asBackend().runEnvironmentNamed(allocator, &.{"./sbxenv.yaml"}, &.{}, "Bad Name")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    try std.testing.expectEqual(calls_before, capture.calls);
 }
 
 test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {

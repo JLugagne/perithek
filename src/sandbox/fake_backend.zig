@@ -66,6 +66,14 @@ pub const FakeSbxBackend = struct {
     last_sandbox_len: usize = 0,
     last_host_buf: [256]u8 = @splat(0),
     last_host_len: usize = 0,
+    last_env_name_buf: [128]u8 = @splat(0),
+    last_env_name_len: usize = 0,
+    last_env_paths_buf: [4][256]u8 = @splat(@splat(0)),
+    last_env_paths_len: [4]usize = @splat(0),
+    last_env_paths_count: usize = 0,
+    last_env_run_name_buf: [128]u8 = @splat(0),
+    last_env_run_name_len: usize = 0,
+    remove_environment_failures_remaining: usize = 0,
 
     /// @implements(SBX-BCK-001.I2#da6dd14e)
     pub fn init(fixtures: Fixtures) FakeSbxBackend {
@@ -94,6 +102,19 @@ pub const FakeSbxBackend = struct {
 
     pub fn lastHost(self: *const FakeSbxBackend) []const u8 {
         return self.last_host_buf[0..self.last_host_len];
+    }
+
+    pub fn lastEnvironmentName(self: *const FakeSbxBackend) []const u8 {
+        return self.last_env_name_buf[0..self.last_env_name_len];
+    }
+
+    pub fn lastEnvironmentPath(self: *const FakeSbxBackend, index: usize) ?[]const u8 {
+        if (index >= self.last_env_paths_count or index >= self.last_env_paths_buf.len) return null;
+        return self.last_env_paths_buf[index][0..self.last_env_paths_len[index]];
+    }
+
+    pub fn lastEnvironmentRunName(self: *const FakeSbxBackend) []const u8 {
+        return self.last_env_run_name_buf[0..self.last_env_run_name_len];
     }
 
     fn maybeForcedError(self: *const FakeSbxBackend) ?backend.BackendError {
@@ -206,20 +227,43 @@ pub const FakeSbxBackend = struct {
     }
 
     fn removeEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8) backend.Outcome(void) {
+        return removeEnvironmentNamed(ctx, allocator, paths, null);
+    }
+
+    fn removeEnvironmentNamed(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, name: ?[]const u8) backend.Outcome(void) {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         _ = allocator;
-        _ = paths;
         self.environment_removals += 1;
+        self.last_env_name_len = 0;
+        if (name) |value| {
+            self.last_env_name_len = 0;
+            copySlice(&self.last_env_name_buf, &self.last_env_name_len, value);
+        }
+        self.last_env_paths_count = @min(paths.len, self.last_env_paths_buf.len);
+        for (0..self.last_env_paths_count) |i| {
+            self.last_env_paths_len[i] = 0;
+            copySlice(&self.last_env_paths_buf[i], &self.last_env_paths_len[i], paths[i]);
+        }
+        if (self.remove_environment_failures_remaining > 0) {
+            self.remove_environment_failures_remaining -= 1;
+            return .{ .err = .{ .kind = .non_zero_exit, .exit_code = 1 } };
+        }
         if (self.maybeForcedError()) |err| return .{ .err = err };
         return .{ .ok = {} };
     }
 
     fn runEnvironment(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, args: []const []const u8) backend.Outcome(void) {
+        return runEnvironmentNamed(ctx, allocator, paths, args, null);
+    }
+
+    fn runEnvironmentNamed(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, args: []const []const u8, name: ?[]const u8) backend.Outcome(void) {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         _ = allocator;
         _ = paths;
         _ = args;
         self.environment_runs += 1;
+        self.last_env_run_name_len = 0;
+        if (name) |value| copySlice(&self.last_env_run_name_buf, &self.last_env_run_name_len, value);
         if (self.maybeForcedError()) |err| return .{ .err = err };
         return .{ .ok = {} };
     }
@@ -269,8 +313,48 @@ pub const FakeSbxBackend = struct {
         .runEnvironment = runEnvironment,
         .execEnvironment = execEnvironment,
         .streamEvents = streamEvents,
+        .removeEnvironmentNamed = removeEnvironmentNamed,
+        .runEnvironmentNamed = runEnvironmentNamed,
     };
 };
+
+test "FLD-REC-001.I7 fake records optional env rm/run names and supports failure injection" {
+    // @test(FLD-REC-001.I7#d51cac22)
+    const allocator = std.testing.allocator;
+    var fake = FakeSbxBackend.init(.{});
+    fake.remove_environment_failures_remaining = 1;
+    const sx = fake.asBackend();
+
+    switch (sx.removeEnvironmentNamed(allocator, &.{ "tpl.yaml", "./sbxenv.yaml" }, "claude-demo")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.non_zero_exit, be.kind),
+    }
+    try std.testing.expectEqual(@as(usize, 1), fake.environment_removals);
+    try std.testing.expectEqualStrings("claude-demo", fake.lastEnvironmentName());
+    try std.testing.expectEqualStrings("tpl.yaml", fake.lastEnvironmentPath(0).?);
+    try std.testing.expectEqualStrings("./sbxenv.yaml", fake.lastEnvironmentPath(1).?);
+
+    switch (sx.removeEnvironmentNamed(allocator, &.{ "tpl.yaml", "./sbxenv.yaml" }, "claude-demo")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), fake.environment_removals);
+    try std.testing.expectEqualStrings("claude-demo", fake.lastEnvironmentName());
+
+    switch (sx.removeEnvironment(allocator, &.{"./sbxenv.yaml"})) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.lastEnvironmentName().len);
+    try std.testing.expectEqualStrings("./sbxenv.yaml", fake.lastEnvironmentPath(0).?);
+
+    switch (sx.runEnvironmentNamed(allocator, &.{ "tpl.yaml", "./sbxenv.yaml" }, &.{}, "claude-demo")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqualStrings("claude-demo", fake.lastEnvironmentRunName());
+    try std.testing.expectEqual(@as(usize, 1), fake.environment_runs);
+}
 
 test "SBX-BCK-001.S1 fixture fake supports network log, approval response, and secret list with zero launches" {
     // @test(SBX-BCK-001.S1#367b0b2b)
