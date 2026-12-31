@@ -2,8 +2,8 @@ id: TUI-NAV-001
 domain: tui
 title: Host action menu, modal dispatch, and focus protection
 status: validated
-rev: 3
-validated_hash: 9880c728
+rev: 4
+validated_hash: d8a4123b
 glossary_hash: 22cb2c53
 statement: |
   The host shortcut (default Alt+H) must toggle a compact host action menu at the bottom of the screen above the status bar.
@@ -24,6 +24,8 @@ invariants:
     text: Background events from sbx never open the host action menu, never open a modal dialog, and never steal focus. Toast cards remain passive overlays that never capture keyboard focus.
   - id: TUI-NAV-001.I5
     text: The UI has no sidebar; layout consists solely of the viewport, floating VM window, status bar, non-blocking toast cards, on-demand host action menu, and on-demand modal dialogs.
+  - id: TUI-NAV-001.I6
+    text: The host action menu renders as a rounded Unicode bordered panel above the status bar with no ASCII dashed border. On terminals with at least 72 columns, the menu arranges items in two columns with key, arrow separator, label, and semantic badges. Zero counters render in green or stay omitted, and a centered footer displays close and guest shortcut hints. Narrow terminals collapse the menu into one column.
 scenarios:
   - id: TUI-NAV-001.S1
     given: Focus mode is AGENT.

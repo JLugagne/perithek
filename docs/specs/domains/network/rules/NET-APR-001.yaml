@@ -2,8 +2,8 @@ id: NET-APR-001
 domain: network
 title: Approval inspection and explicit host-user response
 status: validated
-rev: 2
-validated_hash: 26366fe1
+rev: 3
+validated_hash: 68209b08
 glossary_hash: fcce746e
 statement: |
   The Notifications and Approvals dialog and the Network dialog must display open approval requests from sbx policy approval ls --json with offered options.
@@ -16,7 +16,7 @@ invariants:
   - id: NET-APR-001.I2
     text: Perithek reads valid option IDs and labels exclusively from sbx policy approval ls --no-input --json. Perithek never parses plain-text inspect output.
   - id: NET-APR-001.I3
-    text: In the pinned approvals list, Tab switches dialog sections and j/k or Up/Down selects an approval request. Left/Right cycles offered grant options when more than one exists, y sends the selected grant option, and x sends the dismiss option. If an approval offers no grant or dismiss option, y or x displays a sanitized inline notice without a backend call.
+    text: In the pinned approvals list, Tab switches dialog sections and j/k or Up/Down selects an approval request. Space toggles a checklist mark ([x] or [ ]) on the selected approval, and Shift+A toggles marks across all open approvals. Left/Right cycles offered grant options when more than one exists, y or Enter sends the selected grant option, and x sends the dismiss option. When one or more approvals are checked, y, Enter, or x applies to every checked approval in order and clears the marks on completion. If an approval offers no grant or dismiss option, y or x skips it with a sanitized inline notice without a backend call.
   - id: NET-APR-001.I4
     text: Every approve or reject action invokes sbx policy approval respond --no-input <approval_id> --option <option_id> through SbxBackend with zero shell wrappers.
   - id: NET-APR-001.I5
@@ -32,6 +32,10 @@ scenarios:
     given: One open approval request with ID apr-123 appears pinned in the dialog.
     when: The host-user selects apr-123 and presses x.
     then: Perithek invokes sbx policy approval respond --no-input apr-123 --option <dismiss_option_id> and updates counters.
+  - id: NET-APR-001.S3
+    given: Three open approval requests (apr-1, apr-2, apr-3) appear in the approvals list.
+    when: The host-user checks apr-1 and apr-3 with Space and presses y.
+    then: Perithek invokes sbx policy approval respond for apr-1 and apr-3, leaves apr-2 open, clears the checklist marks, displays a batch summary, and updates counters.
 errors:
   - id: NET-APR-001.E1
     when: sbx policy approval respond fails because the approval expired or was answered elsewhere.

@@ -8,11 +8,20 @@
 ## 2. Alternate Screen Geometry (`libvaxis` + `libghostty-vt`)
 For a host terminal of width `W` and height `H` (`H >= 2`, `TRM-RND-001`):
 - **Agent PTY viewport**: rows `0 .. H - 2`, dimensions `W x (H - 1)` applied via `TIOCSWINSZ`. Always rendered as the background layer.
-- **Startup splash screen (`TRM-RND-001.I7`)**: rendered centered inside rows `0 .. H - 2` before the agent PTY emits its first output byte, using 24-bit truecolor Unicode half-blocks (`▀`, `▄`, `█`) rasterized from `docs/assets/logo.svg` (`#FA5D34` coral-orange chevrons, `#18181B` dark body, `#FFFFFF` `>` chevron) plus sanitized single-line `Starting <agent> in <sandbox>...` text; clears automatically on the first agent byte (compact text fallback on small terminals).
+- **Startup splash screen (`TRM-RND-001.I7`)**: rendered centered inside rows `0 .. H - 2` before the agent PTY emits its first output byte AND centered inside the floating VM window interior before the lazy VM console PTY emits its first output byte, using 24-bit truecolor Unicode half-blocks (`▀`, `▄`, `█`) rasterized from `docs/assets/logo.svg` (`#FA5D34` coral-orange chevrons, `#18181B` dark body, `#FFFFFF` `>` chevron) plus sanitized single-line status text (`Starting <agent> in <sandbox>...` or `Starting VM shell in <sandbox>...`); clears automatically on the first byte from that PTY (compact text fallback when pane is smaller than `32x16`).
 - **Floating VM console window (`TRM-RND-001.I1`)**: when `focus == VM` and `W >= 24, H >= 10`, rendered centered over the visible agent viewport with outer margins `margin_x = max(2, W / 12)` and `margin_y = max(1, (H - 1) / 10)`, 1-cell `#c084fc` border with header `[ VM · <sandbox> ]` and `Alt+G agent` hint, and inner PTY `TIOCSWINSZ` dimensions `(W - 2 * margin_x - 2) x ((H - 1) - 2 * margin_y - 2)`. Falls back to full `W x (H - 1)` when `W < 24` or `H < 10`.
 - **Bottom-right notification toast cards (`TUI-NTF-001`)**: up to 3 stacked compact cards anchored directly above row `H - 1` with a 1-column right margin, max width `min(48, W - 4)` columns, suppressed when `W < 40` or `H < 8`, hidden when `MENU`/`DIALOG`/`.recreating` is open. Blocked/diagnostic cards use `#f87171` border with 6-second auto-dismiss and `x<N>` host deduplication; open approval cards use `#fbbf24` border and persist until resolved or `[a]` is opened. Left-clicking a visible toast card opens `[a]` directly.
 - **Status bar (`TUI-BAR-001`)**: row `H - 1` (fixed 1 row). Records exact rendered column hitboxes for `▲ N apr` and `✕ N unread`; left-clicking either hitbox from `AGENT`, `VM`, or `MENU` opens `[a]` directly (`TUI-BAR-001.I5`).
-- **Host action menu**: compact dock directly above the status bar (top border `#facc15`).
+- **Host action menu (`TUI-NAV-001.I6`)**: `which-key`-style floating/bottom panel directly above row `H - 1` with rounded Unicode border (`╭─╮│╰─╯`, zero ASCII dashed borders), `#facc15` header title (`Perithek`) + shortcut badge, clean 2-column `key  →  label` layout for `W >= 72` (1-column fallback when `W < 72`), semantic colored badges (green `✓ 0` or omitted when zero, amber/red only when `> 0`), and a centered bottom footer (`esc  close  ·  Alt+G  vm`).
+```text
+╭─ Perithek ──────────────────────────────────────────────────────── Alt+H ─╮
+│                                                                           │
+│   a  →  Approvals & Notifs   ▲ 2 apr   ✓ 0 unread      s  →  Secrets      │
+│   n  →  Network Policy       ✕ 22 blocked              f  →  Folders      │
+│                                                                           │
+│                      esc  close   ·   Alt+G  vm                           │
+╰───────────────────────────────────────────────────────────────────────────╯
+```
 - **Modal dialogs**: centered inside rows `0 .. H - 2`, border `#22d3ee` (or `#f87171` for destructive confirmation), with uniform padding, header/footer alignment, and clipped columns across `[a]`, `[n]`, `[s]`, `[f]`.
 - **Minimum size guard**: when `H < 2` or `W < 10`, pause PTY draws and display a minimal size notice.
 

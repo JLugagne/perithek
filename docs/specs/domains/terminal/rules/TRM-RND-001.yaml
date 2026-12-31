@@ -2,8 +2,8 @@ id: TRM-RND-001
 domain: terminal
 title: Headless VT emulation and TUI viewport display
 status: validated
-rev: 4
-validated_hash: d9c15d5e
+rev: 5
+validated_hash: 8cf23ba6
 glossary_hash: b8079385
 statement: |
   Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the agent PTY viewport, the centered floating VM window, and the startup splash screen through libvaxis.
@@ -31,7 +31,7 @@ invariants:
   - id: TRM-RND-001.I6
     text: Perithek writes terminal capability and state query replies from libghostty-vt (DSR, DA, OSC 10/11) back to the source PTY master fd. This prevents TUI agents from probe stalls.
   - id: TRM-RND-001.I7
-    text: At startup before the agent PTY emits its first output byte, perithek renders a centered splash screen from the perithek logo (24-bit truecolor Unicode half-blocks with
+    text: Before the agent PTY emits its first output byte, perithek renders a centered splash screen in the viewport. Before the VM console PTY emits its first output byte, perithek renders the centered splash screen inside the floating VM window. Each splash screen displays the perithek logo in 24-bit truecolor Unicode half-blocks and one sanitized status line. Small panes render a compact text fallback. The splash screen clears on the first PTY output byte.
 scenarios:
   - id: TRM-RND-001.S1
     given: The host terminal window has 120 columns and 40 rows.
@@ -46,9 +46,9 @@ scenarios:
     when: The host-user toggles the VM console PTY via the guest shortcut.
     then: Perithek renders the agent viewport in the background and overlays a centered bordered floating VM window (margin_x = 10, margin_y = 3, inner TIOCSWINSZ 98x31).
   - id: TRM-RND-001.S4
-    given: Perithek starts a session and the agent PTY has not emitted any bytes yet.
-    when: The host TUI draws the initial frame and then receives the first agent PTY byte.
-    then: The initial frame displays the centered logo splash screen with sanitized status text, and the next frame after agent output displays the live agent viewport.
+    given: Perithek starts an agent PTY or opens a lazy VM console PTY that has not emitted bytes yet.
+    when: The host TUI draws the initial frame and then receives the first byte from that PTY.
+    then: The initial frame shows the centered logo splash screen in the target pane, and the next frame shows live PTY output.
 errors:
   - id: TRM-RND-001.E1
     when: The host terminal height is less than 2 rows or width is less than 10 columns.
