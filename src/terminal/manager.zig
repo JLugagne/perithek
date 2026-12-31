@@ -121,6 +121,7 @@ pub const Manager = struct {
     focus: Focus = .agent,
     overlay_return: Focus = .agent,
     agent_generation: u64 = 0,
+    agent_has_output: bool = false,
     vm_fallback_active: bool = false,
     vm_input_received: bool = false,
     notifications: [max_notifications]Notification = @splat(Notification{}),
@@ -168,6 +169,7 @@ pub const Manager = struct {
             old.deinit();
             self.agent = null;
         }
+        self.agent_has_output = false;
         try self.spawnAgentHandle();
     }
 
@@ -177,6 +179,7 @@ pub const Manager = struct {
         const handle = try self.spawnPty(.agent, argv.slice());
         self.agent_generation += 1;
         self.agent = handle;
+        self.agent_has_output = false;
         self.focus = .agent;
     }
 
@@ -206,6 +209,7 @@ pub const Manager = struct {
             handle.deinit();
             self.agent = null;
         }
+        self.agent_has_output = false;
     }
 
     /// Step 5 of hot recreation: launch a fresh agent PTY via `sbx env run`
@@ -219,6 +223,7 @@ pub const Manager = struct {
         const handle = try self.spawnPty(.agent, argv.slice());
         self.agent_generation += 1;
         self.agent = handle;
+        self.agent_has_output = false;
         self.focus = .agent;
         self.overlay_return = .agent;
         self.vm_fallback_active = false;
@@ -273,7 +278,7 @@ pub const Manager = struct {
     }
 
     /// Forward a bracketed paste to the active AGENT or VM PTY.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn sendPaste(self: *Manager, bytes: []const u8) Error!void {
         const handle = self.activeHandle() orelse return error.NoActivePty;
         handle.snapScrollOnInput();
@@ -284,15 +289,20 @@ pub const Manager = struct {
     /// Route a viewport mouse event: VT mouse mode forwards to the active
     /// PTY, otherwise wheel events scroll local scrollback. The status bar
     /// row H - 1 is never forwarded.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn handleMouse(self: *Manager, event: vt.MouseEvent) Error!MouseResult {
         const handle = self.activeHandle() orelse return .ignored;
         if (self.options.rows == 0) return .ignored;
         const status_row = self.options.rows - 1;
         if (event.row >= status_row) return .ignored;
 
+        var effective_event = event;
+        if (self.focus == .vm) {
+            effective_event = viewport.translateVmMouse(self.options.cols, self.options.rows, event) orelse return .ignored;
+        }
+
         if (handle.pointer().mouseReportingEnabled()) {
-            const encoded = handle.pointer().encodeMouse(self.allocator, event) catch |err| switch (err) {
+            const encoded = handle.pointer().encodeMouse(self.allocator, effective_event) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidArgument,
             };
@@ -302,7 +312,7 @@ pub const Manager = struct {
             return .forwarded;
         }
 
-        switch (event.button) {
+        switch (effective_event.button) {
             .wheel_up => {
                 handle.pointer().scrollViewport(-wheel_scroll_lines);
                 return .scrolled;
@@ -317,7 +327,7 @@ pub const Manager = struct {
 
     /// Consume Shift+PageUp/PageDown for local scrollback when VT mouse mode
     /// is off in AGENT or VM focus.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn handleScrollShortcut(self: *Manager, key: ScrollKey, shift: bool) bool {
         if (!shift) return false;
         const handle = self.activeHandle() orelse return false;
@@ -328,15 +338,18 @@ pub const Manager = struct {
 
     /// Resize host terminal dimensions, propagating W x (H - 1) to both PTYs
     /// and their dedicated VT emulators.
-    /// @implements(TRM-RND-001.I1#a2d45028)
-    /// @implements(TRM-RND-001.I2#8453ee48)
+    /// @implements(TRM-RND-001.I1#80ac2530)
+    /// @implements(TRM-RND-001.I2#8271e72e)
     pub fn resize(self: *Manager, rows: u16, cols: u16) Error!void {
         self.options.rows = rows;
         self.options.cols = cols;
         const layout = viewport.computeLayout(cols, rows);
         if (layout.paused) return;
         if (self.agent) |handle| try handle.resize(layout.rows, layout.cols);
-        if (self.vm) |handle| try handle.resize(layout.rows, layout.cols);
+        if (self.vm) |handle| {
+            const vm_dims = vmViewportSize(rows, cols);
+            try handle.resize(vm_dims.rows, vm_dims.cols);
+        }
     }
 
     fn activeHandle(self: *Manager) ?*pty.PtyHandle {
@@ -373,9 +386,14 @@ pub const Manager = struct {
             }
         }
         if (self.agent) |agent_handle| {
+            if (!self.agent_has_output) {
+                var probe: [1]u8 = undefined;
+                if (agent_handle.screen(&probe).len > 0) self.agent_has_output = true;
+            }
             if (agent_handle.pollExit()) |info| {
                 agent_handle.deinit();
                 self.agent = null;
+                self.agent_has_output = false;
                 self.cleanupOnAgentExit();
                 return .{ .agent_exited = info };
             }
@@ -450,6 +468,7 @@ pub const Manager = struct {
         }
         self.stopEventWorkerOnce();
         self.restoreHostTerminal(true);
+        self.agent_has_output = false;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
     }
@@ -543,6 +562,16 @@ pub const Manager = struct {
         return self.agent_generation;
     }
 
+    /// Whether the current agent PTY generation has emitted at least one
+    /// output byte (false at startup and after agent replacement/relaunch).
+    /// @implements(TRM-RND-001.I7#db45f3c6)
+    pub fn agentHasOutput(self: *const Manager) bool {
+        const handle = self.agent orelse return false;
+        if (self.agent_has_output) return true;
+        var probe: [1]u8 = undefined;
+        return handle.screen(&probe).len > 0;
+    }
+
     pub fn notificationCount(self: *const Manager) usize {
         return self.notification_count;
     }
@@ -570,7 +599,10 @@ pub const Manager = struct {
     }
 
     fn spawnPty(self: *Manager, kind: PtyKind, argv: []const []const u8) Error!*pty.PtyHandle {
-        const dims = hostViewportSize(self.options.rows, self.options.cols);
+        const dims = if (kind == .vm)
+            vmViewportSize(self.options.rows, self.options.cols)
+        else
+            hostViewportSize(self.options.rows, self.options.cols);
         const request = SpawnRequest{
             .kind = kind,
             .argv = argv,
@@ -661,13 +693,23 @@ pub const Manager = struct {
 };
 
 /// Effective PTY viewport size for a host terminal, reserving the status bar.
-/// @implements(TRM-RND-001.I1#a2d45028)
+/// @implements(TRM-RND-001.I1#80ac2530)
 fn hostViewportSize(rows: u16, cols: u16) pty.Size {
     const layout = viewport.computeLayout(cols, rows);
     if (!layout.paused) return .{ .rows = layout.rows, .cols = layout.cols };
     return .{
         .rows = @max(@as(u16, 1), layout.rows),
         .cols = @max(@as(u16, 1), layout.cols),
+    };
+}
+
+/// Effective PTY size for the VM console PTY inside the floating VM window.
+/// @implements(TRM-RND-001.I1#80ac2530)
+fn vmViewportSize(rows: u16, cols: u16) pty.Size {
+    const rect = viewport.floatingVmRect(cols, rows);
+    return .{
+        .rows = @max(@as(u16, 1), rect.inner_h),
+        .cols = @max(@as(u16, 1), rect.inner_w),
     };
 }
 
@@ -1694,10 +1736,10 @@ test "TRM-PTY-002.S1 guest shortcut preserves active overlay focus when spawning
     }
 }
 
-test "TRM-RND-001.S1 host 120x40 spawns PTY at 120x39 and resizes to 100x29 via TIOCSWINSZ" {
+test "TRM-RND-001.S1 host 120x40 spawns agent 120x39 and VM 98x31 then resizes via TIOCSWINSZ" {
     // @integration(TRM-RND-001.S1#b9f2dbaa)
-    // @test(TRM-RND-001.I1#a2d45028)
-    // @test(TRM-RND-001.I2#8453ee48)
+    // @test(TRM-RND-001.I1#80ac2530)
+    // @test(TRM-RND-001.I2#8271e72e)
     const allocator = std.testing.allocator;
     const RealPtySpawner = struct {
         fn spawn(_: ?*anyopaque, alloc: std.mem.Allocator, request: SpawnRequest) Error!*pty.PtyHandle {
@@ -1725,20 +1767,20 @@ test "TRM-RND-001.S1 host 120x40 spawns PTY at 120x39 and resizes to 100x29 via 
 
     try manager.guestShortcut();
     const vm_handle = manager.vmHandle().?;
-    try std.testing.expectEqual(pty.Size{ .rows = 39, .cols = 120 }, vm_handle.size());
+    try std.testing.expectEqual(pty.Size{ .rows = 31, .cols = 98 }, vm_handle.size());
 
     try manager.resize(30, 100);
     try std.testing.expectEqual(pty.Size{ .rows = 29, .cols = 100 }, agent_handle.size());
-    try std.testing.expectEqual(pty.Size{ .rows = 29, .cols = 100 }, vm_handle.size());
+    try std.testing.expectEqual(pty.Size{ .rows = 23, .cols = 82 }, vm_handle.size());
     try std.testing.expectEqual(@as(u16, 100), manager.agentVt().?.cols());
     try std.testing.expectEqual(@as(u16, 29), manager.agentVt().?.rows());
-    try std.testing.expectEqual(@as(u16, 100), manager.vmVt().?.cols());
-    try std.testing.expectEqual(@as(u16, 29), manager.vmVt().?.rows());
+    try std.testing.expectEqual(@as(u16, 82), manager.vmVt().?.cols());
+    try std.testing.expectEqual(@as(u16, 23), manager.vmVt().?.rows());
     try std.testing.expectEqual(@as(u16, 29), viewport.computeLayout(100, 30).statusRow());
 }
 
 test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isolation and snap-back" {
-    // @test(TRM-RND-001.I4#e092c347)
+    // @test(TRM-RND-001.I4#d56173be)
     const allocator = std.testing.allocator;
     var spawner = FakeSpawner{};
     var manager = Manager.init(allocator, .{
@@ -1769,15 +1811,44 @@ test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isola
 
         handle.pushOutput("\x1b[?1000h\x1b[?1006h");
         const before_mouse = handle.writeCount();
+        if (focus_index == 1) {
+            const margin = try manager.handleMouse(.{
+                .col = 1,
+                .row = 1,
+                .button = .left,
+                .action = .press,
+            });
+            try std.testing.expectEqual(MouseResult.ignored, margin);
+            const border = try manager.handleMouse(.{
+                .col = 6,
+                .row = 2,
+                .button = .left,
+                .action = .press,
+            });
+            try std.testing.expectEqual(MouseResult.ignored, border);
+            const status = try manager.handleMouse(.{
+                .col = 10,
+                .row = 23,
+                .button = .left,
+                .action = .press,
+            });
+            try std.testing.expectEqual(MouseResult.ignored, status);
+            try std.testing.expectEqual(before_mouse, handle.writeCount());
+        }
+        const click_col: u16 = if (focus_index == 1) 12 else 4;
+        const click_row: u16 = if (focus_index == 1) 7 else 3;
         const forwarded = try manager.handleMouse(.{
-            .col = 4,
-            .row = 3,
+            .col = click_col,
+            .row = click_row,
             .button = .left,
             .action = .press,
         });
         try std.testing.expectEqual(MouseResult.forwarded, forwarded);
         try std.testing.expectEqual(before_mouse + 1, handle.writeCount());
-        try std.testing.expectEqualStrings("\x1b[<0;5;4M", handle.lastWritten(&buf));
+        try std.testing.expectEqualStrings(
+            if (focus_index == 1) "\x1b[<0;6;5M" else "\x1b[<0;5;4M",
+            handle.lastWritten(&buf),
+        );
 
         const status_bar = try manager.handleMouse(.{
             .col = 4,
@@ -1796,9 +1867,11 @@ test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isola
         }
         handle.pushOutput(scroll_payload.items);
 
+        const wheel_col: u16 = if (focus_index == 1) 7 else 1;
+        const wheel_row: u16 = if (focus_index == 1) 3 else 1;
         const wheel = try manager.handleMouse(.{
-            .col = 1,
-            .row = 1,
+            .col = wheel_col,
+            .row = wheel_row,
             .button = .wheel_up,
             .action = .press,
         });
@@ -1833,4 +1906,89 @@ test "TRM-RND-001.I4 paste, mouse forwarding, local scrollback, status-row isola
     }));
     try std.testing.expect(!manager.handleScrollShortcut(.page_up, true));
     manager.exitOverlay();
+}
+
+test "TRM-RND-001.I7 agentHasOutput tracks first agent byte and resets on replace/relaunch" {
+    // @test(TRM-RND-001.I7#db45f3c6)
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expect(!manager.agentHasOutput());
+
+    manager.agentHandle().?.pushOutput("x");
+    _ = manager.tick();
+    try std.testing.expect(manager.agentHasOutput());
+
+    try manager.replaceAgent();
+    try std.testing.expect(!manager.agentHasOutput());
+    manager.agentHandle().?.pushOutput("y");
+    _ = manager.tick();
+    try std.testing.expect(manager.agentHasOutput());
+
+    manager.detachAndReapAgentForRecreation();
+    try manager.relaunchAgentForRecreation();
+    try std.testing.expect(!manager.agentHasOutput());
+    manager.agentHandle().?.pushOutput("z");
+    _ = manager.tick();
+    try std.testing.expect(manager.agentHasOutput());
+}
+
+test "TRM-RND-001.S4 splash frame precedes live agent viewport after first agent byte" {
+    // @integration(TRM-RND-001.S4#03eaac3a)
+    // @test(TRM-RND-001.I7#db45f3c6)
+    const allocator = std.testing.allocator;
+    const vaxis = @import("vaxis");
+    const splash = @import("splash.zig");
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try std.testing.expect(!manager.agentHasOutput());
+
+    var vp = try viewport.Viewport.init(allocator, 120, 40);
+    defer vp.deinit();
+    var splash_renderer = splash.SplashRenderer.init(allocator);
+    defer splash_renderer.deinit();
+    const win = vp.window().?;
+    try splash_renderer.draw(win, "claude", "claude-demo");
+
+    const coral = vaxis.Color{ .rgb = .{ 0xFA, 0x5D, 0x34 } };
+    var saw_coral = false;
+    var saw_status = false;
+    var row: u16 = 0;
+    while (row < vp.screen.?.height) : (row += 1) {
+        var line: [1024]u8 = undefined;
+        var line_len: usize = 0;
+        var col: u16 = 0;
+        while (col < vp.screen.?.width) : (col += 1) {
+            const cell = vp.screen.?.readCell(col, row).?;
+            if (cell.style.fg.eql(coral) or cell.style.bg.eql(coral)) saw_coral = true;
+            if (cell.char.grapheme.len > 0 and line_len + cell.char.grapheme.len <= line.len) {
+                @memcpy(line[line_len..][0..cell.char.grapheme.len], cell.char.grapheme);
+                line_len += cell.char.grapheme.len;
+            }
+        }
+        if (std.mem.indexOf(u8, line[0..line_len], "Starting claude in claude-demo...") != null) saw_status = true;
+    }
+    try std.testing.expect(saw_coral);
+    try std.testing.expect(saw_status);
+
+    manager.agentHandle().?.pushOutput("LIVE-AGENT-BYTES");
+    _ = manager.tick();
+    try std.testing.expect(manager.agentHasOutput());
+    try vp.draw(manager.agentVt().?);
+    const first = vp.screen.?.readCell(0, 0).?;
+    try std.testing.expectEqualStrings("L", first.char.grapheme);
 }
