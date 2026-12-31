@@ -1373,6 +1373,9 @@ pub const SessionRequest = struct {
     env_map: ?*std.process.Environ.Map = null,
     loop_budget: ?usize = null,
     poll_timeout_ms: i32 = 20,
+    policy_syncer: ?PolicySyncer = null,
+    fresh_sandbox: bool = false,
+    local_path: []const u8 = "",
 };
 
 /// Runtime vtable hook allowing the composition root to inject the full TUI session.
@@ -1574,6 +1577,8 @@ fn runAgentSession(
     plan: *LaunchPlan,
     workdir_basename: []const u8,
     vm_shell: []const u8,
+    fresh_sandbox: bool,
+    templates_dir: ?[]const u8,
 ) u8 {
     var session = TerminalSession.init(ctx.streams);
     const title_label = std.fmt.allocPrint(allocator, "perithek · {s}", .{plan.resolved_agent}) catch {
@@ -1611,6 +1616,19 @@ fn runAgentSession(
         // session.deinit + manager.deinit finish title and handle cleanup.
         return 1;
     };
+    if (fresh_sandbox) {
+        if (ctx.policy_syncer) |syncer| {
+            var cli_sbx = sandbox.cli_adapter.CliSbxBackend.init(ctx.io, .{});
+            const backend = ctx.backend orelse cli_sbx.asBackend();
+            syncer.vtable.sync(syncer.ctx, allocator, .{
+                .io = ctx.io,
+                .backend = backend,
+                .sandbox_name = plan.resolved_name.slice(),
+                .local_path = ctx.local_path,
+                .templates_dir = templates_dir,
+            });
+        }
+    }
 
     var fallback_env_map = std.process.Environ.Map.init(allocator);
     defer fallback_env_map.deinit();
@@ -1758,6 +1776,8 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                 writeFdBestEffort(ctx.streams.stderr_fd, "perithek: edit requires a TTY on both stdin and stdout\n");
                 return 1;
             }
+            var target_dir: ?std.Io.Dir = null;
+            defer if (target_dir) |*d| d.close(ctx.io);
             var target_owned: ?[]u8 = null;
             defer if (target_owned) |owned| allocator.free(owned);
             var resolved_target: []const u8 = edit_cmd.path;
@@ -1787,12 +1807,26 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                 return 1;
             };
             defer cfg.deinit(allocator);
+            var target_parent_buf: [std.fs.max_path_bytes]u8 = undefined;
             var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const cwd_n = ctx.base_dir.realPath(ctx.io, &cwd_buf) catch {
-                writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to resolve working directory\n");
-                return 1;
+            const workdir_basename: []const u8 = if (ctx.workdir_basename_override) |override| override else blk: {
+                if (std.fs.path.dirname(resolved_target)) |dir| {
+                    if (dir.len > 0) {
+                        const parent_len = if (std.fs.path.isAbsolute(dir))
+                            std.Io.Dir.realPathFileAbsolute(ctx.io, dir, &target_parent_buf) catch 0
+                        else
+                            ctx.base_dir.realPathFile(ctx.io, dir, &target_parent_buf) catch 0;
+                        if (parent_len > 0) {
+                            break :blk std.fs.path.basename(target_parent_buf[0..parent_len]);
+                        }
+                    }
+                }
+                const cwd_n = ctx.base_dir.realPath(ctx.io, &cwd_buf) catch {
+                    writeFdBestEffort(ctx.streams.stderr_fd, "perithek: failed to resolve working directory\n");
+                    return 1;
+                };
+                break :blk std.fs.path.basename(cwd_buf[0..cwd_n]);
             };
-            const workdir_basename = ctx.workdir_basename_override orelse std.fs.path.basename(cwd_buf[0..cwd_n]);
             const editor = ctx.env_editor orelse {
                 writeFdBestEffort(ctx.streams.stderr_fd, "perithek: editor is not available\n");
                 return 1;
@@ -1816,10 +1850,13 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                     run_ctx.workdir_basename_override = workdir_basename;
                     if (std.fs.path.dirname(resolved_target)) |dir| {
                         if (dir.len > 0) {
-                            if (std.fs.path.isAbsolute(dir)) {
-                                run_ctx.base_dir = std.Io.Dir.openDirAbsolute(ctx.io, dir, .{}) catch ctx.base_dir;
-                            } else {
-                                run_ctx.base_dir = std.Io.Dir.cwd().openDir(ctx.io, dir, .{}) catch ctx.base_dir;
+                            const opened: ?std.Io.Dir = if (std.fs.path.isAbsolute(dir))
+                                std.Io.Dir.openDirAbsolute(ctx.io, dir, .{}) catch null
+                            else
+                                std.Io.Dir.cwd().openDir(ctx.io, dir, .{}) catch null;
+                            if (opened) |d| {
+                                target_dir = d;
+                                run_ctx.base_dir = d;
                             }
                         }
                     }
@@ -2003,8 +2040,9 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
             };
             defer plan.deinit(allocator);
 
-            if (ctx.policy_syncer) |syncer| {
-                var fresh_sandbox = local_missing_before;
+            var fresh_sandbox = false;
+            if (ctx.policy_syncer != null) {
+                fresh_sandbox = local_missing_before;
                 if (!fresh_sandbox) {
                     switch (backend.listSandboxes(allocator)) {
                         .ok => |items| {
@@ -2024,15 +2062,6 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                         },
                     }
                 }
-                if (fresh_sandbox) {
-                    syncer.vtable.sync(syncer.ctx, allocator, .{
-                        .io = ctx.io,
-                        .backend = backend,
-                        .sandbox_name = plan.resolved_name.slice(),
-                        .local_path = ctx.local_path,
-                        .templates_dir = cfg.templates_dir,
-                    });
-                }
             }
 
             if (ctx.session_runner) |runner| {
@@ -2049,9 +2078,12 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                     .env_map = ctx.env_map,
                     .loop_budget = ctx.loop_budget,
                     .poll_timeout_ms = ctx.poll_timeout_ms,
+                    .policy_syncer = ctx.policy_syncer,
+                    .fresh_sandbox = fresh_sandbox,
+                    .local_path = ctx.local_path,
                 });
             }
-            return runAgentSession(allocator, ctx, command, &plan, workdir_basename, cfg.vm_shell);
+            return runAgentSession(allocator, ctx, command, &plan, workdir_basename, cfg.vm_shell, fresh_sandbox, cfg.templates_dir);
         },
     }
 }
@@ -6015,10 +6047,25 @@ const EditRunnerStub = struct {
     calls: usize = 0,
     local_path_buf: [std.fs.max_path_bytes]u8 = @splat(0),
     local_path_len: usize = 0,
+    fresh_sandbox_seen: bool = false,
+    had_policy_syncer: bool = false,
+    last_policy_local_buf: [std.fs.max_path_bytes]u8 = @splat(0),
+    last_policy_local_len: usize = 0,
+    workdir_buf: [256]u8 = @splat(0),
+    workdir_len: usize = 0,
 
     fn run(ctx: ?*anyopaque, _: std.mem.Allocator, request: SessionRequest) u8 {
         const self: *EditRunnerStub = @ptrCast(@alignCast(ctx.?));
         self.calls += 1;
+        self.fresh_sandbox_seen = request.fresh_sandbox;
+        self.had_policy_syncer = request.policy_syncer != null;
+        self.workdir_len = @min(request.workdir_basename.len, self.workdir_buf.len);
+        @memcpy(self.workdir_buf[0..self.workdir_len], request.workdir_basename[0..self.workdir_len]);
+        if (request.local_path.len > 0) {
+            const m = @min(request.local_path.len, self.last_policy_local_buf.len);
+            @memcpy(self.last_policy_local_buf[0..m], request.local_path[0..m]);
+            self.last_policy_local_len = m;
+        }
         const n = @min(request.plan.snapshot.env_paths.len, @as(usize, 4));
         if (n > 0) {
             const p = request.plan.snapshot.env_paths[n - 1];
@@ -6035,6 +6082,10 @@ const EditRunnerStub = struct {
 
     fn localPath(self: *const EditRunnerStub) []const u8 {
         return self.local_path_buf[0..self.local_path_len];
+    }
+
+    fn workdirBasename(self: *const EditRunnerStub) []const u8 {
+        return self.workdir_buf[0..self.workdir_len];
     }
 
     const vtable = SessionRunner.VTable{ .run = run };
@@ -6233,6 +6284,41 @@ test "TRM-CLI-004.I4 Ctrl+R save-and-run outcome launches same-process run sessi
     try std.testing.expectEqualStrings(local, runner.localPath());
 }
 
+test "TRM-CLI-004.I4 Ctrl+R on edit <dir> derives workdir basename from target directory" {
+    // @test(TRM-CLI-004.I4#430c57f0)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "proj");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "proj/sbxenv.yaml", .data = "schemaVersion: 1\nname: proj\nagent: claude\nworkspace: .\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_n = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const proj_dir = try std.fmt.allocPrint(allocator, "{s}/proj", .{root_buf[0..root_n]});
+    defer allocator.free(proj_dir);
+    const target = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{proj_dir});
+    defer allocator.free(target);
+    var host = try HostPty.open();
+    defer host.deinit();
+    var stub = EditEditorStub{ .outcome = .run };
+    var runner = EditRunnerStub{};
+    var store = FakeEnvStore{ .local_exists = true };
+    store.setAgent("claude");
+    store.setName("proj");
+    store.setEnvPaths(&.{target});
+    const code = runCli(allocator, .{
+        .io = std.testing.io,
+        .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = host.slave },
+        .base_dir = tmp.dir,
+        .env_editor = stub.editor(),
+        .env_store = store.asStore(),
+        .session_runner = runner.runner(),
+    }, &.{ "perithek", "edit", proj_dir });
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqual(@as(usize, 1), runner.calls);
+    try std.testing.expectEqualStrings("proj", runner.workdirBasename());
+    try std.testing.expectEqualStrings(target, runner.localPath());
+}
+
 test "TRM-CLI-004 fresh-sandbox policy sync hook runs only when sandbox is absent" {
     // @test(FLD-POL-001.I6#55163b78)
     const allocator = std.testing.allocator;
@@ -6259,10 +6345,13 @@ test "TRM-CLI-004 fresh-sandbox policy sync hook runs only when sandbox is absen
         .session_runner = runner.runner(),
     }, &.{ "perithek", "run", "--agent", "claude" });
     try std.testing.expectEqual(@as(u8, 0), code);
-    try std.testing.expectEqual(@as(usize, 1), sync_stub.calls);
-    try std.testing.expectEqualStrings("demo", sync_stub.sandboxName());
+    try std.testing.expectEqual(@as(usize, 1), runner.calls);
+    try std.testing.expect(runner.fresh_sandbox_seen);
+    try std.testing.expect(runner.had_policy_syncer);
+    try std.testing.expectEqualStrings("./sbxenv.yaml", runner.last_policy_local_buf[0..runner.last_policy_local_len]);
+    try std.testing.expectEqual(@as(usize, 0), sync_stub.calls);
 
-    // Existing sandbox present: no fresh-sandbox sync call.
+    // Existing sandbox present: request marks fresh_sandbox=false.
     var existing_backend = FakeListBackend{ .ls_json = "[{\"name\":\"demo\",\"id\":\"sbx-1\",\"agent\":\"claude\",\"status\":\"running\",\"workspaces\":[]}]" };
     var sync_second = PolicySyncStub{};
     var host2 = try HostPty.open();
@@ -6277,5 +6366,7 @@ test "TRM-CLI-004 fresh-sandbox policy sync hook runs only when sandbox is absen
         .session_runner = runner.runner(),
     }, &.{ "perithek", "run", "--agent", "claude" });
     try std.testing.expectEqual(@as(u8, 0), code2);
+    try std.testing.expect(!runner.fresh_sandbox_seen);
+    try std.testing.expectEqual(@as(usize, 2), runner.calls);
     try std.testing.expectEqual(@as(usize, 0), sync_second.calls);
 }

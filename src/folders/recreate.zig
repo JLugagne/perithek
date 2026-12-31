@@ -60,6 +60,14 @@ pub const WriteError = error{
     RenameFailed,
 };
 
+/// Optional step-4 writer hook. When null, `writeLocalMounts` is used.
+pub const WriteLocalFn = *const fn (
+    ctx: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    local_path: []const u8,
+) WriteError!void;
+
 /// Everything the six recreation steps need. Built by the Folders and Editor
 /// dialogs from
 /// `DialogHost` and live session configuration.
@@ -76,6 +84,8 @@ pub const Context = struct {
     local_path: []const u8 = "./sbxenv.yaml",
     mounts: []const terminal.cli.WorkspaceMount = &.{},
     hooks: branch_store.Hooks = .{},
+    write_local_fn: ?WriteLocalFn = null,
+    write_local_ctx: ?*anyopaque = null,
 };
 
 /// Step-tracking state across a recreation attempt and its idempotent retries.
@@ -218,7 +228,11 @@ fn executeStep(ctx: *const Context, step: Step, state: *State, retrying: bool) b
         },
         .step_3_remove_environment => return runRemoveEnvironment(ctx, state, retrying),
         .step_4_write_local => {
-            writeLocalMounts(ctx.io, ctx.allocator, ctx.local_path, ctx.mounts, ctx.hooks) catch |err| {
+            const write_result = if (ctx.write_local_fn) |write_fn|
+                write_fn(ctx.write_local_ctx, ctx.allocator, ctx.io, ctx.local_path)
+            else
+                writeLocalMounts(ctx.io, ctx.allocator, ctx.local_path, ctx.mounts, ctx.hooks);
+            write_result catch |err| {
                 state.setErrorFmt("writing {s} failed: {s}", .{ ctx.local_path, @errorName(err) });
                 state.failed_step = .step_4_write_local;
                 return false;

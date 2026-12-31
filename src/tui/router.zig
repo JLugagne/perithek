@@ -241,6 +241,9 @@ pub const OverlaySink = struct {
         colorScheme: ?*const fn (ctx: ?*anyopaque, scheme: vaxis.Color.Scheme) void = null,
         /// Optional terminal color report (OSC 4/10/11/12).
         colorReport: ?*const fn (ctx: ?*anyopaque, report: vaxis.Color.Report) void = null,
+        /// Optional active dialog layer query used to keep focus/layer state
+        /// synchronized before key dispatch (e.g. dirty editor guard).
+        dialogLayer: ?*const fn (ctx: ?*anyopaque, kind: focus.DialogKind) ?focus.DialogLayer = null,
     };
 
     pub fn noop() OverlaySink {
@@ -709,6 +712,26 @@ pub const Router = struct {
         return .{ .class = .other };
     }
 
+    fn applyDesiredDialogLayer(self: *Router, desired: focus.DialogLayer) void {
+        const dlg = &(self.focus.dialog orelse return);
+        if (dlg.layer == .recreating or dlg.layer == .recovery_error) return;
+        switch (desired) {
+            .root => {
+                if (dlg.layer == .sub_form or dlg.layer == .confirm or dlg.layer == .nested) dlg.layer = .root;
+            },
+            .sub_form => {
+                if (dlg.layer == .root or dlg.layer == .nested) dlg.layer = .sub_form;
+            },
+            .confirm => {
+                if (dlg.layer == .root or dlg.layer == .sub_form or dlg.layer == .nested) dlg.layer = .confirm;
+            },
+            .nested => {
+                if (dlg.layer == .root or dlg.layer == .sub_form or dlg.layer == .confirm) dlg.layer = .nested;
+            },
+            .recreating, .recovery_error => dlg.layer = desired,
+        }
+    }
+
     /// @implements(TUI-NAV-001.I1#1bb42c6a)
     /// @implements(TUI-NAV-002.I1#1eae3fe7)
     /// @implements(TUI-NAV-002.I2#19f791c7)
@@ -716,6 +739,14 @@ pub const Router = struct {
     pub fn handleKey(self: *Router, key: vaxis.Key) Error!Outcome {
         const prev_focus = self.focus;
         const kinput = self.classifyKey(key);
+
+        if (self.focus.mode == .dialog and self.focus.dialog != null) {
+            if (self.overlay.vtable.dialogLayer) |get_layer| {
+                if (get_layer(self.overlay.ctx, self.focus.dialog.?.kind)) |desired| {
+                    self.applyDesiredDialogLayer(desired);
+                }
+            }
+        }
 
         // Local VT scrollback interception (only in AGENT/VM, never for shortcuts).
         if (kinput.class != .host_shortcut and kinput.class != .guest_shortcut and
@@ -846,7 +877,7 @@ pub const Router = struct {
             .menu => return .paste_discarded,
             .dialog => switch (self.focus.dialog.?.layer) {
                 .recreating, .recovery_error => return .paste_discarded,
-                .root, .sub_form, .confirm => {
+                .root, .sub_form, .confirm, .nested => {
                     self.overlay.vtable.dialogPaste(self.overlay.ctx, text);
                     return .paste_delivered_dialog;
                 },

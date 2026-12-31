@@ -174,6 +174,7 @@ pub const EditorModel = struct {
     notice_text: ?[]u8 = null,
     baseline_yaml: []u8 = &.{},
     baseline_sidecar: []u8 = &.{},
+    baseline_template: ?[]u8 = null,
     write_hooks: sidecar_mod.Hooks = .{},
     section: Section = .identity,
     runtime_tab: RuntimeTab = .env,
@@ -392,6 +393,7 @@ pub const EditorModel = struct {
         if (self.notice_text) |n| self.allocator.free(n);
         if (self.baseline_yaml.len > 0) self.allocator.free(self.baseline_yaml);
         if (self.baseline_sidecar.len > 0) self.allocator.free(self.baseline_sidecar);
+        if (self.baseline_template) |tpl| self.allocator.free(tpl);
         self.* = undefined;
     }
 
@@ -454,12 +456,20 @@ pub const EditorModel = struct {
         errdefer self.allocator.free(yaml_bytes);
         const side_bytes = try self.serializeSidecarEffective();
         errdefer if (side_bytes.len > 0) self.allocator.free(side_bytes);
+        const template_bytes: ?[]u8 = if (self.sidecar.template) |tpl|
+            self.allocator.dupe(u8, tpl) catch return error.OutOfMemory
+        else
+            null;
+        errdefer if (template_bytes) |tpl| self.allocator.free(tpl);
         const old_yaml = self.baseline_yaml;
         const old_side = self.baseline_sidecar;
+        const old_template = self.baseline_template;
         self.baseline_yaml = yaml_bytes;
         self.baseline_sidecar = side_bytes;
+        self.baseline_template = template_bytes;
         if (old_yaml.len > 0) self.allocator.free(old_yaml);
         if (old_side.len > 0) self.allocator.free(old_side);
+        if (old_template) |tpl| self.allocator.free(tpl);
     }
 
     fn serializeSidecarEffective(self: *const EditorModel) Error![]u8 {
@@ -556,6 +566,14 @@ pub const EditorModel = struct {
     }
 
     pub fn hasCreationChanges(self: *EditorModel) bool {
+        const template_changed = blk: {
+            if (self.baseline_template) |base_tpl| {
+                const current_tpl = self.sidecar.template orelse break :blk true;
+                break :blk !std.mem.eql(u8, base_tpl, current_tpl);
+            }
+            break :blk self.sidecar.template != null;
+        };
+        if (template_changed) return true;
         const current = self.doc.serialize(self.allocator) catch return true;
         defer self.allocator.free(current);
         return !std.mem.eql(u8, current, self.baseline_yaml);
@@ -642,8 +660,17 @@ pub const EditorModel = struct {
             },
         };
         const side_bytes = self.serializeSidecarEffective() catch return error.OutOfMemory;
+        const template_copy: ?[]u8 = if (self.sidecar.template) |tpl|
+            self.allocator.dupe(u8, tpl) catch {
+                if (side_bytes.len > 0) self.allocator.free(side_bytes);
+                return error.OutOfMemory;
+            }
+        else
+            null;
         if (self.baseline_sidecar.len > 0) self.allocator.free(self.baseline_sidecar);
         self.baseline_sidecar = side_bytes;
+        if (self.baseline_template) |old_tpl| self.allocator.free(old_tpl);
+        self.baseline_template = template_copy;
         self.dirty = self.hasCreationChanges();
         try self.setNotice("Saved .perithek.yaml");
     }
@@ -678,9 +705,14 @@ pub const EditorModel = struct {
         return switch (self.section) {
             .identity => 5 + self.localMountCount() + self.inheritedMountCount(),
             .options => 9,
-            .network => 1 + self.sidecar.policies.total(),
+            .network => 1 + self.sidecar.policies.total() + self.inheritedPolicyCount(),
             .runtime => self.runtimeRowCount(),
         };
+    }
+
+    pub fn inheritedPolicyCount(self: *const EditorModel) usize {
+        if (self.inherited_sidecar) |*s| return s.policies.total();
+        return 0;
     }
 
     fn runtimeRowCount(self: *const EditorModel) usize {
@@ -1092,7 +1124,7 @@ pub const EditorModel = struct {
         else if (std.mem.eql(u8, cur, "readonly"))
             "readwrite"
         else
-            "readonly";
+            "off";
         try self.setOptionValue("skills", next);
     }
 
@@ -1233,6 +1265,7 @@ pub const EditorModel = struct {
         if (index >= list.len) return;
         var next: std.ArrayList(yaml_codec.PortMapping) = .empty;
         defer next.deinit(self.allocator);
+        defer for (next.items) |*p| p.deinit(self.allocator);
         for (list, 0..) |p, i| {
             if (i == index) continue;
             const sandbox_copy = self.allocator.dupe(u8, p.sandbox) catch return;
@@ -1256,9 +1289,14 @@ pub const EditorModel = struct {
                 .host = host_copy,
                 .host_ip = ip_copy,
                 .protocol = proto_copy,
-            }) catch return;
+            }) catch {
+                self.allocator.free(sandbox_copy);
+                if (host_copy) |h| self.allocator.free(h);
+                if (ip_copy) |x| self.allocator.free(x);
+                if (proto_copy) |x| self.allocator.free(x);
+                return;
+            };
         }
-        defer for (next.items) |*p| p.deinit(self.allocator);
         self.doc.setPorts(self.allocator, next.items) catch return;
         self.markDirty();
         self.clearError();
@@ -1300,6 +1338,7 @@ pub const EditorModel = struct {
         if (index >= list.len) return;
         var next: std.ArrayList(yaml_codec.Kit) = .empty;
         defer next.deinit(self.allocator);
+        defer for (next.items) |*k| k.deinit(self.allocator);
         for (list, 0..) |k, i| {
             if (i == index) continue;
             const source_copy = self.allocator.dupe(u8, k.source) catch return;
@@ -1308,7 +1347,6 @@ pub const EditorModel = struct {
                 return;
             };
         }
-        defer for (next.items) |*k| k.deinit(self.allocator);
         self.doc.setKits(self.allocator, next.items) catch return;
         self.markDirty();
         self.clearError();
@@ -1536,14 +1574,26 @@ pub const EditorModel = struct {
         if (index >= list.len) return;
         var next: std.ArrayList(yaml_codec.McpServer) = .empty;
         defer next.deinit(self.allocator);
+        defer for (next.items) |*s| s.deinit(self.allocator);
         for (list, 0..) |s, i| {
             if (i == index) continue;
             const name_copy = self.allocator.dupe(u8, s.name) catch return;
-            const cmd_copy: ?[]u8 = if (s.command) |c| self.allocator.dupe(u8, c) catch return else null;
-            const url_copy: ?[]u8 = if (s.url) |u| self.allocator.dupe(u8, u) catch return else null;
-            next.append(self.allocator, .{ .name = name_copy, .command = cmd_copy, .url = url_copy }) catch return;
+            const cmd_copy: ?[]u8 = if (s.command) |c| self.allocator.dupe(u8, c) catch {
+                self.allocator.free(name_copy);
+                return;
+            } else null;
+            const url_copy: ?[]u8 = if (s.url) |u| self.allocator.dupe(u8, u) catch {
+                self.allocator.free(name_copy);
+                if (cmd_copy) |c| self.allocator.free(c);
+                return;
+            } else null;
+            next.append(self.allocator, .{ .name = name_copy, .command = cmd_copy, .url = url_copy }) catch {
+                self.allocator.free(name_copy);
+                if (cmd_copy) |c| self.allocator.free(c);
+                if (url_copy) |u| self.allocator.free(u);
+                return;
+            };
         }
-        defer for (next.items) |*s| s.deinit(self.allocator);
         self.doc.setMcpServers(self.allocator, next.items) catch return;
         self.markDirty();
         self.clearError();
@@ -1852,24 +1902,32 @@ pub const EditorModel = struct {
             if (encloses) return self.fail(error.CommandInsideWritableMount, "writable mount encloses a declared command secret executable");
         }
         const new_list = self.allocator.alloc(yaml_codec.Mount, existing.len) catch return error.OutOfMemory;
-        for (existing, 0..) |m, i| {
-            if (i == index) {
-                new_list[i] = .{
-                    .path = self.allocator.dupe(u8, canonical) catch return error.OutOfMemory,
-                    .target = if (target_clean) |t| (self.allocator.dupe(u8, t) catch return error.OutOfMemory) else null,
-                    .read_only = read_only,
-                };
-            } else {
-                new_list[i] = .{
-                    .path = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory,
-                    .target = if (m.target) |t| (self.allocator.dupe(u8, t) catch return error.OutOfMemory) else null,
-                    .read_only = m.read_only,
-                };
-            }
-        }
+        var filled: usize = 0;
         defer {
-            for (new_list) |*m| m.deinit(self.allocator);
+            for (new_list[0..filled]) |*m| m.deinit(self.allocator);
             self.allocator.free(new_list);
+        }
+        for (existing, 0..) |m, i| {
+            const path_copy = if (i == index)
+                self.allocator.dupe(u8, canonical) catch return error.OutOfMemory
+            else
+                self.allocator.dupe(u8, m.path) catch return error.OutOfMemory;
+            const target_copy: ?[]u8 = if (i == index)
+                (if (target_clean) |t| (self.allocator.dupe(u8, t) catch {
+                    self.allocator.free(path_copy);
+                    return error.OutOfMemory;
+                }) else null)
+            else
+                (if (m.target) |t| (self.allocator.dupe(u8, t) catch {
+                    self.allocator.free(path_copy);
+                    return error.OutOfMemory;
+                }) else null);
+            new_list[filled] = .{
+                .path = path_copy,
+                .target = target_copy,
+                .read_only = if (i == index) read_only else m.read_only,
+            };
+            filled += 1;
         }
         self.setMounts(new_list) catch |err| return err;
         self.markDirty();
@@ -1892,16 +1950,23 @@ pub const EditorModel = struct {
             if (encloses) return self.fail(error.CommandInsideWritableMount, "writable mount encloses a declared command secret executable");
         }
         const copy = self.allocator.alloc(yaml_codec.Mount, existing.len) catch return error.OutOfMemory;
+        var filled: usize = 0;
+        defer {
+            for (copy[0..filled]) |*m| m.deinit(self.allocator);
+            self.allocator.free(copy);
+        }
         for (existing, 0..) |m, i| {
-            copy[i] = .{
-                .path = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory,
-                .target = if (m.target) |t| (self.allocator.dupe(u8, t) catch return error.OutOfMemory) else null,
+            const path_copy = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory;
+            const target_copy: ?[]u8 = if (m.target) |t| (self.allocator.dupe(u8, t) catch {
+                self.allocator.free(path_copy);
+                return error.OutOfMemory;
+            }) else null;
+            copy[filled] = .{
+                .path = path_copy,
+                .target = target_copy,
                 .read_only = if (i == index) !m.read_only else m.read_only,
             };
-        }
-        defer {
-            for (copy) |*m| m.deinit(self.allocator);
-            self.allocator.free(copy);
+            filled += 1;
         }
         self.setMounts(copy) catch |err| return err;
         self.markDirty();
@@ -1917,15 +1982,24 @@ pub const EditorModel = struct {
         if (index >= existing.len) return self.fail(error.InvalidMount, "mount not found");
         var next: std.ArrayList(yaml_codec.Mount) = .empty;
         defer next.deinit(self.allocator);
+        defer for (next.items) |*m| m.deinit(self.allocator);
         for (existing, 0..) |m, i| {
             if (i == index) continue;
+            const path_copy = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory;
+            const target_copy: ?[]u8 = if (m.target) |t| (self.allocator.dupe(u8, t) catch {
+                self.allocator.free(path_copy);
+                return error.OutOfMemory;
+            }) else null;
             next.append(self.allocator, .{
-                .path = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory,
-                .target = if (m.target) |t| (self.allocator.dupe(u8, t) catch return error.OutOfMemory) else null,
+                .path = path_copy,
+                .target = target_copy,
                 .read_only = m.read_only,
-            }) catch return error.OutOfMemory;
+            }) catch {
+                self.allocator.free(path_copy);
+                if (target_copy) |t| self.allocator.free(t);
+                return error.OutOfMemory;
+            };
         }
-        defer for (next.items) |*m| m.deinit(self.allocator);
         self.setMounts(next.items) catch |err| return err;
         self.markDirty();
         self.clearError();
@@ -1954,7 +2028,7 @@ pub const EditorModel = struct {
         if (index < self.sidecar.policies.allow.len) {
             const host = self.allocator.dupe(u8, self.sidecar.policies.allow[index]) catch return error.OutOfMemory;
             defer self.allocator.free(host);
-            self.removePolicyAt(.allow, index);
+            try self.removePolicyAt(.allow, index);
             self.sidecar.policies.addRule(self.allocator, .deny, host) catch |err| {
                 self.sidecar.policies.addRule(self.allocator, .allow, host) catch {};
                 return switch (err) {
@@ -1966,7 +2040,7 @@ pub const EditorModel = struct {
             const di = index - self.sidecar.policies.allow.len;
             const host = self.allocator.dupe(u8, self.sidecar.policies.deny[di]) catch return error.OutOfMemory;
             defer self.allocator.free(host);
-            self.removePolicyAt(.deny, di);
+            try self.removePolicyAt(.deny, di);
             self.sidecar.policies.addRule(self.allocator, .allow, host) catch |err| {
                 self.sidecar.policies.addRule(self.allocator, .deny, host) catch {};
                 return switch (err) {
@@ -1983,32 +2057,37 @@ pub const EditorModel = struct {
         const total = self.sidecar.policies.total();
         if (index >= total) return false;
         if (index < self.sidecar.policies.allow.len) {
-            self.removePolicyAt(.allow, index);
+            self.removePolicyAt(.allow, index) catch return false;
         } else {
-            self.removePolicyAt(.deny, index - self.sidecar.policies.allow.len);
+            self.removePolicyAt(.deny, index - self.sidecar.policies.allow.len) catch return false;
         }
         self.markDirty();
         self.clearError();
         return true;
     }
 
-    fn removePolicyAt(self: *EditorModel, decision: sidecar_mod.Decision, index: usize) void {
+    fn removePolicyAt(self: *EditorModel, decision: sidecar_mod.Decision, index: usize) Error!void {
         const list = if (decision == .allow) &self.sidecar.policies.allow else &self.sidecar.policies.deny;
         if (index >= list.*.len) return;
-        self.allocator.free(list.*[index]);
-        var i = index;
-        while (i + 1 < list.*.len) : (i += 1) list.*[i] = list.*[i + 1];
         if (list.*.len == 1) {
+            self.allocator.free(list.*[0]);
             self.allocator.free(list.*);
             list.* = &.{};
-        } else {
-            // Shrink using new allocation to keep slice ownership explicit.
-            const new_len = list.*.len - 1;
-            const shrunk = self.allocator.alloc([]u8, new_len) catch return;
-            @memcpy(shrunk[0..new_len], list.*[0..new_len]);
-            self.allocator.free(list.*);
-            list.* = shrunk;
+            return;
         }
+        const new_len = list.*.len - 1;
+        // Allocate the replacement slice before mutating so OOM leaves the
+        // existing list intact with no duplicated or freed pointer.
+        const shrunk = self.allocator.alloc([]u8, new_len) catch return error.OutOfMemory;
+        var out_i: usize = 0;
+        for (list.*, 0..) |host, i| {
+            if (i == index) continue;
+            shrunk[out_i] = host;
+            out_i += 1;
+        }
+        self.allocator.free(list.*[index]);
+        self.allocator.free(list.*);
+        list.* = shrunk;
     }
 
     /// Imports active sandbox-scoped network rules from `SbxBackend` and merges
@@ -2500,6 +2579,137 @@ test "FLD-EDT-001 OOM: model init, mutations, preview and save are allocation-fa
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ std.testing.io, tmp.dir, local, ws });
+}
+
+test "FLD-EDT-001.I8 template link change is classified as creation while policy-only stays policy_only" {
+    // @test(FLD-EDT-001.I8#a099d713)
+    // @test(FLD-EDT-001.I6#9d74e9d5)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/go.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\nkits:\n  - go\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/py.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\nkits:\n  - py\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const tdir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(tdir);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local, .templates_dir = tdir });
+    defer model.deinit();
+    try expectEqual(ChangeKind.none, model.changeKind());
+    try model.linkTemplate("go.yaml");
+    try expectEqual(ChangeKind.creation, model.changeKind());
+    try model.saveAll();
+    try expectEqual(ChangeKind.none, model.changeKind());
+    try model.linkTemplate("py.yaml");
+    try expectEqual(ChangeKind.creation, model.changeKind());
+    try model.unlinkTemplateToCopy();
+    try expectEqual(ChangeKind.creation, model.changeKind());
+    try model.saveAll();
+    try model.addPolicy(.allow, "api.openai.com");
+    try expectEqual(ChangeKind.policy_only, model.changeKind());
+}
+
+test "FLD-EDT-001.I3 cycleSkillsMode cycles off -> readonly -> readwrite -> off" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local });
+    defer model.deinit();
+    try model.cycleSkillsMode();
+    try expectEqualStrings("readonly", model.optionValue("skills").?);
+    try model.cycleSkillsMode();
+    try expectEqualStrings("readwrite", model.optionValue("skills").?);
+    try model.cycleSkillsMode();
+    try expectEqualStrings("off", model.optionValue("skills").?);
+}
+
+test "FLD-EDT-001 OOM: mount, port, kit, mcp, policy removers and toggles are allocation-failure safe" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "m1");
+    try tmp.dir.createDirPath(std.testing.io, "m2");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\npolicies:\n  allow:\n    - one.example.com\n    - two.example.com\n  deny:\n    - three.example.com\n    - four.example.com\n",
+    });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const m1 = try testAbsPath(&tmp, allocator, "m1");
+    defer allocator.free(m1);
+    const m2 = try testAbsPath(&tmp, allocator, "m2");
+    defer allocator.free(m2);
+    const fixture = try std.fmt.allocPrint(allocator,
+        \\schemaVersion: 1
+        \\name: demo
+        \\agent: claude
+        \\workspace: .
+        \\additionalWorkspaces:
+        \\  - path: {s}
+        \\  - path: {s}
+        \\ports:
+        \\  - sandbox: "8080"
+        \\    host: "8080"
+        \\    protocol: tcp
+        \\  - sandbox: "9090"
+        \\    protocol: udp
+        \\kits:
+        \\  - go
+        \\  - node
+        \\mcp:
+        \\  servers:
+        \\    - name: one
+        \\      command: /usr/bin/true
+        \\    - name: two
+        \\      command: /usr/bin/true
+        \\
+    , .{ m1, m2 });
+    defer allocator.free(fixture);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = fixture });
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+            var model = try EditorModel.init(a, io, .{ .local_path = path });
+            defer model.deinit();
+            try model.editMount(0, path[0..std.mem.lastIndexOfScalar(u8, path, '/').?], null, false);
+            try model.toggleMountReadOnly(0);
+            try model.removeMount(0);
+            model.removePort(0);
+            {
+                const ports = model.ports(a) catch |err| return err;
+                defer {
+                    for (ports) |*p| p.deinit(a);
+                    if (ports.len > 0) a.free(ports);
+                }
+                if (ports.len != 1) return error.OutOfMemory;
+            }
+            model.removeKit(0);
+            {
+                const kits = model.kits(a) catch |err| return err;
+                defer {
+                    for (kits) |*k| k.deinit(a);
+                    if (kits.len > 0) a.free(kits);
+                }
+                if (kits.len != 1) return error.OutOfMemory;
+            }
+            model.removeMcpServer(0);
+            {
+                const servers = model.mcpServers(a) catch |err| return err;
+                defer {
+                    for (servers) |*s| s.deinit(a);
+                    if (servers.len > 0) a.free(servers);
+                }
+                if (servers.len != 1) return error.OutOfMemory;
+            }
+            if (!model.removePolicy(0)) return error.OutOfMemory;
+            try model.togglePolicy(0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ std.testing.io, local });
 }
 
 test "FLD-EDT-001 OOM: absent template candidate model is allocation-failure safe" {

@@ -70,6 +70,8 @@ pub const DialogLayer = enum {
     root,
     sub_form,
     confirm,
+    /// Nested dirty-editor layer that must cancel to an internal guard on Esc.
+    nested,
     recreating,
     recovery_error,
 };
@@ -207,7 +209,7 @@ pub const FocusMachine = struct {
             .dialog => {
                 const layer = self.dialog.?.layer;
                 switch (layer) {
-                    .sub_form, .confirm => {
+                    .sub_form, .confirm, .nested => {
                         self.dialog.?.layer = .root;
                         return .cancel_sublayer;
                     },
@@ -261,7 +263,7 @@ pub const FocusMachine = struct {
                     }
                     return .ignore;
                 },
-                .root, .sub_form, .confirm => return .pass_to_dialog,
+                .root, .sub_form, .confirm, .nested => return .pass_to_dialog,
             },
         }
     }
@@ -273,7 +275,7 @@ pub const FocusMachine = struct {
             .menu => return .ignore,
             .dialog => switch (self.dialog.?.layer) {
                 .recreating, .recovery_error => return .ignore,
-                .root, .sub_form, .confirm => return .pass_to_dialog,
+                .root, .sub_form, .confirm, .nested => return .pass_to_dialog,
             },
         }
     }
@@ -760,9 +762,9 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
     const Runner = struct {
         // Accumulated ONLY inside the unconstrained random walk below (never from the guided prefix),
         // then asserted after testutil.forAll completes across all iterations:
-        var walk_visits: [5]usize = @splat(0);
+        var walk_visits: [6]usize = @splat(0);
 
-        fn recordVisit(fm: FocusMachine, visits: *[5]usize) void {
+        fn recordVisit(fm: FocusMachine, visits: *[6]usize) void {
             if (fm.mode == .dialog and fm.dialog != null) {
                 visits[@backingInt(fm.dialog.?.layer)] += 1;
             }
@@ -785,7 +787,7 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
             var fm = FocusMachine.init();
             const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
             const chars = [_]u8{ 'a', 'n', 's', 'f', 'r', 'q', 'x', 'z', '1' };
-            var guided_visits: [5]usize = @splat(0);
+            var guided_visits: [6]usize = @splat(0);
 
             // Guided coverage prefix with randomized dialog kind, return target, layer path and outcome
             // so pushSubForm, pushConfirm, beginRecreation (from .root and .confirm without escape closing
@@ -887,7 +889,7 @@ test "TUI-NAV-001 VM exit return-target updates across modes and property random
                                     try expectEqual(Decision.ignore, d);
                                     try expectSameState(snap, fm);
                                 },
-                                .sub_form, .confirm => {
+                                .sub_form, .confirm, .nested => {
                                     try expectEqual(Decision.cancel_sublayer, d);
                                     try expectEqual(DialogLayer.root, fm.dialog.?.layer);
                                 },

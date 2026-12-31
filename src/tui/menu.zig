@@ -747,7 +747,7 @@ pub fn dialogBorderColor(layer: focus.DialogLayer) Rgb {
     const theme = tokens.activeTheme();
     return switch (layer) {
         .confirm, .recovery_error => theme.border_danger,
-        .root, .sub_form, .recreating => theme.border_dialog,
+        .root, .sub_form, .nested, .recreating => theme.border_dialog,
     };
 }
 

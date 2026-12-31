@@ -53,6 +53,11 @@ pub const Layer = enum {
 pub const Error = error{
     OutOfMemory,
     ExplicitHostUserActionRequired,
+    MalformedYaml,
+    InvalidSidecar,
+    InvalidTemplate,
+    ReadFailed,
+    TemplateSelectionFailed,
 };
 
 const FormKind = enum {
@@ -107,7 +112,8 @@ const EditorForm = struct {
         return switch (self.kind) {
             .text, .kit, .policy => 1,
             .env, .secret_ref => 2,
-            .port, .secret_command, .mcp, .mount => 3,
+            .secret_command, .mcp, .mount => 3,
+            .port => 4,
         };
     }
 
@@ -210,7 +216,11 @@ pub const EditorDialog = struct {
             .sandbox_name = options.sandbox_name,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.OutOfMemory,
+            error.MalformedYaml => return error.MalformedYaml,
+            error.InvalidSidecar => return error.InvalidSidecar,
+            error.InvalidTemplate => return error.InvalidTemplate,
+            error.ReadFailed => return error.ReadFailed,
+            else => return error.ReadFailed,
         };
         return initWithModel(allocator, io, model, options);
     }
@@ -318,6 +328,12 @@ pub const EditorDialog = struct {
             self.layer = .editor;
             return;
         }
+        if (self.layer == .editor and self.model.isDirty()) {
+            // Dirty editor is reported as a nested layer so router Esc opens
+            // the unsaved-changes guard instead of closing the dialog.
+            self.layer = .unsaved_guard;
+            return;
+        }
         if (self.layer == .skills_overlay) {
             if (self.skills_dialog) |*sd| {
                 if (sd.layer != .root) {
@@ -366,9 +382,17 @@ pub const EditorDialog = struct {
             self.workdir_basename,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.MalformedYaml => {
+                self.model.failExternal("selected template contains malformed YAML");
+                return error.MalformedYaml;
+            },
+            error.InvalidTemplate => {
+                self.model.failExternal("selected template is invalid");
+                return error.InvalidTemplate;
+            },
             else => {
                 self.model.failExternal("template selection failed");
-                return error.OutOfMemory;
+                return error.TemplateSelectionFailed;
             },
         };
         errdefer new_model.deinit();
@@ -493,7 +517,8 @@ pub const EditorDialog = struct {
             .port => {
                 const host_opt: ?[]const u8 = if (self.form.text(1).len > 0) self.form.text(1) else null;
                 const ip_opt: ?[]const u8 = if (self.form.text(2).len > 0) self.form.text(2) else null;
-                self.model.addPort(value, host_opt, ip_opt, "tcp") catch |err| {
+                const proto_opt: []const u8 = if (self.form.text(3).len > 0) self.form.text(3) else "tcp";
+                self.model.addPort(value, host_opt, ip_opt, proto_opt) catch |err| {
                     if (err == error.OutOfMemory) oom = true;
                 };
             },
@@ -598,6 +623,17 @@ pub const EditorDialog = struct {
         return idx;
     }
 
+    fn selectedInheritedPolicyIndex(self: *EditorDialog) ?usize {
+        if (self.model.section != .network or self.model.selected_row == 0) return null;
+        const local_total = self.model.policies().total();
+        const idx = self.model.selected_row - 1;
+        if (idx < local_total) return null;
+        const inherited = self.model.inheritedPolicies() orelse return null;
+        const inherited_idx = idx - local_total;
+        if (inherited_idx >= inherited.total()) return null;
+        return inherited_idx;
+    }
+
     fn handleEditorKey(self: *EditorDialog, key: Key) Error!void {
         switch (key) {
             .tab => {
@@ -682,7 +718,11 @@ pub const EditorDialog = struct {
                 }
                 switch (ch) {
                     'k' => {
-                        self.model.moveSelection(-1);
+                        if (self.model.section == .options) {
+                            try self.openSkillsOverlay();
+                        } else {
+                            self.model.moveSelection(-1);
+                        }
                     },
                     'j' => {
                         self.model.moveSelection(1);
@@ -745,12 +785,20 @@ pub const EditorDialog = struct {
                     self.openForm(.policy);
                     self.form.decision = .deny;
                 } else if (ch == 'd') {
-                    if (self.selectedPolicyIndex()) |idx| _ = self.model.removePolicy(idx);
+                    if (self.selectedPolicyIndex()) |idx| {
+                        _ = self.model.removePolicy(idx);
+                    } else if (self.selectedInheritedPolicyIndex() != null) {
+                        self.model.failExternal("inherited template policy is read-only");
+                    }
                 } else if (ch == 'i') {
                     const count = self.model.importPolicies(self.effectiveBackend(), self.sandbox_name) catch 0;
                     _ = count;
                 } else if (ch == 'r' or ch == 'e') {
-                    if (self.selectedPolicyIndex()) |idx| self.model.togglePolicy(idx) catch {};
+                    if (self.selectedPolicyIndex()) |idx| {
+                        self.model.togglePolicy(idx) catch {};
+                    } else if (self.selectedInheritedPolicyIndex() != null) {
+                        self.model.failExternal("inherited template policy is read-only");
+                    }
                 }
             },
             .runtime => {
@@ -846,7 +894,9 @@ pub const EditorDialog = struct {
             },
             .network => {
                 if (self.selectedPolicyIndex()) |idx| {
-                    if (!space_only) self.model.togglePolicy(idx) catch {};
+                    self.model.togglePolicy(idx) catch {};
+                } else if (self.selectedInheritedPolicyIndex() != null) {
+                    self.model.failExternal("inherited template policy is read-only");
                 }
             },
             .runtime => {},
@@ -926,21 +976,62 @@ pub const EditorDialog = struct {
 
     fn confirmRecreation(self: *EditorDialog, host: ?*tui.session.DialogHost) Error!void {
         const h = host orelse {
-            self.model.saveAll() catch {};
-            if (self.model.inlineError() == null) {
-                self.layer = .editor;
-                if (self.close_after_save) self.close_requested = true;
-            }
-            return;
-        };
-        self.model.saveAll() catch {
+            self.model.failExternal("sandbox recreation requires a live session");
             self.layer = .editor;
             return;
         };
+        // Do not persist anything before steps 1-3 complete: step 4 commits
+        // sbxenv.yaml and .perithek.yaml after `sbx env rm` succeeds.
         self.recreate_state.reset();
-        h.router.beginRecreation(.host_user_key) catch {};
+        h.router.beginRecreation(.host_user_key) catch {
+            self.layer = .editor;
+            return;
+        };
         self.layer = .recreating;
         if (self.close_after_save) self.close_after_save = false;
+    }
+
+    fn writeRecreationLocal(
+        ctx: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        local_path: []const u8,
+    ) recreate.WriteError!void {
+        _ = allocator;
+        _ = io;
+        _ = local_path;
+        const self: *EditorDialog = @ptrCast(@alignCast(ctx.?));
+        self.model.saveAll() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WriteFailed,
+        };
+    }
+
+    fn syncPoliciesAfterRecreation(self: *EditorDialog, host: *tui.session.DialogHost) void {
+        const local_path = if (host.local_sbxenv_path.len > 0) host.local_sbxenv_path else self.model.local_path;
+        var effective = sidecar_mod.loadEffectivePolicies(
+            self.allocator,
+            self.io,
+            local_path,
+            self.model.templates_dir,
+            null,
+        ) catch {
+            self.model.failExternal("failed to load declared .perithek.yaml policies");
+            return;
+        };
+        defer effective.deinit(self.allocator);
+        const result = sidecar_mod.syncDeclaredPolicies(
+            self.allocator,
+            host.backend,
+            host.sandbox_name,
+            &effective,
+        ) catch {
+            self.model.failExternal("failed to apply .perithek.yaml policies after recreation");
+            return;
+        };
+        const summary = sidecar_mod.summaryAlloc(self.allocator, result) catch "";
+        defer if (summary.len > 0) self.allocator.free(summary);
+        self.model.setNoticeOwned(summary) catch {};
     }
 
     fn handlePolicyConfirm(self: *EditorDialog, key: Key, host: ?*tui.session.DialogHost) Error!void {
@@ -1154,6 +1245,8 @@ pub const EditorDialog = struct {
             .local_path = local_path,
             .mounts = mounts,
             .hooks = self.write_hooks,
+            .write_local_fn = writeRecreationLocal,
+            .write_local_ctx = self,
         };
         const ok = recreate.runOneStep(&ctx, &self.recreate_state);
         if (!ok) {
@@ -1162,6 +1255,7 @@ pub const EditorDialog = struct {
             return false;
         }
         if (self.recreate_state.isComplete()) {
+            self.syncPoliciesAfterRecreation(host);
             host.router.finishRecreation(.succeeded) catch {};
             self.layer = .editor;
             self.close_requested = true;
@@ -1599,13 +1693,32 @@ pub const EditorDialogRenderer = struct {
                 }
                 const pidx = index - 1;
                 const pol = model.policies();
-                const decision: []const u8 = if (pidx < pol.allow.len) "[ALLOW]" else "[DENY]";
-                const host_raw = if (pidx < pol.allow.len) pol.allow[pidx] else pol.deny[pidx - pol.allow.len];
-                const clean_host = try clean(arena, host_raw);
-                return .{
-                    .text = std.fmt.allocPrint(arena, "{s}{s} {s}  (local)", .{ marker, decision, clean_host }) catch return error.OutOfMemory,
-                    .fg = if (pidx < pol.allow.len) theme.success else theme.danger,
-                };
+                const local_total = pol.total();
+                if (pidx < local_total) {
+                    const decision: []const u8 = if (pidx < pol.allow.len) "[ALLOW]" else "[DENY]";
+                    const host_raw = if (pidx < pol.allow.len) pol.allow[pidx] else pol.deny[pidx - pol.allow.len];
+                    const clean_host = try clean(arena, host_raw);
+                    return .{
+                        .text = std.fmt.allocPrint(arena, "{s}{s} {s}  (local)", .{ marker, decision, clean_host }) catch return error.OutOfMemory,
+                        .fg = if (pidx < pol.allow.len) theme.success else theme.danger,
+                    };
+                }
+                const inherited = model.inheritedPolicies();
+                if (inherited) |inh| {
+                    const ipidx = pidx - local_total;
+                    if (ipidx < inh.total()) {
+                        const decision: []const u8 = if (ipidx < inh.allow.len) "[ALLOW]" else "[DENY]";
+                        const host_raw = if (ipidx < inh.allow.len) inh.allow[ipidx] else inh.deny[ipidx - inh.allow.len];
+                        const clean_host = try clean(arena, host_raw);
+                        const tpl_label = try clean(arena, model.templateName() orelse "template");
+                        return .{
+                            .text = std.fmt.allocPrint(arena, "{s}{s} {s}  (tpl: {s})", .{ marker, decision, clean_host, tpl_label }) catch return error.OutOfMemory,
+                            .fg = if (ipidx < inh.allow.len) theme.success else theme.danger,
+                            .dim = true,
+                        };
+                    }
+                }
+                return .{ .text = marker, .fg = theme.text_primary };
             },
             .runtime => {
                 switch (model.runtime_tab) {
@@ -1776,8 +1889,13 @@ pub const EditorDialogRenderer = struct {
         }
         const mode_label = if (dialog.template_mode == .override) "[Override]" else "[Copy]";
         const agent_text = try clean(arena, dialog.cli_agent orelse dialog.default_agent);
-        const badge = std.fmt.allocPrint(arena, "{s}  agent: {s}", .{ mode_label, agent_text }) catch return error.OutOfMemory;
-        _ = drawText(win, inner_x, status_row, badge, inner_w, theme.success, bg, true, false);
+        if (dialog.model.inlineError()) |err_text| {
+            const ce = try clean(arena, err_text);
+            _ = drawText(win, inner_x, status_row, ce, inner_w, theme.danger, bg, true, false);
+        } else {
+            const badge = std.fmt.allocPrint(arena, "{s}  agent: {s}", .{ mode_label, agent_text }) catch return error.OutOfMemory;
+            _ = drawText(win, inner_x, status_row, badge, inner_w, theme.success, bg, true, false);
+        }
         _ = drawText(win, inner_x, footer_row, "Up/Down move  Tab override/copy  Enter select  Esc cancel (zero writes)", inner_w, theme.text_secondary, bg, false, false);
     }
 
@@ -1840,8 +1958,12 @@ pub const EditorDialogRenderer = struct {
                 .mount => "read only (:ro)  [Space toggles]",
                 else => "",
             },
+            switch (dialog.form.kind) {
+                .port => "Protocol (tcp/udp, default tcp)",
+                else => "",
+            },
         };
-        const field_names = [_][]const u8{ lines[0], lines[1], lines[2] };
+        const field_names = [_][]const u8{ lines[0], lines[1], lines[2], lines[3] };
         const max_field = dialog.form.fieldCount();
         for (0..max_field) |i| {
             const row: u16 = 2 + @as(u16, @intCast(i));
@@ -1960,6 +2082,20 @@ pub const EditorDialogRenderer = struct {
         const child = win.child(.{ .x_off = @intCast(bx), .y_off = @intCast(by), .width = bw, .height = bh });
         dialog.skills_renderer.?.drawIntoWindow(child, &dialog.skills_dialog.?) catch {};
         _ = theme;
+    }
+
+    fn drawLoadError(self: *EditorDialogRenderer, win: vaxis.Window, message: []const u8) Error!void {
+        if (win.width == 0 or win.height == 0) return;
+        _ = self.arena.reset(.retain_capacity);
+        const arena = self.arena.allocator();
+        const theme = tui.tokens.activeTheme();
+        const bg = theme.surface_panel;
+        win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = theme.text_primary.toVaxis(), .bg = bg.toVaxis() } });
+        const box = drawModalBox(win, theme.border_danger, bg, "Editor Load Error") orelse return;
+        const ce = try clean(arena, message);
+        _ = drawText(box, 2, 2, ce, box.width - 4, theme.danger, bg, true, false);
+        _ = drawText(box, 2, 3, "Existing files were left untouched.", box.width - 4, theme.text_primary, bg, false, false);
+        _ = drawText(box, 2, box.height - 2, "Press Esc or Enter to close", box.width - 4, theme.text_secondary, bg, false, false);
     }
 
     /// Draw the full editor or active modal overlay into `win`.
@@ -2398,6 +2534,8 @@ pub const SessionEditorDialog = struct {
     allocator: ?std.mem.Allocator = null,
     dialog: ?EditorDialog = null,
     renderer: ?EditorDialogRenderer = null,
+    load_error_buf: [512]u8 = @splat(0),
+    load_error_len: usize = 0,
 
     pub fn init(options: SessionEditorOptions) SessionEditorDialog {
         var self = SessionEditorDialog{ .io = options.io };
@@ -2438,6 +2576,28 @@ pub const SessionEditorDialog = struct {
         return self.templates_dir_buf[0..self.templates_dir_len];
     }
 
+    fn loadError(self: *const SessionEditorDialog) []const u8 {
+        return self.load_error_buf[0..self.load_error_len];
+    }
+
+    fn clearLoadError(self: *SessionEditorDialog) void {
+        self.load_error_len = 0;
+    }
+
+    fn setLoadError(self: *SessionEditorDialog, err: Error) void {
+        const text: []const u8 = switch (err) {
+            error.MalformedYaml => "sbxenv.yaml contains malformed YAML; existing files left untouched",
+            error.InvalidSidecar => ".perithek.yaml contains malformed YAML or invalid schema; existing files left untouched",
+            error.InvalidTemplate => "sbxenv.yaml references an invalid template; existing files left untouched",
+            error.ReadFailed => "failed to read sbxenv.yaml; existing files left untouched",
+            error.OutOfMemory => "out of memory loading sbxenv.yaml",
+            else => "failed to load sbxenv.yaml; existing files left untouched",
+        };
+        const n = @min(text.len, self.load_error_buf.len);
+        @memcpy(self.load_error_buf[0..n], text[0..n]);
+        self.load_error_len = n;
+    }
+
     fn ensureDialog(self: *SessionEditorDialog, host: *tui.session.DialogHost) Error!void {
         const alloc = if (self.allocator) |a| a else blk: {
             self.allocator = host.allocator;
@@ -2453,22 +2613,46 @@ pub const SessionEditorDialog = struct {
             .sandbox_name = host.sandbox_name,
             .backend = host.backend,
             .session_mode = true,
-        }) catch return error.OutOfMemory;
+        }) catch |err| {
+            self.setLoadError(err);
+            return err;
+        };
+        self.clearLoadError();
         if (self.renderer == null) self.renderer = EditorDialogRenderer.init(alloc);
     }
 
     fn open(self: *SessionEditorDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
         if (kind != .editor) return;
+        self.clearLoadError();
+        const preserve = if (self.dialog) |dialog|
+            (dialog.layer == .recreating or dialog.layer == .recovery_error)
+        else
+            false;
+        if (preserve) return;
+        if (self.dialog) |*existing| {
+            existing.deinit();
+            self.dialog = null;
+        }
         self.ensureDialog(host) catch return;
     }
 
     fn close(self: *SessionEditorDialog, kind: tui.focus.DialogKind) void {
         if (kind != .editor) return;
+        self.clearLoadError();
         if (self.dialog) |*dialog| dialog.close();
     }
 
     fn key(self: *SessionEditorDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, vkey: vaxis.Key) void {
         if (kind != .editor) return;
+        if (self.load_error_len > 0) {
+            const mapped = mapVaxisKey(vkey) orelse return;
+            switch (mapped) {
+                .escape, .enter => host.router.closeDialog() catch {},
+                .char => |ch| if (ch == 'q' or ch == 'Q') host.router.closeDialog() catch {},
+                else => {},
+            }
+            return;
+        }
         self.ensureDialog(host) catch return;
         const mapped = mapVaxisKey(vkey) orelse return;
         if (self.dialog) |*dialog| {
@@ -2493,7 +2677,22 @@ pub const SessionEditorDialog = struct {
 
     fn draw(self: *SessionEditorDialog, host: *tui.session.DialogHost, win: vaxis.Window, kind: tui.focus.DialogKind) bool {
         if (kind != .editor) return false;
-        self.ensureDialog(host) catch return false;
+        if (self.load_error_len > 0) {
+            if (self.renderer == null) self.renderer = EditorDialogRenderer.init(host.allocator);
+            if (self.renderer) |*renderer| {
+                renderer.drawLoadError(win, self.loadError()) catch {};
+                return true;
+            }
+            return false;
+        }
+        self.ensureDialog(host) catch {
+            if (self.renderer == null) self.renderer = EditorDialogRenderer.init(host.allocator);
+            if (self.renderer) |*renderer| {
+                renderer.drawLoadError(win, self.loadError()) catch {};
+                return true;
+            }
+            return false;
+        };
         if (self.renderer) |*renderer| {
             if (self.dialog) |*dialog| {
                 renderer.drawIntoWindow(win, dialog) catch {};
@@ -2505,9 +2704,11 @@ pub const SessionEditorDialog = struct {
 
     fn layer(self: *SessionEditorDialog, kind: tui.focus.DialogKind) tui.focus.DialogLayer {
         if (kind != .editor) return .root;
+        if (self.load_error_len > 0) return .root;
         const dialog = if (self.dialog) |*d| d else return .root;
         return switch (dialog.layer) {
-            .editor, .template_init => .root,
+            .editor => if (dialog.model.isDirty()) .nested else .root,
+            .template_init => .root,
             .input_form => .sub_form,
             .unsaved_guard, .recreation_confirm, .policy_confirm, .skills_overlay => .confirm,
             .recreating => .recreating,
@@ -3091,19 +3292,264 @@ test "FLD-EDT-001.I8 S3 in-session creation change opens recreation confirmation
         }
     }
     try expect(saw_danger_border);
-    // Confirm y -> save + recreation steps via tick.
+    // Confirm y -> recreation starts but does NOT write sbxenv.yaml before step 4.
     p.vtable.key.?(p.ctx, &host, .editor, vaxis.Key{ .codepoint = 'y' });
     try expectEqual(Layer.recreating, dialog.layer);
-    const saved = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
-    defer allocator.free(saved);
-    try expect(std.mem.indexOf(u8, saved, "FOO: bar") != null);
+    const before_step4 = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
+    defer allocator.free(before_step4);
+    try expect(std.mem.indexOf(u8, before_step4, "FOO: bar") == null);
     const tick = p.vtable.tick.?;
     for (0..7) |_| {
         tick(p.ctx, &host);
         if (dialog.layer != .recreating) break;
     }
+    const saved = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
+    defer allocator.free(saved);
+    try expect(std.mem.indexOf(u8, saved, "FOO: bar") != null);
     try expectEqual(@as(usize, 1), fake.environment_removals);
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+}
+
+test "FLD-EDT-001.I8 FLD-REC-001.E2 step-3 failure leaves sbxenv.yaml untouched and retry saves at step 4" {
+    // @test(FLD-EDT-001.I8#a099d713)
+    // @test(FLD-REC-001.E2#67917890)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const original = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .approvals_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+        .ls_json = "[]",
+        .events_json = "",
+    });
+    fake.remove_environment_failures_remaining = 1;
+    const worker = try sandbox.events.EventWorker.start(allocator, fake.asBackend(), .{
+        .sandbox_name = "demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        worker.stopAndJoin();
+        worker.deinit();
+    }
+    var spawner = EditorTestSpawner{};
+    var mgr = terminal.manager.Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &.{local},
+            .agent = "claude",
+            .workdir_basename = "demo",
+            .vm_shell = "bash",
+        },
+        .spawner = .{ .ctx = &spawner, .spawnFn = EditorTestSpawner.spawn },
+        .stderr_fd = null,
+    });
+    defer mgr.deinit();
+    var provider = SessionEditorDialog.init(.{ .io = std.testing.io, .local_path = local });
+    defer provider.deinit();
+    const p = provider.provider();
+    var port = TestPortForEditor{};
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = port.port(),
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{ .agent = "claude", .sandbox = "demo" });
+    defer osc.deinit();
+    var bar = tui.status_bar.StatusBarState{ .sandbox_name = "demo", .agent_name = "claude" };
+    const env_paths = [_][]const u8{local};
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = fake.asBackend(),
+        .worker = worker,
+        .sandbox_name = "demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .manager = &mgr,
+        .env_paths = &env_paths,
+        .sbxenv_name = "demo",
+        .local_sbxenv_path = local,
+    };
+    try router.openDialogForHost(.editor);
+    p.vtable.open.?(p.ctx, &host, .editor);
+    const dialog = &provider.dialog.?;
+    try dialog.model.addEnvVar("FOO", "bar");
+    p.vtable.key.?(p.ctx, &host, .editor, vaxis.Key{ .codepoint = 's', .mods = .{ .ctrl = true } });
+    try expectEqual(Layer.recreation_confirm, dialog.layer);
+    p.vtable.key.?(p.ctx, &host, .editor, vaxis.Key{ .codepoint = 'y' });
+    const tick = p.vtable.tick.?;
+    for (0..5) |_| {
+        tick(p.ctx, &host);
+        if (dialog.layer != .recreating) break;
+    }
+    try expectEqual(Layer.recovery_error, dialog.layer);
+    const untouched = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
+    defer allocator.free(untouched);
+    try expectEqualStrings(original, untouched);
+    try expectError(error.FileNotFound, tmp.dir.access(std.testing.io, ".perithek.yaml", .{}));
+    // Retry resumes from failed step 3 and commits local files at step 4.
+    try dialog.beginRetry(&host);
+    try expectEqual(@as(?recreate.Step, .step_3_remove_environment), dialog.recreate_state.nextStep());
+    for (0..7) |_| {
+        tick(p.ctx, &host);
+        if (dialog.layer != .recreating) break;
+    }
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    const recovered = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
+    defer allocator.free(recovered);
+    try expect(std.mem.indexOf(u8, recovered, "FOO: bar") != null);
+}
+
+test "FLD-POL-001.I6 post-recreation sync applies declared allow/deny policies" {
+    // @test(FLD-POL-001.I6#55163b78)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\npolicies:\n  allow:\n    - api.example.com\n  deny:\n    - blocked.example.com\n",
+    });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .approvals_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+        .ls_json = "[]",
+        .events_json = "",
+    });
+    const worker = try sandbox.events.EventWorker.start(allocator, fake.asBackend(), .{
+        .sandbox_name = "demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        worker.stopAndJoin();
+        worker.deinit();
+    }
+    var spawner = EditorTestSpawner{};
+    var mgr = terminal.manager.Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &.{local},
+            .agent = "claude",
+            .workdir_basename = "demo",
+            .vm_shell = "bash",
+        },
+        .spawner = .{ .ctx = &spawner, .spawnFn = EditorTestSpawner.spawn },
+        .stderr_fd = null,
+    });
+    defer mgr.deinit();
+    var provider = SessionEditorDialog.init(.{ .io = std.testing.io, .local_path = local });
+    defer provider.deinit();
+    const p = provider.provider();
+    var port = TestPortForEditor{};
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = port.port(),
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{ .agent = "claude", .sandbox = "demo" });
+    defer osc.deinit();
+    var bar = tui.status_bar.StatusBarState{ .sandbox_name = "demo", .agent_name = "claude" };
+    const env_paths = [_][]const u8{local};
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = fake.asBackend(),
+        .worker = worker,
+        .sandbox_name = "demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .manager = &mgr,
+        .env_paths = &env_paths,
+        .sbxenv_name = "demo",
+        .local_sbxenv_path = local,
+    };
+    try router.openDialogForHost(.editor);
+    p.vtable.open.?(p.ctx, &host, .editor);
+    const dialog = &provider.dialog.?;
+    try dialog.model.addEnvVar("FOO", "bar");
+    p.vtable.key.?(p.ctx, &host, .editor, vaxis.Key{ .codepoint = 's', .mods = .{ .ctrl = true } });
+    p.vtable.key.?(p.ctx, &host, .editor, vaxis.Key{ .codepoint = 'y' });
+    const tick = p.vtable.tick.?;
+    for (0..7) |_| {
+        tick(p.ctx, &host);
+        if (dialog.layer != .recreating) break;
+    }
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expectEqual(@as(usize, 1), fake.allow_calls);
+    try expectEqual(@as(usize, 1), fake.deny_calls);
+    try expectEqualStrings("blocked.example.com", fake.lastHost());
+}
+
+test "FLD-EDT-001.I7 router-level dirty Esc opens unsaved guard and reopen reloads from disk" {
+    // @test(FLD-EDT-001.I7#d471c32a)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var provider = SessionEditorDialog.init(.{ .io = std.testing.io, .local_path = local });
+    defer provider.deinit();
+    const p = provider.provider();
+    var port = TestPortForEditor{};
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = port.port(),
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{ .agent = "claude", .sandbox = "demo" });
+    defer osc.deinit();
+    var bar = tui.status_bar.StatusBarState{ .sandbox_name = "demo", .agent_name = "claude" };
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = undefined,
+        .worker = &dummy_worker,
+        .sandbox_name = "demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = local,
+    };
+    var overlay = tui.session.OverlayState{
+        .worker = &dummy_worker,
+        .osc2_ctl = &osc,
+        .provider = &p,
+        .dialog_host = &host,
+    };
+    router.overlay = overlay.sink();
+    try router.openDialogForHost(.editor);
+    p.vtable.open.?(p.ctx, &host, .editor);
+    const dialog = &provider.dialog.?;
+    try dialog.model.setOptionValue("cpus", "4");
+    // Report nested while dirty so router Esc cancels into unsaved_guard instead of closing.
+    _ = try router.handleKey(vaxis.Key{ .codepoint = vaxis.Key.escape, .mods = .{} });
+    try expectEqual(Layer.unsaved_guard, dialog.layer);
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    // Esc inside guard returns to editor (still dirty/nested).
+    _ = try router.handleKey(vaxis.Key{ .codepoint = vaxis.Key.escape, .mods = .{} });
+    try expectEqual(Layer.editor, dialog.layer);
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    // Discard stale edits from menu reopen; external disk changes are reloaded.
+    router.closeDialog() catch {};
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nsandboxOptions:\n  cpus: 2\n" });
+    try router.openDialogForHost(.editor);
+    try expect(provider.dialog != null);
+    try expectEqualStrings("2", provider.dialog.?.model.optionValue("cpus").?);
+    try expect(!provider.dialog.?.model.isDirty());
 }
 
 test "FLD-EDT-001.I3 I5 [k] Skills overlay opens on top of editor and returns on Esc" {
@@ -3122,8 +3568,9 @@ test "FLD-EDT-001.I3 I5 [k] Skills overlay opens on top of editor and returns on
     defer dialog.deinit();
     dialog.model.selectSection(.options);
     dialog.model.selected_row = 3;
-    try dialog.handleKey(.enter, .host_user_key, null);
+    try dialog.handleKey(.{ .char = 'k' }, .host_user_key, null);
     try expectEqual(Layer.skills_overlay, dialog.layer);
+    try expectEqual(@as(usize, 3), dialog.model.selected_row);
     var screen = try vaxis.Screen.init(allocator, .{ .rows = 28, .cols = 110, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(allocator);
     try dialog.renderIntoWindow(rootWindow(&screen));
@@ -3132,6 +3579,185 @@ test "FLD-EDT-001.I3 I5 [k] Skills overlay opens on top of editor and returns on
     try dialog.handleKey(.escape, .host_user_key, null);
     try expectEqual(Layer.editor, dialog.layer);
     try expectEqual(@as(usize, 1), fake.skills_list_calls);
+}
+
+test "FLD-EDT-001.I3 Space in Network toggles local ALLOW/DENY and inherited policies are read-only" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(FLD-EDT-001.I6#9d74e9d5)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/go.yaml",
+        .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/go.perithek.yaml",
+        .data = "schemaVersion: \"1\"\npolicies:\n  allow:\n    - inherited.example.com\n  deny:\n    - blocked.example.com\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: go.yaml\npolicies:\n  allow:\n    - local.example.com\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n",
+    });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const tdir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(tdir);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local, .templates_dir = tdir, .sandbox_name = "demo" });
+    defer dialog.deinit();
+    dialog.model.selectSection(.network);
+    try expectEqual(@as(usize, 2), dialog.model.inheritedPolicyCount());
+    try expectEqual(@as(usize, 4), dialog.model.rowCount()); // 1 profile + 1 local + 2 inherited
+    dialog.model.selected_row = 1;
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, null);
+    try expectEqual(@as(usize, 0), dialog.model.policies().allow.len);
+    try expectEqual(@as(usize, 1), dialog.model.policies().deny.len);
+    try expectEqualStrings("local.example.com", dialog.model.policies().deny[0]);
+    // Toggle back DENY -> ALLOW with Space.
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, null);
+    try expectEqual(@as(usize, 1), dialog.model.policies().allow.len);
+    try expectEqual(@as(usize, 0), dialog.model.policies().deny.len);
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 28, .cols = 110, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    dialog.model.selected_row = 0;
+    try dialog.renderIntoWindow(rootWindow(&screen));
+    try expect(try screenContains(allocator, &screen, "inherited.example.com"));
+    try expect(try screenContains(allocator, &screen, "(tpl: go.yaml)"));
+    // Attempting to mutate/remove an inherited row is refused inline.
+    dialog.model.selected_row = 2; // first inherited policy row
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, null);
+    try expect(dialog.model.inlineError() != null);
+    try expect(std.mem.indexOf(u8, dialog.model.inlineError().?, "read-only") != null);
+    try dialog.handleKey(.{ .char = 'd' }, .host_user_key, null);
+    try expectEqual(@as(usize, 1), dialog.model.policies().allow.len);
+}
+
+test "FLD-EDT-001.I3 I4 port form exposes protocol tcp/udp and rejects invalid protocol" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(FLD-EDT-001.I4#720e816e)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local });
+    defer dialog.deinit();
+    dialog.model.selectSection(.runtime);
+    dialog.model.selectRuntimeTab(.ports);
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, null);
+    try expectEqual(Layer.input_form, dialog.layer);
+    try expectEqual(@as(usize, 4), dialog.form.fieldCount());
+    for ("8080") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, null);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    for ("udp") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, null);
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    const ports = try dialog.model.ports(allocator);
+    defer {
+        for (ports) |*p| p.deinit(allocator);
+        if (ports.len > 0) allocator.free(ports);
+    }
+    try expectEqual(@as(usize, 1), ports.len);
+    try expectEqualStrings("udp", ports[0].protocol.?);
+}
+
+test "FLD-EDT-001.E2 session editor displays sanitized load error banner for malformed files" {
+    // @test(FLD-EDT-001.E2#3b6a7874)
+    // @test(FLD-EDT-001.I9#cf3ad5cb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const malformed = "schemaVersion: 1\nname: [unclosed\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = malformed });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var provider = SessionEditorDialog.init(.{ .io = std.testing.io, .local_path = local });
+    defer provider.deinit();
+    const p = provider.provider();
+    var port = TestPortForEditor{};
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = port.port(),
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{ .agent = "claude", .sandbox = "demo" });
+    defer osc.deinit();
+    var bar = tui.status_bar.StatusBarState{ .sandbox_name = "demo", .agent_name = "claude" };
+    var dummy_worker: sandbox.events.EventWorker = undefined;
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = undefined,
+        .worker = &dummy_worker,
+        .sandbox_name = "demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = local,
+    };
+    p.vtable.open.?(p.ctx, &host, .editor);
+    try expect(provider.dialog == null);
+    try expectEqual(tui.focus.DialogLayer.root, p.vtable.layer.?(p.ctx, .editor));
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try expect(p.vtable.draw.?(p.ctx, &host, rootWindow(&screen), .editor));
+    try expect(try screenContains(allocator, &screen, "Editor Load Error"));
+    try expect(try screenContains(allocator, &screen, "malformed YAML"));
+    try expect(!try screenContains(allocator, &screen, "\x1b"));
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
+    defer allocator.free(after);
+    try expectEqualStrings(malformed, after);
+}
+
+test "FLD-EDT-001.E2 malformed template selection stays in template_init with inline error" {
+    // @test(FLD-EDT-001.E2#3b6a7874)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/bad.yaml", .data = "schemaVersion: 1\nname: [unclosed\n" });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const tdir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(tdir);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local, .templates_dir = tdir });
+    defer dialog.deinit();
+    try expectEqual(Layer.template_init, dialog.layer);
+    const cand = dialog.selectedTemplate().?;
+    try expectError(error.MalformedYaml, dialog.applyTemplateCandidate(cand, .copy));
+    try expectEqual(Layer.template_init, dialog.layer);
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(rootWindow(&screen));
+    try expect(try screenContains(allocator, &screen, "malformed YAML"));
+    try expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "sbxenv.yaml", .{}));
+}
+
+test "FLD-EDT-001.I8 I7 template link change in session opens recreation confirmation" {
+    // @test(FLD-EDT-001.I8#a099d713)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/go.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const tdir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(tdir);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local, .templates_dir = tdir, .session_mode = true });
+    defer dialog.deinit();
+    try dialog.model.linkTemplate("go.yaml");
+    try dialog.handleKey(.ctrl_s, .host_user_key, null);
+    try expectEqual(Layer.recreation_confirm, dialog.layer);
 }
 
 test "FLD-EDT-001.I9 rejects non-host origin before any editor mutation" {

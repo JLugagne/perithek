@@ -682,6 +682,14 @@ pub const OverlayState = struct {
         return .{ .ctx = self, .vtable = &overlay_vtable };
     }
 
+    fn dialogLayer(ctx: ?*anyopaque, kind: focus.DialogKind) ?focus.DialogLayer {
+        const self: *OverlayState = @ptrCast(@alignCast(ctx.?));
+        if (kind == .theme) return null;
+        const provider = self.provider orelse return null;
+        const get_layer = provider.vtable.layer orelse return null;
+        return get_layer(provider.ctx, kind);
+    }
+
     fn syncDialogLayer(self: *OverlayState) void {
         const provider = self.provider orelse return;
         const host = self.dialog_host orelse return;
@@ -693,13 +701,28 @@ pub const OverlayState = struct {
         if (desired == dlg.layer) return;
         switch (desired) {
             .sub_form => {
-                if (dlg.layer == .root) host.router.enterSubForm() catch {};
+                if (dlg.layer == .root) {
+                    host.router.enterSubForm() catch {};
+                } else if (dlg.layer == .nested) {
+                    host.router.focus.dialog.?.layer = .sub_form;
+                }
             },
             .confirm => {
-                if (dlg.layer == .root or dlg.layer == .sub_form) host.router.enterConfirm() catch {};
+                if (dlg.layer == .root or dlg.layer == .sub_form) {
+                    host.router.enterConfirm() catch {};
+                } else if (dlg.layer == .nested) {
+                    host.router.focus.dialog.?.layer = .confirm;
+                }
+            },
+            .nested => {
+                if (dlg.layer == .root or dlg.layer == .sub_form or dlg.layer == .confirm) {
+                    host.router.focus.dialog.?.layer = .nested;
+                }
             },
             .root => {
-                if (dlg.layer == .sub_form or dlg.layer == .confirm) host.router.focus.dialog.?.layer = .root;
+                if (dlg.layer == .sub_form or dlg.layer == .confirm or dlg.layer == .nested) {
+                    host.router.focus.dialog.?.layer = .root;
+                }
             },
             else => host.router.focus.dialog.?.layer = desired,
         }
@@ -849,6 +872,7 @@ pub const OverlayState = struct {
         .hostHitTest = hostHitTest,
         .colorScheme = colorScheme,
         .colorReport = colorReport,
+        .dialogLayer = dialogLayer,
     };
 };
 
@@ -1143,6 +1167,26 @@ fn drainRecreationStdin(router: *router_mod.Router, stdin_fd: c_int) LoopError!v
     }
 }
 
+/// Applies declarative `.perithek.yaml` policies only after `mgr.startup()` has
+/// spawned/created a fresh sandbox (`FLD-POL-001.I6`).
+fn syncFreshSandboxPolicies(request: terminal.cli.SessionRequest, allocator: std.mem.Allocator) void {
+    if (!request.fresh_sandbox) return;
+    const syncer = request.policy_syncer orelse return;
+    const sync_local_path = if (request.local_path.len > 0)
+        request.local_path
+    else if (request.plan.snapshot.env_paths.len > 0)
+        request.plan.snapshot.env_paths[request.plan.snapshot.env_paths.len - 1]
+    else
+        "./sbxenv.yaml";
+    syncer.vtable.sync(syncer.ctx, allocator, .{
+        .io = request.io,
+        .backend = request.backend,
+        .sandbox_name = request.plan.resolved_name.slice(),
+        .local_path = sync_local_path,
+        .templates_dir = request.host_config.templates_dir,
+    });
+}
+
 fn runSessionLoop(
     allocator: std.mem.Allocator,
     request: terminal.cli.SessionRequest,
@@ -1230,6 +1274,7 @@ fn runSessionLoop(
     // the logo immediately; `Manager.startup` still restores the host terminal
     // and reports stderr on failure (`TRM-PTY-001.E1`).
     mgr.startup() catch return .{ .exit_code = 1 };
+    syncFreshSandboxPolicies(request, allocator);
 
     const worker = sandbox.events.EventWorker.start(allocator, request.backend, .{
         .sandbox_name = request.plan.resolved_name.slice(),

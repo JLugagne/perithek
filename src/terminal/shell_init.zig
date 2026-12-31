@@ -35,9 +35,10 @@ const bash_completion_script =
     \\        prev="${COMP_WORDS[COMP_CWORD-1]}"
     \\    fi
     \\
-    \\    local subcommands="run edit init completion"
+    \\    local subcommands="run edit init completion upgrade"
     \\    local flags="--help -h --version"
     \\    local run_flags="--agent -a --name --help -h --version"
+    \\    local upgrade_flags="--check --version --help -h"
     \\    local agents="claude opencode"
     \\    local shells="bash zsh fish"
     \\
@@ -79,6 +80,11 @@ const bash_completion_script =
     \\                COMPREPLY=( $(compgen -d -- "$cur") )
     \\            fi
     \\            ;;
+    \\        upgrade)
+    \\            if [[ "$cur" == -* ]]; then
+    \\                COMPREPLY=( $(compgen -W "$upgrade_flags" -- "$cur") )
+    \\            fi
+    \\            ;;
     \\        *)
     \\            COMPREPLY=( $(compgen -d -- "$cur") )
     \\            ;;
@@ -98,6 +104,7 @@ const zsh_completion_script =
     \\        'edit:Edit environment YAML file'
     \\        'init:Print shell init script'
     \\        'completion:Print shell completion script'
+    \\        'upgrade:Upgrade perithek'
     \\    )
     \\    shells=(bash zsh fish)
     \\    flags=(--help -h --version)
@@ -132,6 +139,12 @@ const zsh_completion_script =
     \\                '--help[print help]' '-h[print help]' '--version[print version]' \
     \\                '*:host folder:_directories'
     \\            ;;
+    \\        upgrade)
+    \\            _arguments \
+    \\                '--check[check for updates without modifying the binary]' \
+    \\                '--version[upgrade to a specific release tag]:tag:' \
+    \\                '--help[print help]' '-h[print help]'
+    \\            ;;
     \\    esac
     \\    return 0
     \\}
@@ -147,6 +160,7 @@ const fish_completion_script =
     \\complete -c perithek -f -n '__fish_use_subcommand' -a edit -d 'Edit environment YAML file'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a init -d 'Print shell init script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a completion -d 'Print shell completion script'
+    \\complete -c perithek -f -n '__fish_use_subcommand' -a upgrade -d 'Upgrade perithek'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l version -d 'Print version'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -a 'bash zsh fish' -d 'Shell'
@@ -160,6 +174,9 @@ const fish_completion_script =
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l version -d 'Print version'
     \\complete -c perithek -n '__fish_seen_subcommand_from run' -d 'Host folder'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from upgrade' -l check -d 'Check for updates'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from upgrade' -l version -r -d 'Upgrade to release tag'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from upgrade' -l help -s h -d 'Print help'
     \\
 ;
 
@@ -370,9 +387,10 @@ const golden_bash_completion =
     \\        prev="${COMP_WORDS[COMP_CWORD-1]}"
     \\    fi
     \\
-    \\    local subcommands="run edit init completion"
+    \\    local subcommands="run edit init completion upgrade"
     \\    local flags="--help -h --version"
     \\    local run_flags="--agent -a --name --help -h --version"
+    \\    local upgrade_flags="--check --version --help -h"
     \\    local agents="claude opencode"
     \\    local shells="bash zsh fish"
     \\
@@ -414,6 +432,11 @@ const golden_bash_completion =
     \\                COMPREPLY=( $(compgen -d -- "$cur") )
     \\            fi
     \\            ;;
+    \\        upgrade)
+    \\            if [[ "$cur" == -* ]]; then
+    \\                COMPREPLY=( $(compgen -W "$upgrade_flags" -- "$cur") )
+    \\            fi
+    \\            ;;
     \\        *)
     \\            COMPREPLY=( $(compgen -d -- "$cur") )
     \\            ;;
@@ -433,6 +456,7 @@ const golden_zsh_completion =
     \\        'edit:Edit environment YAML file'
     \\        'init:Print shell init script'
     \\        'completion:Print shell completion script'
+    \\        'upgrade:Upgrade perithek'
     \\    )
     \\    shells=(bash zsh fish)
     \\    flags=(--help -h --version)
@@ -467,6 +491,12 @@ const golden_zsh_completion =
     \\                '--help[print help]' '-h[print help]' '--version[print version]' \
     \\                '*:host folder:_directories'
     \\            ;;
+    \\        upgrade)
+    \\            _arguments \
+    \\                '--check[check for updates without modifying the binary]' \
+    \\                '--version[upgrade to a specific release tag]:tag:' \
+    \\                '--help[print help]' '-h[print help]'
+    \\            ;;
     \\    esac
     \\    return 0
     \\}
@@ -482,6 +512,7 @@ const golden_fish_completion =
     \\complete -c perithek -f -n '__fish_use_subcommand' -a edit -d 'Edit environment YAML file'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a init -d 'Print shell init script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a completion -d 'Print shell completion script'
+    \\complete -c perithek -f -n '__fish_use_subcommand' -a upgrade -d 'Upgrade perithek'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l version -d 'Print version'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -a 'bash zsh fish' -d 'Shell'
@@ -495,6 +526,9 @@ const golden_fish_completion =
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l version -d 'Print version'
     \\complete -c perithek -n '__fish_seen_subcommand_from run' -d 'Host folder'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from upgrade' -l check -d 'Check for updates'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from upgrade' -l version -r -d 'Upgrade to release tag'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from upgrade' -l help -s h -d 'Print help'
     \\
 ;
 
@@ -764,7 +798,7 @@ test "TRM-CLI-002 golden completion templates exact bytes and no wrappers" {
     };
     for (scripts) |script| {
         try expectNoWrappers(script);
-        for ([_][]const u8{ "run", "init", "completion", "claude", "opencode", "bash", "zsh", "fish", "perithek" }) |needle| {
+        for ([_][]const u8{ "run", "edit", "upgrade", "init", "completion", "claude", "opencode", "bash", "zsh", "fish", "perithek" }) |needle| {
             try std.testing.expect(std.mem.indexOf(u8, script, needle) != null);
         }
         try std.testing.expect(std.mem.indexOfScalar(u8, script, 0) == null);
@@ -797,6 +831,15 @@ test "TRM-CLI-002 golden completion templates exact bytes and no wrappers" {
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l help -s h") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l version") != null);
     try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l no-wrappers") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-a upgrade") != null);
+    for (scripts) |script| {
+        try std.testing.expect(std.mem.indexOf(u8, script, "upgrade") != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "--check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "--check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.fish), "-l check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.bash), "upgrade_flags") != null);
+    try std.testing.expect(std.mem.indexOf(u8, completionScript(.zsh), "upgrade)") != null);
 }
 
 test "TRM-CLI-002.I2 init emits one wrapper per agent plus completion with exact array forwarding" {
@@ -1061,6 +1104,11 @@ test "TRM-CLI-002.I4 bash completion resolves subcommands, flags, shells, and re
         \\COMPREPLY=()
         \\_perithek_completions
         \\printf 'SHORT_AGENT:%s\n' "${COMPREPLY[@]}"
+        \\COMP_WORDS=(perithek upgrade "-")
+        \\COMP_CWORD=2
+        \\COMPREPLY=()
+        \\_perithek_completions
+        \\printf 'UPGRADE_FLAG:%s\n' "${COMPREPLY[@]}"
         \\
     ;
     var run = try runShellStdin(allocator, &.{ bash_path, "--noprofile", "--norc" }, script, tmp.dir, null);
@@ -1068,7 +1116,10 @@ test "TRM-CLI-002.I4 bash completion resolves subcommands, flags, shells, and re
     if (run.exitCode() != 0) std.debug.print("bash completion stderr: {s}\n", .{run.stderr});
     try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
 
-    for ([_][]const u8{ "TOP:run", "TOP:edit", "TOP:init", "TOP:completion", "TOP:--help", "TOP:-h", "TOP:--version" }) |needle| {
+    for ([_][]const u8{ "TOP:run", "TOP:edit", "TOP:upgrade", "TOP:init", "TOP:completion", "TOP:--help", "TOP:-h", "TOP:--version" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
+    }
+    for ([_][]const u8{ "UPGRADE_FLAG:--check", "UPGRADE_FLAG:--version", "UPGRADE_FLAG:--help", "UPGRADE_FLAG:-h" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, run.stdout, "TOP:claude") == null);

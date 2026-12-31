@@ -216,6 +216,8 @@ extern "c" fn openpty(
 const LaunchCapture = struct {
     called: bool = false,
     failed: bool = false,
+    fresh_sandbox_seen: bool = false,
+    had_policy_syncer: bool = false,
     agent_buf: [64]u8 = @splat(0),
     agent_len: usize = 0,
     name_buf: [128]u8 = @splat(0),
@@ -235,6 +237,19 @@ const LaunchCapture = struct {
     fn run(ctx: ?*anyopaque, allocator: Allocator, request: terminal.cli.SessionRequest) u8 {
         const self: *LaunchCapture = @ptrCast(@alignCast(ctx.?));
         self.called = true;
+        self.fresh_sandbox_seen = request.fresh_sandbox;
+        self.had_policy_syncer = request.policy_syncer != null;
+        if (request.fresh_sandbox) {
+            if (request.policy_syncer) |syncer| {
+                syncer.vtable.sync(syncer.ctx, allocator, .{
+                    .io = request.io,
+                    .backend = request.backend,
+                    .sandbox_name = request.plan.resolved_name.slice(),
+                    .local_path = request.local_path,
+                    .templates_dir = request.host_config.templates_dir,
+                });
+            }
+        }
         if (!setSlice(&self.agent_buf, &self.agent_len, request.plan.resolved_agent)) self.failed = true;
         if (!setSlice(&self.name_buf, &self.name_len, request.plan.resolved_name.slice())) self.failed = true;
         if (request.plan.overlay_path) |overlay| {
@@ -2277,7 +2292,7 @@ test "integration E2E TRM-IN-004 perithek edit standalone real editor saves atom
     try expectEqual(@as(u8, 0), code);
     const err_text = try tmp.dir.readFileAlloc(io, "edit.err", allocator, .limited(65536));
     defer allocator.free(err_text);
-    try expect(std.mem.indexOf(u8, err_text, "error:") == null or true);
+    try expectEqual(@as(usize, 0), err_text.len);
     const saved = try readFile(allocator, local_path);
     defer allocator.free(saved);
     try expect(std.mem.indexOf(u8, saved, "cpus: 4") != null);
@@ -2365,6 +2380,8 @@ test "integration E2E FLD-POL-001 fresh-sandbox sidecar policy sync through runC
     }, &.{ "perithek", "run", "--agent", "claude" });
     try expectEqual(@as(u8, 0), code);
     try expect(capture.called);
+    try expect(capture.fresh_sandbox_seen);
+    try expect(capture.had_policy_syncer);
     try expectEqual(@as(usize, 1), fake.allow_calls);
     try expectEqual(@as(usize, 1), fake.deny_calls);
     try expectEqualStrings("telemetry.example.com", fake.lastHost());
@@ -2538,10 +2555,11 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
     try expectEqual(tui.focus.DialogKind.theme, router.focus.dialog.?.kind);
     const theme_before = overlay.theme_dialog.?.selectedIndex();
     try feedBytes(&router, "\x1b[6~");
+    try expect(overlay.theme_dialog.?.selectedIndex() != theme_before);
     try feedBytes(&router, "\x1b[5~");
+    try expectEqual(theme_before, overlay.theme_dialog.?.selectedIndex());
     try feedBytes(&router, "\x1b");
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
-    _ = theme_before;
 
     // [Alt+H] [e] opens editor huge local preview; PageDown scrolls YAML preview.
     try feedBytes(&router, "\x1bh");
@@ -2559,6 +2577,32 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H
         try expect(std.mem.indexOf(u8, text, ".perithek.yaml") == null);
         try expect(std.mem.indexOf(u8, text, "writableEnvFiles: false") != null);
     }
+
+    // 'k' in Options opens the Skills overlay instead of moving cursor up.
+    try feedBytes(&router, "2");
+    try expectEqual(folders.editor_model.Section.options, session_editor.dialog.?.model.section);
+    session_editor.dialog.?.model.selected_row = 3;
+    try feedBytes(&router, "k");
+    try expectEqual(folders.editor_dialog.Layer.skills_overlay, session_editor.dialog.?.layer);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.editor_dialog.Layer.editor, session_editor.dialog.?.layer);
+
+    // Router-level dirty Esc opens unsaved_guard; discard and reopen reloads disk.
+    try session_editor.dialog.?.model.setOptionValue("cpus", "3");
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.editor_dialog.Layer.unsaved_guard, session_editor.dialog.?.layer);
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.editor_dialog.Layer.editor, session_editor.dialog.?.layer);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.editor_dialog.Layer.unsaved_guard, session_editor.dialog.?.layer);
+    try feedBytes(&router, "d");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try feedBytes(&router, "\x1bh");
+    try feedBytes(&router, "e");
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    try expect(session_editor.dialog.?.model.optionValue("cpus") == null);
+    try expect(!session_editor.dialog.?.model.isDirty());
 
     // Policy-only change in session saves .perithek.yaml and applies live without recreation.
     try session_editor.dialog.?.model.addPolicy(.allow, "api.openai.com");
