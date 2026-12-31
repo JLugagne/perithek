@@ -1,13 +1,14 @@
 id: TRM-CLI-003
 domain: terminal
 title: Self-upgrade binary from GitHub Releases
-status: draft
-rev: 1
+status: validated
+rev: 2
+validated_hash: 6ac968c4
+glossary_hash: 4f53cda1
 statement: |
   Perithek must provide the subcommand perithek upgrade to download and install a release binary from GitHub Releases.
   Perithek must verify the SHA-256 checksum against SHA256SUMS before replacing the executable atomically.
   Perithek must run this subcommand only on explicit host-user invocation without automatic background updates.
-terms: []
 invariants:
   - id: TRM-CLI-003.I1
     text: Perithek upgrade supports optional flags --check (report latest release without modification) and --version <tag> (select a specific release tag matching ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$).

@@ -1,17 +1,38 @@
 # Layout, Color Tokens, Status Bar, and `OSC 2`
 
 ## 1. Ergonomic Principles
-- **No persistent sidebar**: the interface consists solely of the active PTY viewport, the 1-row bottom status bar, the on-demand host action menu, and on-demand modal dialogs (`TUI-NAV-001`).
-- **Zero focus stealing**: background `sbx events --json` updates never open a popup or capture keyboard focus (`SEC-AUT-001`, `TUI-NAV-001`).
-- **Keyboard transparency**: in `AGENT` or `VM` focus mode, all keys, mouse events (when VT mouse mode is on), and bracketed pastes go directly to the active PTY except the two configured shortcuts (`CFG-HST-001`, `TUI-NAV-002`) and local VT scrollback keys (`Shift+PageUp`/`Shift+PageDown` and mouse wheel when VT mouse mode is off, `TRM-RND-001`).
+- **No persistent sidebar**: the interface consists solely of the agent PTY viewport, the centered floating VM window, the 1-row bottom status bar, non-blocking bottom-right toast cards, the on-demand host action menu, and on-demand modal dialogs (`TUI-NAV-001`, `TUI-NTF-001`).
+- **Zero focus stealing**: background `sbx events --json` updates never open a modal or capture keyboard focus (`SEC-AUT-001`, `TUI-NAV-001`, `TUI-NTF-001`).
+- **Keyboard & mouse transparency**: in `AGENT` or `VM` focus mode, keys and bracketed pastes go directly to the active PTY except the two configured shortcuts (`CFG-HST-001`, `TUI-NAV-002`) and local VT scrollback keys (`Shift+PageUp`/`Shift+PageDown`, `TRM-RND-001`). Host SGR mouse mode (`1000`/`1006`) captures left clicks on status bar `apr`/`unread` hitboxes (`TUI-BAR-001.I5`) and visible toast cards (`TUI-NTF-001.I5`) to open `[a]` directly, while forwarding interior viewport mouse events to the active PTY only when its VT mouse mode is enabled (translating coordinates inside the floating VM window).
 
 ## 2. Alternate Screen Geometry (`libvaxis` + `libghostty-vt`)
 For a host terminal of width `W` and height `H` (`H >= 2`, `TRM-RND-001`):
-- **Active PTY viewport**: rows `0 .. H - 2`, dimensions `W x (H - 1)` applied via `TIOCSWINSZ`.
-- **Status bar**: row `H - 1` (fixed 1 row).
+- **Agent PTY viewport**: rows `0 .. H - 2`, dimensions `W x (H - 1)` applied via `TIOCSWINSZ`. Always rendered as the background layer.
+- **Startup splash screen (`TRM-RND-001.I7`)**: rendered centered inside rows `0 .. H - 2` before the agent PTY emits its first output byte, using 24-bit truecolor Unicode half-blocks (`▀`, `▄`, `█`) rasterized from `docs/assets/logo.svg` (`#FA5D34` coral-orange chevrons, `#18181B` dark body, `#FFFFFF` `>` chevron) plus sanitized single-line `Starting <agent> in <sandbox>...` text; clears automatically on the first agent byte (compact text fallback on small terminals).
+- **Floating VM console window (`TRM-RND-001.I1`)**: when `focus == VM` and `W >= 24, H >= 10`, rendered centered over the visible agent viewport with outer margins `margin_x = max(2, W / 12)` and `margin_y = max(1, (H - 1) / 10)`, 1-cell `#c084fc` border with header `[ VM · <sandbox> ]` and `Alt+G agent` hint, and inner PTY `TIOCSWINSZ` dimensions `(W - 2 * margin_x - 2) x ((H - 1) - 2 * margin_y - 2)`. Falls back to full `W x (H - 1)` when `W < 24` or `H < 10`.
+- **Bottom-right notification toast cards (`TUI-NTF-001`)**: up to 3 stacked compact cards anchored directly above row `H - 1` with a 1-column right margin, max width `min(48, W - 4)` columns, suppressed when `W < 40` or `H < 8`, hidden when `MENU`/`DIALOG`/`.recreating` is open. Blocked/diagnostic cards use `#f87171` border with 6-second auto-dismiss and `x<N>` host deduplication; open approval cards use `#fbbf24` border and persist until resolved or `[a]` is opened. Left-clicking a visible toast card opens `[a]` directly.
+- **Status bar (`TUI-BAR-001`)**: row `H - 1` (fixed 1 row). Records exact rendered column hitboxes for `▲ N apr` and `✕ N unread`; left-clicking either hitbox from `AGENT`, `VM`, or `MENU` opens `[a]` directly (`TUI-BAR-001.I5`).
 - **Host action menu**: compact dock directly above the status bar (top border `#facc15`).
-- **Modal dialogs**: centered inside rows `0 .. H - 2`, border `#22d3ee` (or `#f87171` for destructive confirmation).
+- **Modal dialogs**: centered inside rows `0 .. H - 2`, border `#22d3ee` (or `#f87171` for destructive confirmation), with uniform padding, header/footer alignment, and clipped columns across `[a]`, `[n]`, `[s]`, `[f]`.
 - **Minimum size guard**: when `H < 2` or `W < 10`, pause PTY draws and display a minimal size notice.
+
+### Visual Layout — Floating VM Window & Bottom-Right Toast Cards
+```text
+┌─ Agent PTY visible behind margins ──────────────────────────────────────────┐
+│  (live agent viewport rendered underneath)                                  │
+│      ╭─[ VM · claude-perithek ]────────────────────────── Alt+G agent ─╮    │
+│      │ agent@claude-perithek:/workspace$ ls                            │    │
+│      │ src/  tests/  build.zig  sbxenv.yaml                            │    │
+│      │ agent@claude-perithek:/workspace$ _                             │    │
+│      ╰─────────────────────────────────────────────────────────────────╯    │
+│                                  ╭─ ✕ Blocked ──────────────────────────╮   │
+│                                  │ registry.npmjs.org blocked x3        │   │
+│                                  │ Click or Alt+H a to inspect          │   │
+│                                  ╰──────────────────────────────────────╯   │
+└─────────────────────────────────────────────────────────────────────────────┘
+[  VM   ] claude-perithek │ claude │ tpl:zig.yaml  ▲ 1 apr │ ✕ 3 unread │ Alt+H menu
+                                                   └─click─┘ └──click───┘
+```
 
 ## 3. Status Bar Anatomy (Row `H - 1`, `TUI-BAR-001`)
 

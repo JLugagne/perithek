@@ -12,3 +12,5 @@ terms:
     definition: The host terminal window title updated through an OSC 2 escape sequence with sanitized counters and labels.
   - term: unread counter
     definition: The count of new blocked-connection events or diagnostic notifications that the host-user has not viewed yet.
+  - term: toast card
+    definition: A compact non-blocking notification box rendered in the bottom-right corner above the status bar without focus steal.

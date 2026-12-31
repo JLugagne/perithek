@@ -1,0 +1,50 @@
+id: TUI-NTF-001
+domain: tui
+title: Bottom-right notification toast overlay
+status: validated
+rev: 2
+validated_hash: f99584ce
+glossary_hash: 1d109270
+statement: |
+  Perithek must display compact toast card overlays in the bottom-right corner above the status bar when live alerts or approvals arrive.
+  Toast cards must never capture keyboard focus and must allow a host-user left mouse click to open the Notifications and Approvals modal dialog.
+terms:
+  - toast card
+  - status bar
+  - focus mode
+  - modal dialog
+invariants:
+  - id: TUI-NTF-001.I1
+    text: Toast cards render in the bottom-right corner directly above row H - 1 with a 1-column right margin, at most 3 stacked cards, and each card width capped at min(48, W - 4) columns.
+  - id: TUI-NTF-001.I2
+    text: Only live events after initial startup sync create toast cards. Repeated blocked alerts for the same host update the visible toast card count (x<N>) and refresh its expiry timer without duplicates.
+  - id: TUI-NTF-001.I3
+    text: Blocked-host and diagnostic toast cards use the danger border color and auto-dismiss after 6 seconds. Open approval toast cards use the warning border color and stay visible until resolved or until the host-user opens the Approvals dialog.
+  - id: TUI-NTF-001.I4
+    text: Every field inside a toast card passes SEC-DSP-001 sanitization before layout and truncates via display column width without wrap. Toast cards stay hidden while MENU, DIALOG, or active sandbox recreation overlays are open, and opening the Approvals dialog clears active blocked-host toast cards.
+  - id: TUI-NTF-001.I5
+    text: Toast cards never capture keyboard focus or block PTY input. A host-user left mouse click inside a visible toast card opens the Notifications and Approvals modal dialog directly and forwards zero bytes to either PTY.
+scenarios:
+  - id: TUI-NTF-001.S1
+    given: Focus mode is AGENT and initial startup sync is complete.
+    when: Two live policy.network blocked events arrive for api.example.com.
+    then: Perithek shows one bottom-right toast card with api.example.com blocked x2 above row H - 1, keeps focus mode on AGENT, and dismisses the card after 6 seconds.
+  - id: TUI-NTF-001.S2
+    given: Focus mode is AGENT or VM and a toast card is visible in the bottom-right corner.
+    when: The host-user clicks inside the toast card hitbox with the left mouse button.
+    then: Perithek opens the Notifications and Approvals modal dialog, sets focus mode to DIALOG, and forwards zero mouse bytes to the PTY.
+errors:
+  - id: TUI-NTF-001.E1
+    when: Terminal width W is less than 40 columns or height H is less than 8 rows.
+    response: Perithek suppresses toast card overlays while status bar counters stay visible.
+links:
+  - type: depends_on
+    target: SEC-DSP-001
+  - type: depends_on
+    target: SEC-AUT-001
+  - type: depends_on
+    target: SBX-EVT-001
+  - type: depends_on
+    target: TUI-BAR-001
+  - type: depends_on
+    target: TUI-NAV-001

@@ -6,6 +6,7 @@ rules:
   - TUI-NAV-001
   - TUI-NAV-002
   - TUI-BAR-001
+  - TUI-NTF-001
   - TUI-OSC-001
   - TRM-PTY-002
   - TRM-RND-001
@@ -17,6 +18,7 @@ errors:
   - TUI-NAV-001.E1
   - TUI-NAV-002.E1
   - TUI-BAR-001.E1
+  - TUI-NTF-001.E1
   - TUI-OSC-001.E1
   - TRM-PTY-002.E1
   - TRM-RND-001.E1

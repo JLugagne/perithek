@@ -2,12 +2,12 @@ id: TRM-RND-001
 domain: terminal
 title: Headless VT emulation and TUI viewport display
 status: validated
-rev: 3
-validated_hash: 75a59858
-glossary_hash: e5ac837d
+rev: 4
+validated_hash: d9c15d5e
+glossary_hash: b8079385
 statement: |
-  Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the active PTY viewport through libvaxis.
-  The viewport must support truecolor, mouse events, bracketed paste, synchronized output, and resize geometry that reserves one row for the status bar.
+  Perithek must feed each PTY byte stream into its dedicated libghostty-vt VT emulator and draw the agent PTY viewport, the centered floating VM window, and the startup splash screen through libvaxis.
+  The renderer must support truecolor, host mouse capture with PTY forwarding, bracketed paste, synchronized output, and resize geometry that reserves one row for the status bar.
 terms:
   - agent
   - agent PTY
@@ -15,19 +15,23 @@ terms:
   - active PTY
   - VT emulator
   - viewport
+  - floating VM window
+  - splash screen
 invariants:
   - id: TRM-RND-001.I1
-    text: For a host terminal of width W and height H (H >= 2), the viewport and PTY TIOCSWINSZ size are W by H - 1.
+    text: For a host terminal of width W and height H (H >= 2), the agent PTY viewport and TIOCSWINSZ size are W by H - 1. When W >= 24 and H >= 10, the VM console PTY renders inside a bordered centered floating VM window over the visible agent viewport with outer margins margin_x = max(2, W / 12) and margin_y = max(1, (H - 1) / 10), and receives inner TIOCSWINSZ size (W - 2 * margin_x - 2) by ((H - 1) - 2 * margin_y - 2). When W < 24 or H < 10, the VM console PTY falls back to full viewport W by H - 1.
   - id: TRM-RND-001.I2
-    text: Every host SIGWINCH event resizes the agent PTY, any open VM console PTY, and both VT emulators to W by H - 1.
+    text: Every host SIGWINCH event resizes the agent PTY and its VT emulator to W by H - 1, and resizes any open VM console PTY and its VT emulator to the computed floating VM window inner size.
   - id: TRM-RND-001.I3
     text: Cell attributes, 24-bit RGB truecolor values, cursor position, and cursor style transfer faithfully from libghostty-vt to libvaxis.
   - id: TRM-RND-001.I4
-    text: In AGENT or VM mode, bracketed paste forwards to the active PTY. In those modes, viewport mouse events (rows 0 to H - 2) forward when VT mouse mode is on. When VT mouse mode is off in those modes, mouse wheel and Shift+PageUp/Shift+PageDown scroll the active VT viewport and snap back on key input. Clicks on status bar row H - 1 never forward to the PTY.
+    text: Perithek enables host SGR mouse mode (1000 and 1006) so clicks on status bar row H - 1 (TUI-BAR-001.I5) and visible toast cards (TUI-NTF-001.I5) never forward to either PTY. In AGENT or VM mode, bracketed paste forwards to the active PTY. Viewport mouse events inside the active PTY interior forward when VT mouse mode is on, translated to inner coordinates inside the floating VM window. Clicks in the outer margin around the floating VM window never forward to the VM PTY. When VT mouse mode is off, mouse wheel and Shift+PageUp/Shift+PageDown scroll the active VT viewport and snap back on key input.
   - id: TRM-RND-001.I5
     text: Synchronized output mode (DEC mode 2026) prevents partial frame flicker during host TUI draws.
   - id: TRM-RND-001.I6
     text: Perithek writes terminal capability and state query replies from libghostty-vt (DSR, DA, OSC 10/11) back to the source PTY master fd. This prevents TUI agents from probe stalls.
+  - id: TRM-RND-001.I7
+    text: At startup before the agent PTY emits its first output byte, perithek renders a centered splash screen from the perithek logo (24-bit truecolor Unicode half-blocks with
 scenarios:
   - id: TRM-RND-001.S1
     given: The host terminal window has 120 columns and 40 rows.
@@ -37,6 +41,14 @@ scenarios:
     given: The agent emits 24-bit truecolor ANSI text inside a DEC 2026 synchronized output block.
     when: Libghostty-vt processes the stream and libvaxis draws the frame.
     then: The viewport displays the exact RGB colors in one coherent frame.
+  - id: TRM-RND-001.S3
+    given: The host terminal window has 120 columns and 40 rows with an active agent PTY.
+    when: The host-user toggles the VM console PTY via the guest shortcut.
+    then: Perithek renders the agent viewport in the background and overlays a centered bordered floating VM window (margin_x = 10, margin_y = 3, inner TIOCSWINSZ 98x31).
+  - id: TRM-RND-001.S4
+    given: Perithek starts a session and the agent PTY has not emitted any bytes yet.
+    when: The host TUI draws the initial frame and then receives the first agent PTY byte.
+    then: The initial frame displays the centered logo splash screen with sanitized status text, and the next frame after agent output displays the live agent viewport.
 errors:
   - id: TRM-RND-001.E1
     when: The host terminal height is less than 2 rows or width is less than 10 columns.
