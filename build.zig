@@ -417,8 +417,16 @@ pub fn build(b: *std.Build) void {
             .description = "Run cross-domain integration tests",
             .root_source = "tests/integration.zig",
             .imports = &(app_imports ++ [_]std.Build.Module.Import{
+                .{ .name = "vaxis", .module = vaxis_mod },
                 .{ .name = "testutil", .module = testutil_mod },
             }),
+            .fixture_inputs = &.{
+                "testdata/sbx/json/events.json",
+                "testdata/sbx/json/real_v054_policy_ls.json",
+                "testdata/sbx/json/real_v054_policy_log.json",
+                "testdata/sbx/json/real_v054_approval_ls.json",
+                "testdata/sbx/json/real_v054_secret_ls.json",
+            },
         },
     };
 
