@@ -35,6 +35,8 @@ pub const ParseError = error{
     InvalidVersion,
     UnsupportedFlag,
     UnexpectedArgument,
+    DuplicateFlag,
+    HelpRequested,
 };
 
 /// Parsed `perithek upgrade` options (`TRM-CLI-003.I1`).
@@ -219,14 +221,16 @@ pub const PureHttpFetcher = struct {
         var req = client.request(.GET, uri, .{
             .redirect_behavior = .unhandled,
             .keep_alive = false,
+            .headers = .{ .accept_encoding = .omit },
         }) catch return error.NetworkError;
         defer req.deinit();
         req.sendBodiless() catch return error.NetworkError;
         var redirect_buffer: [8192]u8 = undefined;
-        var response = req.receiveHead(&redirect_buffer) catch return error.NetworkError;
-        if (response.head.status.class() != .redirect) return error.BadHttpStatus;
+        const response = req.receiveHead(&redirect_buffer) catch return error.NetworkError;
+        if (!isFollowableRedirect(response.head.status)) return error.BadHttpStatus;
+        if (response.head.content_encoding != .identity) return error.InvalidResponse;
         const location = response.head.location orelse return error.InvalidResponse;
-        const tag = extractLatestTag(location) orelse return error.InvalidResponse;
+        const tag = try extractLatestTag(location);
         if (!validateTag(tag)) return error.InvalidTag;
         return allocator.dupe(u8, tag) catch return error.OutOfMemory;
     }
@@ -252,6 +256,7 @@ pub const PureHttpFetcher = struct {
             var req = client.request(.GET, uri, .{
                 .redirect_behavior = .unhandled,
                 .keep_alive = false,
+                .headers = .{ .accept_encoding = .omit },
             }) catch return error.NetworkError;
             defer req.deinit();
             req.sendBodiless() catch return error.NetworkError;
@@ -259,7 +264,7 @@ pub const PureHttpFetcher = struct {
             var response = req.receiveHead(&redirect_buffer) catch return error.NetworkError;
             const status = response.head.status;
 
-            if (status.class() == .redirect) {
+            if (isFollowableRedirect(status)) {
                 redirects += 1;
                 if (redirects > 5) return error.NetworkError;
                 const location = response.head.location orelse return error.InvalidResponse;
@@ -269,6 +274,7 @@ pub const PureHttpFetcher = struct {
                 continue;
             }
             if (status.class() != .success) return error.BadHttpStatus;
+            if (response.head.content_encoding != .identity) return error.InvalidResponse;
             if (response.head.content_length) |len| {
                 if (len > max_bytes) return error.DownloadTooLarge;
             }
@@ -281,7 +287,7 @@ pub const PureHttpFetcher = struct {
             while (true) {
                 const n = reader.readSliceShort(&chunk) catch return error.NetworkError;
                 if (n == 0) break;
-                if (result.items.len + n > max_bytes) return error.DownloadTooLarge;
+                if (n > max_bytes - result.items.len) return error.DownloadTooLarge;
                 result.appendSlice(allocator, chunk[0..n]) catch return error.OutOfMemory;
             }
             return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
@@ -289,12 +295,23 @@ pub const PureHttpFetcher = struct {
     }
 };
 
-fn extractLatestTag(location: []const u8) ?[]const u8 {
+fn isFollowableRedirect(status: std.http.Status) bool {
+    return switch (status) {
+        .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
+        else => false,
+    };
+}
+
+fn extractLatestTag(location: []const u8) Error![]const u8 {
+    if (std.mem.startsWith(u8, location, "http://")) return error.InsecureUrl;
+    if (!std.mem.startsWith(u8, location, "https://") and std.mem.indexOf(u8, location, "://") != null) {
+        return error.InsecureUrl;
+    }
     const rel_prefix = "/JLugagne/perithek/releases/tag/";
     const abs_prefix = "https://github.com/JLugagne/perithek/releases/tag/";
     if (std.mem.startsWith(u8, location, rel_prefix)) return location[rel_prefix.len..];
     if (std.mem.startsWith(u8, location, abs_prefix)) return location[abs_prefix.len..];
-    return null;
+    return error.InvalidResponse;
 }
 
 fn resolveRedirectUrl(
@@ -303,14 +320,26 @@ fn resolveRedirectUrl(
     location: []const u8,
 ) Error![]u8 {
     if (location.len == 0) return error.InvalidResponse;
+    if (std.mem.startsWith(u8, location, "//")) return error.InsecureUrl;
     var next: []u8 = undefined;
     if (std.mem.startsWith(u8, location, "https://")) {
         next = allocator.dupe(u8, location) catch return error.OutOfMemory;
+    } else if (std.mem.startsWith(u8, location, "http://") or
+        std.mem.indexOf(u8, location, "://") != null)
+    {
+        return error.InsecureUrl;
     } else if (location[0] == '/') {
         const scheme_end = std.mem.indexOf(u8, current, "://") orelse return error.InvalidResponse;
         const host_start = scheme_end + 3;
-        const path_start = std.mem.findScalarPos(u8, current, host_start, '/') orelse current.len;
-        const origin = current[0..path_start];
+        var origin_end = current.len;
+        for (current[host_start..], host_start..) |c, idx| {
+            if (c == '/' or c == '?' or c == '#') {
+                origin_end = idx;
+                break;
+            }
+        }
+        if (origin_end <= host_start) return error.InvalidResponse;
+        const origin = current[0..origin_end];
         next = std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, location }) catch return error.OutOfMemory;
     } else {
         return error.InvalidResponse;
@@ -330,10 +359,15 @@ pub fn parseUpgradeArgs(allocator: std.mem.Allocator, args: []const []const u8) 
     while (i < args.len) : (i += 1) {
         const tok = args[i];
         if (std.mem.eql(u8, tok, "--check")) {
+            if (options.check) return error.DuplicateFlag;
             options.check = true;
             continue;
         }
+        if (std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h")) {
+            return error.HelpRequested;
+        }
         if (std.mem.eql(u8, tok, "--version")) {
+            if (options.version != null) return error.DuplicateFlag;
             if (i + 1 >= args.len) return error.MissingVersionValue;
             const value = args[i + 1];
             if (value.len == 0 or value[0] == '-') return error.InvalidVersion;
@@ -438,13 +472,15 @@ pub fn findAssetChecksum(
     asset_name: []const u8,
 ) Error!?[32]u8 {
     _ = allocator;
+    if (asset_name.len == 0) return null;
     var found: ?[32]u8 = null;
     var lines = std.mem.splitScalar(u8, checksums, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len < 66) continue;
         const hash_text = line[0..64];
-        if (!std.mem.eql(u8, line[64..66], "  ")) continue;
+        const separator = line[64..66];
+        if (!std.mem.eql(u8, separator, "  ") and !std.mem.eql(u8, separator, " *")) continue;
         const name_text = line[66..];
         if (!std.mem.eql(u8, name_text, asset_name)) continue;
 
@@ -478,7 +514,7 @@ fn decompressGzipBounded(
     while (true) {
         const n = decompress.reader.readSliceShort(&chunk) catch return error.InvalidArchive;
         if (n == 0) break;
-        if (out.items.len + n > max_output_bytes) return error.ArchiveTooLarge;
+        if (n > max_output_bytes - out.items.len) return error.ArchiveTooLarge;
         out.appendSlice(allocator, chunk[0..n]) catch return error.OutOfMemory;
     }
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
@@ -531,6 +567,7 @@ pub fn extractBinaryFromTarGz(
             std.mem.eql(u8, file.name, "./perithek");
         if (!is_perithek) continue;
         if (result != null) return error.InvalidArchive;
+        if (file.size == 0) return error.InvalidArchive;
 
         const size = std.math.cast(usize, file.size) orelse return error.ArchiveTooLarge;
         if (size > limits.max_binary_bytes) return error.ArchiveTooLarge;
@@ -896,6 +933,126 @@ test "TRM-CLI-003.I1 parses --check and --version and rejects malformed usage" {
     try std.testing.expectError(error.UnexpectedArgument, parseUpgradeArgs(allocator, &.{"extra"}));
 }
 
+test "TRM-CLI-003.I1 rejects duplicate flags and only treats positional help as help" {
+    // @test(TRM-CLI-003.I1#e3949e54)
+    // @test(TRM-CLI-003.E2#bd6603d9)
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectError(error.DuplicateFlag, parseUpgradeArgs(allocator, &.{ "--check", "--check" }));
+    try std.testing.expectError(error.DuplicateFlag, parseUpgradeArgs(allocator, &.{ "--version", "v0.1.0", "--version", "v0.2.0" }));
+    try std.testing.expectError(error.DuplicateFlag, parseUpgradeArgs(allocator, &.{ "--version", "v0.1.0", "--version", "v0.1.0" }));
+
+    try std.testing.expectError(error.HelpRequested, parseUpgradeArgs(allocator, &.{"--help"}));
+    try std.testing.expectError(error.HelpRequested, parseUpgradeArgs(allocator, &.{"-h"}));
+    try std.testing.expectError(error.HelpRequested, parseUpgradeArgs(allocator, &.{ "--check", "--help" }));
+
+    // Help tokens in value position or after an invalid flag are errors, never help.
+    try std.testing.expectError(error.InvalidVersion, parseUpgradeArgs(allocator, &.{ "--version", "-h" }));
+    try std.testing.expectError(error.InvalidVersion, parseUpgradeArgs(allocator, &.{ "--version", "--help" }));
+    try std.testing.expectError(error.UnsupportedFlag, parseUpgradeArgs(allocator, &.{ "--bogus", "--help" }));
+}
+
+test "TRM-CLI-003.I2 extractLatestTag and resolveRedirectUrl enforce HTTPS redirects" {
+    // @test(TRM-CLI-003.I2#eb60e797)
+    // @test(TRM-CLI-003.E3#e5656a9d)
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqualStrings(
+        "v0.2.0",
+        try extractLatestTag("https://github.com/JLugagne/perithek/releases/tag/v0.2.0"),
+    );
+    try std.testing.expectEqualStrings(
+        "v0.2.0",
+        try extractLatestTag("/JLugagne/perithek/releases/tag/v0.2.0"),
+    );
+    try std.testing.expectError(
+        error.InsecureUrl,
+        extractLatestTag("http://github.com/JLugagne/perithek/releases/tag/v0.2.0"),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        extractLatestTag("https://evil.example/JLugagne/perithek/releases/tag/v0.2.0"),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        extractLatestTag("https://github.com/other/repo/releases/tag/v0.2.0"),
+    );
+    try std.testing.expectError(error.InvalidResponse, extractLatestTag(""));
+    try std.testing.expectError(error.InvalidResponse, extractLatestTag("//github.com/JLugagne/perithek/releases/tag/v0.2.0"));
+
+    const tag_url = try resolveRedirectUrl(
+        allocator,
+        latest_release_url,
+        "https://github.com/JLugagne/perithek/releases/tag/v0.2.0",
+    );
+    defer allocator.free(tag_url);
+    try std.testing.expectEqualStrings("https://github.com/JLugagne/perithek/releases/tag/v0.2.0", tag_url);
+
+    const relative_tag = try resolveRedirectUrl(
+        allocator,
+        latest_release_url,
+        "/JLugagne/perithek/releases/tag/v0.2.0",
+    );
+    defer allocator.free(relative_tag);
+    try std.testing.expectEqualStrings("https://github.com/JLugagne/perithek/releases/tag/v0.2.0", relative_tag);
+
+    const asset_redirect = try resolveRedirectUrl(
+        allocator,
+        "https://github.com/JLugagne/perithek/releases/download/v0.2.0/perithek-v0.2.0-x86_64-linux.tar.gz",
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/payload?sig=abc",
+    );
+    defer allocator.free(asset_redirect);
+    try std.testing.expectEqualStrings(
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/payload?sig=abc",
+        asset_redirect,
+    );
+
+    const relative_asset = try resolveRedirectUrl(
+        allocator,
+        "https://github.com/JLugagne/perithek/releases/download/v0.2.0/asset",
+        "/download/file",
+    );
+    defer allocator.free(relative_asset);
+    try std.testing.expectEqualStrings("https://github.com/download/file", relative_asset);
+
+    const query_current = try resolveRedirectUrl(
+        allocator,
+        "https://github.com?next=/JLugagne/perithek/releases/tag/v0.2.0",
+        "/download/file",
+    );
+    defer allocator.free(query_current);
+    try std.testing.expectEqualStrings("https://github.com/download/file", query_current);
+
+    const fragment_current = try resolveRedirectUrl(
+        allocator,
+        "https://github.com#frag",
+        "/JLugagne/perithek/releases/tag/v0.2.0",
+    );
+    defer allocator.free(fragment_current);
+    try std.testing.expectEqualStrings("https://github.com/JLugagne/perithek/releases/tag/v0.2.0", fragment_current);
+
+    try std.testing.expectError(
+        error.InsecureUrl,
+        resolveRedirectUrl(allocator, latest_release_url, "http://github.com/JLugagne/perithek/releases/tag/v0.2.0"),
+    );
+    try std.testing.expectError(
+        error.InsecureUrl,
+        resolveRedirectUrl(allocator, latest_release_url, "//evil.example/payload"),
+    );
+    try std.testing.expectError(
+        error.InsecureUrl,
+        resolveRedirectUrl(allocator, latest_release_url, "ftp://github.com/payload"),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        resolveRedirectUrl(allocator, latest_release_url, ""),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        resolveRedirectUrl(allocator, latest_release_url, "relative/path"),
+    );
+}
+
 test "TRM-CLI-003.I1 validates strict release tag syntax" {
     // @test(TRM-CLI-003.I1#e3949e54)
     const valid = [_][]const u8{
@@ -1039,6 +1196,34 @@ test "TRM-CLI-003.I4 parses SHA256SUMS entries and rejects uppercase or missing 
     const upper = try std.fmt.allocPrint(allocator, "{s}  {s}\n", .{ upper_buf[0..], asset });
     defer allocator.free(upper);
     try std.testing.expect((try findAssetChecksum(allocator, upper, asset)) == null);
+
+    // Binary-mode sha256sum separator (" *") is accepted.
+    const binary_mode = try std.fmt.allocPrint(allocator, "{s} *{s}\n", .{ hex[0..], asset });
+    defer allocator.free(binary_mode);
+    const binary_digest = (try findAssetChecksum(allocator, binary_mode, asset)).?;
+    try std.testing.expectEqualSlices(u8, &digest, &binary_digest);
+
+    // Exact filename matching: a .sig sibling must not satisfy the archive name.
+    const sig_only = try std.fmt.allocPrint(allocator, "{s}  {s}.sig\n", .{ hex[0..], asset });
+    defer allocator.free(sig_only);
+    try std.testing.expect((try findAssetChecksum(allocator, sig_only, asset)) == null);
+    const sig_asset = "perithek-v0.2.0-x86_64-linux.tar.gz.sig";
+    try std.testing.expect((try findAssetChecksum(allocator, sums, sig_asset)) == null);
+
+    // Conflicting duplicate entries for the same asset must be rejected.
+    var other_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("different-archive", &other_digest, .{});
+    const other_hex = std.fmt.bytesToHex(other_digest, .lower);
+    const conflicting = try std.fmt.allocPrint(
+        allocator,
+        "{s}  {s}\n{s}  {s}\n",
+        .{ hex[0..], asset, other_hex[0..], asset },
+    );
+    defer allocator.free(conflicting);
+    try std.testing.expect((try findAssetChecksum(allocator, conflicting, asset)) == null);
+
+    // Empty asset names never match.
+    try std.testing.expect((try findAssetChecksum(allocator, sums, "")) == null);
 }
 
 test "TRM-CLI-003.I6 extracts perithek from tar.gz and rejects traversal and oversized members" {
@@ -1104,6 +1289,38 @@ test "TRM-CLI-003.I6 extracts perithek from tar.gz and rejects traversal and ove
     try std.testing.expectError(error.MissingBinary, extractBinaryFromTarGz(allocator, missing_archive, .{}));
 
     try std.testing.expectError(error.InvalidArchive, extractBinaryFromTarGz(allocator, "not-gzip", .{}));
+
+    // Highly compressible zero-filled archive exceeds max_tar_bytes after decompression.
+    const bomb_content = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(bomb_content);
+    @memset(bomb_content, 0);
+    const bomb_members = [_]TarFixtureMember{
+        .{ .name = "perithek", .content = bomb_content },
+    };
+    const bomb_archive = try buildTarGz(allocator, &bomb_members);
+    defer allocator.free(bomb_archive);
+    try std.testing.expect(bomb_archive.len < 64 * 1024);
+    try std.testing.expectError(error.ArchiveTooLarge, extractBinaryFromTarGz(allocator, bomb_archive, .{
+        .max_tar_bytes = 4096,
+        .max_binary_bytes = 2 * 1024 * 1024,
+    }));
+
+    // Duplicate perithek members (including ./perithek) are rejected.
+    const duplicate_members = [_]TarFixtureMember{
+        .{ .name = "perithek", .content = "FIRST" },
+        .{ .name = "./perithek", .content = "SECOND" },
+    };
+    const duplicate_archive = try buildTarGz(allocator, &duplicate_members);
+    defer allocator.free(duplicate_archive);
+    try std.testing.expectError(error.InvalidArchive, extractBinaryFromTarGz(allocator, duplicate_archive, .{}));
+
+    // A zero-byte perithek binary is rejected.
+    const empty_members = [_]TarFixtureMember{
+        .{ .name = "perithek", .content = "" },
+    };
+    const empty_archive = try buildTarGz(allocator, &empty_members);
+    defer allocator.free(empty_archive);
+    try std.testing.expectError(error.InvalidArchive, extractBinaryFromTarGz(allocator, empty_archive, .{}));
 }
 
 test "TRM-CLI-003.I6 installs atomically with 0755 and cleans temp on failures" {

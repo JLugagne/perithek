@@ -122,11 +122,9 @@ pub const usage_text =
 /// @implements(TRM-IN-003#cbf71d0b)
 pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseError!Parsed {
     if (args.len > 0 and std.mem.eql(u8, args[0], "upgrade")) {
-        for (args[1..]) |tok| {
-            if (std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h")) return .{ .command = .help };
-        }
         const upgrade_options = upgrade.parseUpgradeArgs(allocator, args[1..]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.HelpRequested => return .{ .command = .help },
             else => return error.UpgradeUsage,
         };
         return .{ .command = .{ .upgrade = upgrade_options } };
@@ -5556,24 +5554,47 @@ test "TRM-IN-003 TRM-CLI-003 parses upgrade flags and rejects usage before any n
     try std.testing.expect(help.command == .help);
     try std.testing.expect(std.mem.indexOf(u8, help_text, "perithek upgrade [--check] [--version <tag>]") != null);
 
+    var help_short = try parse(allocator, &.{ "upgrade", "-h" });
+    defer help_short.deinit(allocator);
+    try std.testing.expect(help_short.command == .help);
+
+    var help_after_flag = try parse(allocator, &.{ "upgrade", "--check", "--help" });
+    defer help_after_flag.deinit(allocator);
+    try std.testing.expect(help_after_flag.command == .help);
+
     try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version", "-x" }));
     try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version" }));
     try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--bogus" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version", "-h" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version", "--help" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--bogus", "--help" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--version", "v0.1.0", "--version", "v0.2.0" }));
+    try std.testing.expectError(error.UpgradeUsage, parse(allocator, &.{ "upgrade", "--check", "--check" }));
 
     // Invalid CLI usage exits 2 with usage on stderr, zero stdout, and zero fetcher calls.
-    var fake = upgrade.FakeFetcher{};
-    var cap = try RunCapture.init();
-    defer cap.deinit();
-    const rc = cap.run(allocator, .{
-        .io = std.testing.io,
-        .upgrade_fetcher = fake.fetcher(),
-        .upgrade_exe_path = "/nonexistent/perithek",
-    }, &.{ "perithek", "upgrade", "--version", "1.2.3" });
-    try std.testing.expectEqual(@as(u8, 2), rc);
-    try std.testing.expectEqual(@as(usize, 0), cap.out.len);
-    try std.testing.expect(std.mem.indexOf(u8, cap.err, "perithek upgrade") != null);
-    try std.testing.expectEqual(@as(usize, 0), fake.resolve_calls);
-    try std.testing.expectEqual(@as(usize, 0), fake.download_calls);
+    const bad_argv = [_][]const []const u8{
+        &.{ "perithek", "upgrade", "--version", "1.2.3" },
+        &.{ "perithek", "upgrade", "--version", "-h" },
+        &.{ "perithek", "upgrade", "--version", "--help" },
+        &.{ "perithek", "upgrade", "--bogus", "--help" },
+        &.{ "perithek", "upgrade", "--version", "v0.1.0", "--version", "v0.2.0" },
+        &.{ "perithek", "upgrade", "--check", "--check" },
+    };
+    for (bad_argv) |argv| {
+        var fake = upgrade.FakeFetcher{};
+        var cap = try RunCapture.init();
+        defer cap.deinit();
+        const rc = cap.run(allocator, .{
+            .io = std.testing.io,
+            .upgrade_fetcher = fake.fetcher(),
+            .upgrade_exe_path = "/nonexistent/perithek",
+        }, argv);
+        try std.testing.expectEqual(@as(u8, 2), rc);
+        try std.testing.expectEqual(@as(usize, 0), cap.out.len);
+        try std.testing.expect(std.mem.indexOf(u8, cap.err, "perithek upgrade") != null);
+        try std.testing.expectEqual(@as(usize, 0), fake.resolve_calls);
+        try std.testing.expectEqual(@as(usize, 0), fake.download_calls);
+    }
 }
 
 test "TRM-IN-003 TRM-CLI-003 dispatches upgrade and --check without a TTY" {
