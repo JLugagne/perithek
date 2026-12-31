@@ -12,9 +12,9 @@ pub const min_rows: u16 = 2;
 /// Host terminal width at which the host action menu uses its wide 2-column grid.
 pub const wide_min_cols: u16 = 72;
 /// Row count for the wide (`W >= 72`) rounded menu panel.
-pub const wide_rows: u16 = 7;
+pub const wide_rows: u16 = 8;
 /// Row count for the narrow (`W < 72`) rounded menu panel.
-pub const narrow_rows: u16 = 9;
+pub const narrow_rows: u16 = 11;
 
 /// 24-bit truecolor RGB token (shared palette from tokens.zig).
 pub const Rgb = tokens.Rgb;
@@ -97,10 +97,11 @@ pub const Counts = struct {
     blocked_hosts: u32 = 0,
     secret_count: u32 = 0,
     mount_count: u32 = 0,
+    skills_count: u32 = 0,
 };
 
-/// Identifiers for dialog menu rows (`a`, `n`, `s`, `f`, `t`) plus close.
-pub const ItemId = enum { approvals, network, secrets, folders, theme, close };
+/// Identifiers for dialog menu rows (`a`, `n`, `s`, `f`, `e`, `k`, `t`) plus close.
+pub const ItemId = enum { approvals, network, secrets, folders, editor, skills, theme, close };
 
 /// Static descriptor for one menu row.
 pub const ItemSpec = struct {
@@ -116,9 +117,11 @@ pub const menu_items = [_]ItemSpec{
     .{ .id = .secrets, .key_char = 's', .label = "Secrets", .dialog_kind = .secrets },
     .{ .id = .folders, .key_char = 'f', .label = "Folders", .dialog_kind = .folders },
     .{ .id = .theme, .key_char = 't', .label = "Theme", .dialog_kind = .theme },
+    .{ .id = .editor, .key_char = 'e', .label = "Edit sbxenv.yaml", .dialog_kind = .editor },
+    .{ .id = .skills, .key_char = 'k', .label = "Skills Store", .dialog_kind = .skills },
 };
 
-/// Number of dialog menu rows (5).
+/// Number of dialog menu rows (7).
 pub const item_count = menu_items.len;
 /// Legacy wide-panel row count alias.
 pub const menu_total_rows: u16 = wide_rows;
@@ -161,6 +164,7 @@ const Badges = struct {
     network_fg: Rgb,
     secrets: ?[]const u8,
     folders: []const u8,
+    skills: ?[]const u8,
 };
 
 const RenderTarget = struct {
@@ -350,6 +354,15 @@ fn itemSegments(
             segs[n] = .{ .text = badges.folders, .fg = theme.text_secondary, .bg = theme.surface_elevated, .dim = true };
             n += 1;
         },
+        .editor => {},
+        .skills => {
+            if (badges.skills) |tag| {
+                segs[n] = .{ .text = spacing, .fg = theme.text_primary, .bg = theme.surface_elevated };
+                n += 1;
+                segs[n] = .{ .text = tag, .fg = theme.text_secondary, .bg = theme.surface_elevated, .dim = true };
+                n += 1;
+            }
+        },
         .theme => {},
         .close => {},
     }
@@ -392,6 +405,7 @@ fn buildBadges(
         .network_fg = theme.success,
         .secrets = null,
         .folders = "sbxenv.yaml",
+        .skills = null,
     };
     if (counts.open_approvals > 0) {
         badges.apr = std.fmt.allocPrint(arena_alloc, "\u{25B2} {d} apr", .{counts.open_approvals}) catch return error.OutOfMemory;
@@ -419,6 +433,9 @@ fn buildBadges(
     }
     if (counts.mount_count > 0) {
         badges.folders = std.fmt.allocPrint(arena_alloc, "{d} mounts", .{counts.mount_count}) catch return error.OutOfMemory;
+    }
+    if (counts.skills_count > 0) {
+        badges.skills = std.fmt.allocPrint(arena_alloc, "({d})", .{counts.skills_count}) catch return error.OutOfMemory;
     }
     return badges;
 }
@@ -514,14 +531,15 @@ fn buildFrame(
     if (wide) {
         const spacing: []const u8 = if (width < 80) " " else "  ";
         const gap: u16 = 2;
-        const left_count: usize = @max(@as(usize, 1), menu_items.len / 2);
+        const left_order = [_]usize{ 0, 2, 5, 4 };
+        const right_order = [_]usize{ 1, 3, 6 };
         var left_need: u16 = 0;
-        for (menu_items[0..left_count]) |spec| {
-            left_need = @max(left_need, itemWidth(spec, spacing, badges));
+        for (left_order) |idx| {
+            left_need = @max(left_need, itemWidth(menu_items[idx], spacing, badges));
         }
         var right_need: u16 = 0;
-        for (menu_items[left_count..]) |spec| {
-            right_need = @max(right_need, itemWidth(spec, spacing, badges));
+        for (right_order) |idx| {
+            right_need = @max(right_need, itemWidth(menu_items[idx], spacing, badges));
         }
         const avail = content_w -| gap;
         const min_right = @min(right_need, avail / 3);
@@ -532,27 +550,28 @@ fn buildFrame(
         const min_right_x = content_x + left_w + gap;
         const right_x = if (mid_x >= min_right_x and mid_x + right_w <= content_x + content_w) mid_x else min_right_x;
         if (left_w > 0) {
-            for (menu_items[0..left_count], 0..) |spec, idx| {
-                const row: u16 = 2 + @as(u16, @intCast(idx));
+            for (left_order, 0..) |idx, row_idx| {
+                const row: u16 = 2 + @as(u16, @intCast(row_idx));
                 if (row + 1 >= height) break;
-                try drawItem(t, spec, row, content_x, left_w, spacing, badges);
+                try drawItem(t, menu_items[idx], row, content_x, left_w, spacing, badges);
             }
         }
         if (right_w > 0 and right_x >= content_x and right_x < (width -| 1)) {
             const right_max = @min(right_w, (width - 1) - right_x);
             if (right_max > 0) {
-                for (menu_items[left_count..], 0..) |spec, idx| {
-                    const row: u16 = 2 + @as(u16, @intCast(idx));
+                for (right_order, 0..) |idx, row_idx| {
+                    const row: u16 = 2 + @as(u16, @intCast(row_idx));
                     if (row + 1 >= height) break;
-                    try drawItem(t, spec, row, right_x, right_max, spacing, badges);
+                    try drawItem(t, menu_items[idx], row, right_x, right_max, spacing, badges);
                 }
             }
         }
     } else if (content_w > 0) {
-        for (menu_items, 0..) |spec, index| {
-            const row: u16 = 2 + @as(u16, @intCast(index));
+        const narrow_order = [_]usize{ 0, 1, 2, 3, 5, 6, 4 };
+        for (narrow_order, 0..) |idx, row_idx| {
+            const row: u16 = 2 + @as(u16, @intCast(row_idx));
             if (row + 1 >= height) break;
-            try drawItem(t, spec, row, content_x, content_w, "  ", badges);
+            try drawItem(t, menu_items[idx], row, content_x, content_w, "  ", badges);
         }
     }
 
@@ -578,7 +597,7 @@ fn buildFrame(
 }
 
 /// `which-key.nvim`-style rounded bottom host action menu model and renderer.
-/// @implements(TUI-NAV-001.I2#91b9576c)
+/// @implements(TUI-NAV-001.I2#4309952b)
 /// @implements(TUI-NAV-001.I6#5959f64f)
 pub const MenuModel = struct {
     counts: Counts = .{},
@@ -859,18 +878,22 @@ fn rowHasColoredText(frame: *const Frame, row: u16, color: Rgb, needle: []const 
 }
 
 test "menu items labels, single-key mapping and tokens match spec" {
-    // @test(TUI-NAV-001.I2#91b9576c)
-    try expectEqual(@as(usize, 5), menu_items.len);
+    // @test(TUI-NAV-001.I2#4309952b)
+    try expectEqual(@as(usize, 7), menu_items.len);
     try expectEqualStrings("Approvals & Notifs", menu_items[0].label);
     try expectEqualStrings("Network Policy", menu_items[1].label);
     try expectEqualStrings("Secrets", menu_items[2].label);
     try expectEqualStrings("Folders", menu_items[3].label);
     try expectEqualStrings("Theme", menu_items[4].label);
+    try expectEqualStrings("Edit sbxenv.yaml", menu_items[5].label);
+    try expectEqualStrings("Skills Store", menu_items[6].label);
 
     try expectEqual(focus.DialogKind.approvals, dialogKindForChar('a').?);
     try expectEqual(focus.DialogKind.network, dialogKindForChar('n').?);
     try expectEqual(focus.DialogKind.secrets, dialogKindForChar('s').?);
     try expectEqual(focus.DialogKind.folders, dialogKindForChar('f').?);
+    try expectEqual(focus.DialogKind.editor, dialogKindForChar('e').?);
+    try expectEqual(focus.DialogKind.skills, dialogKindForChar('k').?);
     try expectEqual(focus.DialogKind.theme, dialogKindForChar('t').?);
     try expect(dialogKindForChar('c') == null);
 
@@ -886,7 +909,7 @@ test "menu items labels, single-key mapping and tokens match spec" {
 test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badges and zero green" {
     // @test(TUI-NAV-001.I6#5959f64f)
     // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I2#91b9576c)
+    // @test(TUI-NAV-001.I2#4309952b)
     const allocator = std.testing.allocator;
     var model = MenuModel.init(allocator);
     defer model.deinit();
@@ -927,26 +950,27 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     }
     try expect(found_title);
 
-    // Row 2: left approvals badges and right secrets scoped tag.
+    // Row 2: left approvals badges and right network badge.
     try expect(frameTextContains(&frame, 2, "a  \u{2192}  Approvals & Notifs"));
     try expect(frameTextContains(&frame, 2, "\u{25B2} 2 apr"));
     try expect(frameTextContains(&frame, 2, "\u{2715} 3 unread"));
-    try expect(frameTextContains(&frame, 2, "s  \u{2192}  Secrets"));
-    try expect(frameTextContains(&frame, 2, "4 scoped"));
+    try expect(frameTextContains(&frame, 2, "n  \u{2192}  Network Policy"));
+    try expect(frameTextContains(&frame, 2, "\u{2715} 22 blocked"));
     try expect(rowHasColoredText(&frame, 2, warning_color, "\u{25B2}"));
     try expect(rowHasColoredText(&frame, 2, danger_color, "\u{2715}"));
     try expect(rowHasColor(&frame, 2, text_secondary));
 
-    // Row 3: left network and right folders.
-    try expect(frameTextContains(&frame, 3, "n  \u{2192}  Network Policy"));
-    try expect(frameTextContains(&frame, 3, "\u{2715} 22 blocked"));
+    // Row 3: left secrets scoped tag and right folders mounts.
+    try expect(frameTextContains(&frame, 3, "s  \u{2192}  Secrets"));
+    try expect(frameTextContains(&frame, 3, "4 scoped"));
     try expect(frameTextContains(&frame, 3, "f  \u{2192}  Folders"));
     try expect(frameTextContains(&frame, 3, "3 mounts"));
     try expect(!frameTextContains(&frame, 3, "sbxenv.yaml"));
-    try expect(rowHasColoredText(&frame, 3, danger_color, "\u{2715}"));
 
-    // Row 4: the Theme picker row is present with its 't' shortcut.
-    try expect(frameTextContains(&frame, 4, "t  \u{2192}  Theme"));
+    // Rows 4-5: editor, skills and theme rows present with their shortcuts.
+    try expect(frameTextContains(&frame, 4, "e  \u{2192}  Edit sbxenv.yaml"));
+    try expect(frameTextContains(&frame, 4, "k  \u{2192}  Skills Store"));
+    try expect(frameTextContains(&frame, 5, "t  \u{2192}  Theme"));
 
     // Right border remains intact beside both columns.
     try expectEqualStrings("\u{2502}", frame.at(99, 2).?.grapheme);
@@ -958,15 +982,15 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     defer zero_frame.deinit(allocator);
     try expect(frameTextContains(&zero_frame, 2, "\u{2713} 0 apr"));
     try expect(frameTextContains(&zero_frame, 2, "\u{2713} 0 unread"));
-    try expect(frameTextContains(&zero_frame, 3, "\u{2713} ok"));
-    try expect(!frameTextContains(&zero_frame, 2, "0 scoped"));
+    try expect(frameTextContains(&zero_frame, 2, "\u{2713} ok"));
+    try expect(!frameTextContains(&zero_frame, 3, "0 scoped"));
     try expect(!frameTextContains(&zero_frame, 3, "0 mounts"));
     try expect(!frameTextContains(&zero_frame, 3, "[mounts:0]"));
     try expect(!frameContainsBytes(&zero_frame, "[count:0]"));
     try expect(!frameContainsBytes(&zero_frame, "[apr:"));
     try expect(frameTextContains(&zero_frame, 3, "sbxenv.yaml"));
     try expect(rowHasColoredText(&zero_frame, 2, success_color, "\u{2713}"));
-    try expect(rowHasColoredText(&zero_frame, 3, success_color, "\u{2713} ok"));
+    try expect(rowHasColoredText(&zero_frame, 2, success_color, "\u{2713} ok"));
 
     // Live updates including multi-digit/wrap-around counts.
     model.setCounts(.{
@@ -980,8 +1004,8 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     defer live.deinit(allocator);
     try expect(frameTextContains(&live, 2, "\u{25B2} 137 apr"));
     try expect(frameTextContains(&live, 2, "\u{2715} 42 unread"));
-    try expect(frameTextContains(&live, 2, "17 scoped"));
-    try expect(frameTextContains(&live, 3, "\u{2715} 999 blocked"));
+    try expect(frameTextContains(&live, 3, "17 scoped"));
+    try expect(frameTextContains(&live, 2, "\u{2715} 999 blocked"));
     try expect(frameTextContains(&live, 3, "12 mounts"));
     try expectEqualStrings("\u{2502}", live.at(99, 2).?.grapheme);
     try expectEqualStrings("\u{2502}", live.at(99, 3).?.grapheme);
@@ -995,13 +1019,13 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     model.setCounts(.{});
     var col80 = try model.render(allocator, 78);
     defer col80.deinit(allocator);
-    try expect(frameTextContains(&col80, 2, "\u{2713} 0 unread  s  \u{2192}  Secrets"));
+    try expect(frameTextContains(&col80, 2, "\u{2713} 0 unread  n  \u{2192}  Network Policy"));
     try expectEqualStrings("\u{2502}", col80.at(77, 2).?.grapheme);
 
     model.setCounts(.{ .open_approvals = 999999999, .unread_count = 999999999, .blocked_hosts = 999999 });
     var col72 = try model.render(allocator, 72);
     defer col72.deinit(allocator);
-    try expect(frameTextContains(&col72, 2, "s  \u{2192}  Secrets"));
+    try expect(frameTextContains(&col72, 3, "s  \u{2192}  Secrets"));
     try expectEqualStrings("\u{2502}", col72.at(71, 2).?.grapheme);
     try expectEqualStrings("\u{2502}", col72.at(71, 3).?.grapheme);
 }
@@ -1029,13 +1053,15 @@ test "TUI-NAV-001.I6 narrow menu collapses to one column with intact rounded bor
         try expectEqualStrings("\u{2502}", frame.at(59, row).?.grapheme);
     }
 
-    // Five items stack in one column: rows 2..6.
+    // Seven items stack in one column: rows 2..8.
     try expect(frameTextContains(&frame, 2, "a  \u{2192}  Approvals & Notifs"));
     try expect(!frameTextContains(&frame, 2, "Secrets"));
     try expect(frameTextContains(&frame, 3, "n  \u{2192}  Network Policy"));
     try expect(frameTextContains(&frame, 4, "s  \u{2192}  Secrets"));
     try expect(frameTextContains(&frame, 5, "f  \u{2192}  Folders"));
-    try expect(frameTextContains(&frame, 6, "t  \u{2192}  Theme"));
+    try expect(frameTextContains(&frame, 6, "e  \u{2192}  Edit sbxenv.yaml"));
+    try expect(frameTextContains(&frame, 7, "k  \u{2192}  Skills Store"));
+    try expect(frameTextContains(&frame, 8, "t  \u{2192}  Theme"));
     try expect(frameTextContains(&frame, 2, "\u{25B2} 1 apr"));
     try expect(frameTextContains(&frame, 2, "\u{2715} 2 unread"));
     try expect(frameTextContains(&frame, 3, "\u{2715} 3 blocked"));
@@ -1144,7 +1170,7 @@ test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into lib
     const layout = computeChromeLayout(100, 30, .menu, null);
     const dock = layout.menu_dock.?;
     try expectEqual(@as(u16, 1), dock.x);
-    try expectEqual(@as(u16, 22), dock.y);
+    try expectEqual(@as(u16, 21), dock.y);
     try expectEqual(@as(u16, 98), dock.width);
     try expectEqual(wide_rows, dock.height);
     try expectEqual(@as(u16, 29), dock.bottom());
@@ -1182,10 +1208,10 @@ test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into lib
     const narrow_layout = computeChromeLayout(60, 20, .menu, null);
     const narrow_dock = narrow_layout.menu_dock.?;
     try expectEqual(@as(u16, 1), narrow_dock.x);
-    try expectEqual(@as(u16, 10), narrow_dock.y);
+    try expectEqual(@as(u16, 8), narrow_dock.y);
     try expectEqual(@as(u16, 58), narrow_dock.width);
     try expectEqual(narrow_rows, narrow_dock.height);
-    try expectEqualStrings("\u{256D}", narrow_screen.readCell(1, 10).?.char.grapheme);
+    try expectEqualStrings("\u{256D}", narrow_screen.readCell(1, 8).?.char.grapheme);
     try expectEqualStrings("\u{256F}", narrow_screen.readCell(58, 18).?.char.grapheme);
 
     // When mode is AGENT, menu is not drawn.
@@ -1332,14 +1358,14 @@ test "menu chrome exact geometry literals and badge color tokens" {
     try expect(!l1.paused);
     try expectEqual(Rect{ .x = 0, .y = 0, .width = 100, .height = 29 }, l1.viewport);
     try expectEqual(Rect{ .x = 0, .y = 29, .width = 100, .height = 1 }, l1.status_bar);
-    try expectEqual(Rect{ .x = 1, .y = 22, .width = 98, .height = wide_rows }, l1.menu_dock.?);
+    try expectEqual(Rect{ .x = 1, .y = 21, .width = 98, .height = wide_rows }, l1.menu_dock.?);
     try expect(l1.dialog_box == null);
     try expectEqual(dialog_border_color, l1.dialog_border);
 
     const l_narrow = computeChromeLayout(60, 20, .menu, null);
-    try expectEqual(Rect{ .x = 1, .y = 10, .width = 58, .height = narrow_rows }, l_narrow.menu_dock.?);
+    try expectEqual(Rect{ .x = 1, .y = 8, .width = 58, .height = narrow_rows }, l_narrow.menu_dock.?);
     const l_fallback = computeChromeLayout(23, 20, .menu, null);
-    try expectEqual(Rect{ .x = 0, .y = 10, .width = 23, .height = narrow_rows }, l_fallback.menu_dock.?);
+    try expectEqual(Rect{ .x = 0, .y = 8, .width = 23, .height = narrow_rows }, l_fallback.menu_dock.?);
     const l_short = computeChromeLayout(16, 5, .menu, null);
     try expectEqual(Rect{ .x = 0, .y = 0, .width = 16, .height = 4 }, l_short.menu_dock.?);
 
@@ -1380,6 +1406,6 @@ test "menu chrome exact geometry literals and badge color tokens" {
     try expect(f.at(3, 0).?.bold);
     try expect(rowHasColor(&f, 2, warning_color));
     try expect(rowHasColor(&f, 2, danger_color));
-    try expect(rowHasColor(&f, 3, danger_color));
+    try expect(rowHasColor(&f, 3, text_secondary));
     try expect(rowHasColor(&f, 2, text_secondary));
 }

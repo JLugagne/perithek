@@ -1641,7 +1641,8 @@ pub const SessionFoldersOptions = struct {
 };
 
 /// Session-scoped controller wiring the Folders dialog into `tui.session`.
-/// @implements(FLD-IN-001#d711577c)
+/// Shares the host recreation flow with the WYSIWYG editor modal.
+/// @implements(FLD-IN-001#682a61d9)
 pub const SessionFoldersDialog = struct {
     io: std.Io,
     local_path_buf: [512]u8 = @splat(0),

@@ -14,6 +14,158 @@ const osc2 = @import("osc2.zig");
 const theme_dialog = @import("theme_dialog.zig");
 const tokens = @import("tokens.zig");
 
+const VmSpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+
+    fn acquire(self: *VmSpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn release(self: *VmSpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+/// Periodic non-blocking VM telemetry polling interval (`TUI-BAR-001.I6`).
+pub const vm_stats_poll_interval_ms: u64 = 4000;
+
+/// Non-blocking periodic VM stats poller running each backend query on a
+/// short-lived worker thread so the live TUI loop never stalls (`TUI-BAR-001.I6`).
+pub const VmStatsPoller = struct {
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_buf: [128]u8 = @splat(0),
+    sandbox_len: usize = 0,
+    interval_ms: u64 = vm_stats_poll_interval_ms,
+    lock: VmSpinLock = .{},
+    stats: ?status_bar.VmStats = null,
+    prev_sample: ?sandbox.backend.VmProcSample = null,
+    result_sample: ?sandbox.backend.VmProcSample = null,
+    result_ok: bool = false,
+    thread: ?std.Thread = null,
+    in_flight: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    discard: std.atomic.Value(bool) = .init(false),
+    last_start_ms: u64 = 0,
+    has_started: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, backend: sandbox.backend.SbxBackend, sandbox_name: []const u8) VmStatsPoller {
+        var poller = VmStatsPoller{ .allocator = allocator, .backend = backend };
+        const n = @min(sandbox_name.len, poller.sandbox_buf.len);
+        @memcpy(poller.sandbox_buf[0..n], sandbox_name[0..n]);
+        poller.sandbox_len = n;
+        return poller;
+    }
+
+    pub fn sandboxName(self: *const VmStatsPoller) []const u8 {
+        return self.sandbox_buf[0..self.sandbox_len];
+    }
+
+    fn worker(self: *VmStatsPoller) void {
+        const sample_opt: ?sandbox.backend.VmProcSample = blk: {
+            const name = self.sandboxName();
+            switch (self.backend.fetchVmStats(self.allocator, name)) {
+                .ok => |sample| break :blk sample,
+                .err => |be_val| {
+                    var be = be_val;
+                    be.deinit(self.allocator);
+                    break :blk null;
+                },
+            }
+        };
+        self.lock.acquire();
+        defer self.lock.release();
+        self.result_sample = sample_opt;
+        self.result_ok = sample_opt != null;
+        self.done.store(true, .release);
+    }
+
+    fn integrateIfDone(self: *VmStatsPoller) void {
+        if (self.thread == null) return;
+        if (!self.done.load(.acquire)) return;
+        const thread = self.thread.?;
+        self.thread = null;
+        thread.join();
+        self.in_flight.store(false, .release);
+        self.lock.acquire();
+        const ok = self.result_ok;
+        const sample_opt = self.result_sample;
+        self.result_sample = null;
+        self.result_ok = false;
+        self.lock.release();
+        if (self.discard.swap(false, .acq_rel)) return;
+        if (!ok) return;
+        const sample = sample_opt orelse return;
+        self.lock.acquire();
+        const prev = self.prev_sample;
+        self.prev_sample = sample;
+        self.lock.release();
+        const metrics = if (prev) |p|
+            sandbox.backend.computeVmMetrics(p, sample)
+        else
+            sandbox.backend.computeVmMetrics(sample, sample);
+        const vm = status_bar.VmStats{
+            .cpu_percent = metrics.cpu_percent,
+            .mem_used_bytes = metrics.mem_used_bytes,
+            .mem_total_bytes = metrics.mem_total_bytes,
+        };
+        self.lock.acquire();
+        self.stats = vm;
+        self.lock.release();
+    }
+
+    fn startIfDue(self: *VmStatsPoller, now_ms: u64) void {
+        if (self.thread != null) return;
+        if (self.has_started and now_ms -| self.last_start_ms < self.interval_ms) return;
+        if (self.in_flight.load(.acquire)) return;
+        self.last_start_ms = now_ms;
+        self.has_started = true;
+        self.discard.store(false, .release);
+        self.done.store(false, .release);
+        self.result_sample = null;
+        self.result_ok = false;
+        self.in_flight.store(true, .release);
+        self.thread = std.Thread.spawn(.{}, worker, .{self}) catch {
+            self.in_flight.store(false, .release);
+            return;
+        };
+    }
+
+    fn clearVisible(self: *VmStatsPoller) void {
+        self.lock.acquire();
+        self.stats = null;
+        self.lock.release();
+        self.discard.store(true, .release);
+    }
+
+    /// Advances the poller without blocking; returns the current VM telemetry
+    /// or null when offline/recreating (`TUI-BAR-001.I6`).
+    pub fn update(self: *VmStatsPoller, now_ms: u64, offline: bool, recreating: bool) ?status_bar.VmStats {
+        if (offline or recreating) {
+            self.clearVisible();
+            return null;
+        }
+        self.integrateIfDone();
+        self.startIfDue(now_ms);
+        self.lock.acquire();
+        const current = self.stats;
+        self.lock.release();
+        return current;
+    }
+
+    /// Joins any in-flight worker thread at session teardown.
+    pub fn deinit(self: *VmStatsPoller) void {
+        if (self.thread) |thread| {
+            self.discard.store(true, .release);
+            thread.join();
+            self.thread = null;
+        }
+        self.in_flight.store(false, .release);
+    }
+};
+
 /// Maximum number of sanitized agent lines printed after a non-zero exit.
 pub const max_exit_lines: usize = 20;
 /// Maximum total sanitized bytes captured for the exit diagnostic.
@@ -1161,6 +1313,8 @@ fn runSessionLoop(
         if (provider.vtable.shutdown) |shutdown_fn| shutdown_fn(provider.ctx);
     };
 
+    var stats_poller = VmStatsPoller.init(allocator, request.backend, request.plan.resolved_name.slice());
+    defer stats_poller.deinit();
     var last_approval_epoch: u64 = 0;
     var last_network_log_generation: u64 = 0;
     var last_offline: ?bool = null;
@@ -1319,6 +1473,7 @@ fn runSessionLoop(
         const mode = router.currentFocus();
         bar_state.focus = mode;
         bar_state.offline = sum.offline;
+        bar_state.vm_stats = stats_poller.update(now_ms, sum.offline, routerIsRecreating(&router));
         dialog_host.applyLiveCounters(sum);
         router.menu_model.setContext(.{
             .sandbox_name = request.plan.resolved_name.slice(),
@@ -2954,4 +3109,44 @@ test "TUI-THM-001.I5 S2 S3 Alt+H t live-previews, Enter persists, Esc reverts wi
     const unchanged = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
     defer allocator.free(unchanged);
     try std.testing.expectEqualStrings(saved, unchanged);
+}
+
+test "TUI-BAR-001.I6 non-blocking VM stats poller updates, clears offline/recreating, and joins cleanly" {
+    // @test(TUI-BAR-001.I6#77931dc0)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    var poller = VmStatsPoller.init(allocator, fake.asBackend(), "claude-demo");
+    defer poller.deinit();
+    poller.interval_ms = 0;
+    try expectEqualStrings("claude-demo", poller.sandboxName());
+    try expect(poller.update(1000, false, false) == null);
+    try expect(poller.thread != null);
+    var waited: usize = 0;
+    while (waited < 1000) : (waited += 2) {
+        if (poller.done.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try expect(poller.done.load(.acquire));
+    const sample = poller.update(1000, false, false);
+    try expect(sample != null);
+    try expectEqual(@as(u64, 500 * 1024), sample.?.mem_used_bytes);
+    try expectEqual(@as(u64, 1000 * 1024), sample.?.mem_total_bytes);
+    try expectEqual(@as(usize, 1), fake.vm_stats_calls);
+    try expectEqualStrings("claude-demo", fake.lastSandbox());
+
+    // Offline clears stats and cancels in-flight results.
+    try expect(poller.update(2000, true, false) == null);
+    try expect(poller.update(2000, false, true) == null);
+    try expect(poller.update(2000, false, false) == null);
+    var recovered: ?status_bar.VmStats = null;
+    var attempts: usize = 0;
+    while (attempts < 100 and recovered == null) : (attempts += 1) {
+        waited = 0;
+        while (waited < 1000) : (waited += 2) {
+            if (poller.done.load(.acquire)) break;
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+        recovered = poller.update(2001, false, false);
+    }
+    try expect(recovered != null);
 }

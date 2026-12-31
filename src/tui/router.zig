@@ -692,7 +692,7 @@ pub const Router = struct {
     }
 
     /// Unified `TUI-IN-001` host-terminal-input event entry point.
-    /// @implements(TUI-IN-001#b238bff5)
+    /// @implements(TUI-IN-001#16c951b8)
     pub fn handleEvent(self: *Router, event: Event) Error!Outcome {
         return switch (event) {
             .key => |k| self.handleKey(k),
@@ -920,7 +920,7 @@ pub const Router = struct {
     /// Raw host terminal byte stream adapter using `vaxis.Parser` (Alt chords, Kitty CSI u, SGR mouse, bracketed paste).
     /// Streams input incrementally with bounded `pending` storage: never drops a leading ESC/OSC/paste
     /// prefix to re-parse its tail, and drains oversized sequences to their real terminators in O(1) state.
-    /// @implements(TUI-IN-001#b238bff5)
+    /// @implements(TUI-IN-001#16c951b8)
     pub fn feedHostBytes(self: *Router, bytes: []const u8) Error!FeedSummary {
         var summary = FeedSummary{};
         var in_pos: usize = 0;
@@ -2272,7 +2272,7 @@ test "TUI-NAV-002.E1 EPIPE/EIO write failures stop writes to fd and delegate to 
 }
 
 test "TUI-IN-001 unit ingress handleEvent and feedHostBytes sequences" {
-    // @test(TUI-IN-001#b238bff5)
+    // @test(TUI-IN-001#16c951b8)
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
     var r = try makeRouter(&ft, &fo);
@@ -2693,7 +2693,7 @@ test "TUI-NAV-002.S2 S3 integration: paste routing with both PTYs alive in Manag
 }
 
 test "TUI-IN-001 integration: host-terminal-input end-to-end mouse, paste, scrollback, authorization" {
-    // @integration(TUI-IN-001#b238bff5)
+    // @integration(TUI-IN-001#16c951b8)
     const allocator = std.testing.allocator;
     var spawner = FakeManagerSpawner{};
     var mgr: Manager = undefined;
@@ -2758,7 +2758,7 @@ test "TUI-IN-001 integration: host-terminal-input end-to-end mouse, paste, scrol
 }
 
 test "TUI-IN-001 integration: real /bin/cat PTY passthrough end-to-end" {
-    // @integration(TUI-IN-001#b238bff5)
+    // @integration(TUI-IN-001#16c951b8)
     const allocator = std.testing.allocator;
     const CatSpawner = struct {
         fn spawn(_: ?*anyopaque, alloc: std.mem.Allocator, req: terminal.manager.SpawnRequest) terminal.manager.Error!*terminal.pty.PtyHandle {
@@ -4111,7 +4111,7 @@ test "TUI-NAV-002 64KiB refill boundary never splits ESC paste, Alt+H, or Alt+Le
     // @test(TUI-NAV-002.S2#bce8b03b)
     // @test(TUI-NAV-002.S3#91daac4e)
     // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I2#91b9576c)
+    // @test(TUI-NAV-001.I2#4309952b)
     const allocator = std.testing.allocator;
 
     // 1) 65535 bytes + "\x1b[200~SECRET_TOKEN\x1b[201~" in MENU (single feedHostBytes call):
@@ -4471,7 +4471,7 @@ test "TUI-NAV-002 double-ESC nested paste start followed by ok parses cleanly an
         defer r.deinit();
         _ = try r.handleKey(altChar('h'));
 
-        _ = try r.feedHostBytes(adversarial ++ "ok");
+        _ = try r.feedHostBytes(adversarial ++ "ox");
         try expect(r.parser.paste == null);
         try expectEqual(focus.Focus.menu, r.currentFocus());
         try expectEqual(@as(usize, 0), fo.paste_calls);

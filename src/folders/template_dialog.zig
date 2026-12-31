@@ -7,9 +7,11 @@ const tui = @import("tui");
 const vaxis = @import("vaxis");
 const templates = @import("templates.zig");
 const store_mod = @import("store.zig");
+const editor_dialog = @import("editor_dialog.zig");
+const editor_model = @import("editor_model.zig");
 
 /// Outcome of the startup template dialog state machine.
-pub const Outcome = enum { active, selected, cancelled };
+pub const Outcome = enum { active, selected, cancelled, edit_template };
 
 /// Error set for dialog state transitions and rendering.
 pub const Error = error{OutOfMemory};
@@ -57,8 +59,8 @@ fn materializeErrorText(err: templates.MaterializeError) []const u8 {
 }
 
 /// Pure startup template selection state machine plus `vaxis` renderer.
-/// @implements(FLD-TPL-001#a3066c1d)
-/// @implements(FLD-TPL-001.I3#cb69dfaa)
+/// @implements(FLD-TPL-001#36e0f73f)
+/// @implements(FLD-TPL-001.I3#a7990dc2)
 /// @implements(FLD-TPL-001.S4#04ab428f)
 pub const Dialog = struct {
     allocator: std.mem.Allocator,
@@ -344,6 +346,10 @@ pub const Dialog = struct {
                 'j' => try self.moveSelection(1),
                 'k' => try self.moveSelection(-1),
                 'a' => try self.cycleOrEditAgent(),
+                'e' => {
+                    self.clearError();
+                    self.outcome = .edit_template;
+                },
                 else => {},
             },
         }
@@ -908,11 +914,56 @@ fn pickerPick(
         writeStderr(request.streams.stderr_fd, "perithek: failed to run template dialog\n");
         return error.Failed;
     };
-    return switch (outcome) {
-        .selected => .selected,
-        .cancelled => .cancelled,
-        .active => .cancelled,
-    };
+    switch (outcome) {
+        .selected => return .selected,
+        .cancelled, .active => return .cancelled,
+        .edit_template => {
+            const candidate = dialog.selectedCandidate() orelse return .cancelled;
+            const agent = dialog.resolvedAgent();
+            if (agent.len == 0 or !terminal.cli.validateAgentName(agent)) {
+                writeStderr(request.streams.stderr_fd, "perithek: agent name is required before editing\n");
+                return error.Failed;
+            }
+            const model = editor_model.EditorModel.initFromCandidate(
+                allocator,
+                request.io,
+                .{
+                    .local_path = request.local_path,
+                    .templates_dir = request.templates_dir,
+                },
+                candidate,
+                dialog.mode,
+                agent,
+                request.cli_name,
+                request.workdir_basename,
+            ) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                writeStderr(request.streams.stderr_fd, "perithek: unable to initialize editor from template\n");
+                return error.Failed;
+            };
+            const result = editor_dialog.runEditorModel(allocator, .{
+                .io = request.io,
+                .streams = request.streams,
+                .local_path = request.local_path,
+                .templates_dir = request.templates_dir,
+                .home = request.home,
+                .agents = request.agents,
+                .cli_agent = request.cli_agent,
+                .cli_name = request.cli_name,
+                .workdir_basename = request.workdir_basename,
+                .env_map = request.env_map,
+            }, model);
+            if (result == .run) return .selected;
+            if (result == .exit_zero) {
+                if (std.Io.Dir.cwd().access(request.io, request.local_path, .{})) |_| {
+                    return .selected;
+                } else |_| {
+                    return .cancelled;
+                }
+            }
+            return .cancelled;
+        },
+    }
 }
 
 fn writeStderr(fd: c_int, text: []const u8) void {
@@ -973,7 +1024,7 @@ fn expectDisplaySafe(text: []const u8) !void {
 }
 
 test "FLD-TPL-001.I3 I4 dialog navigation resets mode and Tab only toggles template-dir candidates" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(FLD-TPL-001.I3#a7990dc2)
     // @test(FLD-TPL-001.I4#523e4304)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1043,7 +1094,7 @@ test "FLD-TPL-001.I3 I4 dialog navigation resets mode and Tab only toggles templ
 }
 
 test "FLD-TPL-001.I3 dialog cycles presets and edits any open-ended agent name inline" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(FLD-TPL-001.I3#a7990dc2)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1098,7 +1149,7 @@ test "FLD-TPL-001.I3 dialog cycles presets and edits any open-ended agent name i
 }
 
 test "FLD-TPL-001.I3 CLI agent or source-declared agent disables agent editing" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(FLD-TPL-001.I3#a7990dc2)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1143,8 +1194,8 @@ test "FLD-TPL-001.I3 CLI agent or source-declared agent disables agent editing" 
 }
 
 test "FLD-TPL-001.S1 dialog Enter writes override-mode local sbxenv.yaml with header" {
-    // @test(FLD-TPL-001.S1#1981002f)
-    // @test(FLD-TPL-001.I5#dc34fc4a)
+    // @test(FLD-TPL-001.S1#b44c0a23)
+    // @test(FLD-TPL-001.I5#3fe56d76)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1178,7 +1229,7 @@ test "FLD-TPL-001.S1 dialog Enter writes override-mode local sbxenv.yaml with he
 
 test "FLD-TPL-001.S2 dialog Enter copies home sbxenv with edited agent and preserves sections" {
     // @test(FLD-TPL-001.S2#72fbac2c)
-    // @test(FLD-TPL-001.I7#66e51574)
+    // @test(FLD-TPL-001.I7#797b6dd9)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1289,7 +1340,7 @@ test "FLD-TPL-001.E1 dialog copy error and invalid agent show sanitized inline e
 
 test "FLD-TPL-001.E2 I3 S3 vaxis dialog renders two panes, badges, sanitized wide preview and absent-dir hint" {
     // @test(FLD-TPL-001.E2#319b78e3)
-    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(FLD-TPL-001.I3#a7990dc2)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1386,7 +1437,7 @@ test "FLD-TPL-001.E2 I3 S3 vaxis dialog renders two panes, badges, sanitized wid
 }
 
 test "FLD-TPL-001.I3 Minimal blank defaults manual agent to first preset so Enter selects immediately" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(FLD-TPL-001.I3#a7990dc2)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1410,7 +1461,7 @@ test "FLD-TPL-001.I3 Minimal blank defaults manual agent to first preset so Ente
 }
 
 test "FLD-TPL-001.I3 property: dialog navigation always keeps valid selection and mode invariants" {
-    // @test(FLD-TPL-001.I3#cb69dfaa)
+    // @test(FLD-TPL-001.I3#a7990dc2)
     // @test(FLD-TPL-001.I4#523e4304)
     const testutil = @import("testutil");
     const Runner = struct {
@@ -1862,4 +1913,50 @@ test "FLD-TPL-001.I3 TUI-NAV-001.I7 Startup template dialog page keys and render
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ templates_dir, local_path, &screen });
+}
+
+test "FLD-TPL-001.I3 e shortcut opens WYSIWYG editor pre-populated from highlighted template" {
+    // @test(FLD-TPL-001.I3#a7990dc2)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/go.yaml",
+        .data = "schemaVersion: 1\nagent: claude\nworkspace: .\nkits:\n  - go\n",
+    });
+    const tdir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(tdir);
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var dialog = try Dialog.init(allocator, std.testing.io, .{
+        .templates_dir = tdir,
+        .workdir_basename = "app",
+        .local_path = local,
+    });
+    defer dialog.deinit();
+    const cand = dialog.selectedCandidate().?;
+    try std.testing.expectEqualStrings("go.yaml", cand.display_name);
+    const outcome = try dialog.handleKey(std.testing.io, .{ .char = 'e' });
+    try std.testing.expectEqual(Outcome.edit_template, outcome);
+    // The highlighted candidate and mode are preserved for editor pre-population.
+    const selected = dialog.selectedCandidate().?;
+    try std.testing.expectEqualStrings("go.yaml", selected.display_name);
+    dialog.mode = .copy;
+    var model = try editor_model.EditorModel.initFromCandidate(
+        allocator,
+        std.testing.io,
+        .{ .local_path = local, .templates_dir = tdir },
+        selected,
+        dialog.mode,
+        dialog.resolvedAgent(),
+        dialog.options.cli_name,
+        dialog.options.workdir_basename,
+    );
+    defer model.deinit();
+    const preview = try model.previewAlloc(allocator);
+    defer allocator.free(preview);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "kits:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "- go") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "sbxenv.yaml", .{}));
 }

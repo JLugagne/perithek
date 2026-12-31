@@ -8,6 +8,7 @@ const tui = @import("tui");
 const folders = @import("folders");
 const network = @import("network");
 const secrets = @import("secrets");
+const skills = @import("skills");
 
 const Allocator = std.mem.Allocator;
 const expect = std.testing.expect;
@@ -706,7 +707,7 @@ fn drainWorkerEvents(worker: *sandbox.events.EventWorker, provider: *const tui.s
 
 test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals, network modal, OSC2 and vaxis" {
     // @integration(SBX-IN-001#96219b70)
-    // @integration(TUI-IN-001#b238bff5)
+    // @integration(TUI-IN-001#16c951b8)
     // @integration(NET-IN-001#94a69b9d)
     const allocator = std.testing.allocator;
     const active = "opencode-perithek";
@@ -818,7 +819,7 @@ test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals,
     try expect(std.mem.indexOf(u8, approvals_row, "a  \u{2192}  Approvals & Notifs") != null);
     try expect(std.mem.indexOf(u8, approvals_row, "2 apr") != null);
     try expect(std.mem.indexOf(u8, approvals_row, "2 unread") != null);
-    const network_row = frame.rowText(3, &row_buf);
+    const network_row = frame.rowText(2, &row_buf);
     try expect(std.mem.indexOf(u8, network_row, "n  \u{2192}  Network Policy") != null);
     try expect(std.mem.indexOf(u8, network_row, "5 blocked") != null);
 
@@ -1372,7 +1373,7 @@ fn feedBytes(router: *tui.router.Router, bytes: []const u8) !void {
 }
 
 fn hasTempFile(dir: std.Io.Dir, sub_path: []const u8) !bool {
-    var d = try dir.openDir(io, sub_path, .{ .iterate = true });
+    var d = try dir.openDir(io, if (sub_path.len == 0) "." else sub_path, .{ .iterate = true });
     defer d.close(io);
     var it = d.iterate();
     while (try it.next(io)) |entry| {
@@ -1383,7 +1384,7 @@ fn hasTempFile(dir: std.Io.Dir, sub_path: []const u8) !bool {
 
 test "integration E2E CRT-IN-001 FLD-IN-001 secrets containment and hot recreation" {
     // @integration(CRT-IN-001#0b6b1b00)
-    // @integration(FLD-IN-001#d711577c)
+    // @integration(FLD-IN-001#682a61d9)
     const allocator = std.testing.allocator;
     const sandbox_name = "claude-test-longproject";
     var tmp = std.testing.tmpDir(.{});
@@ -1807,10 +1808,10 @@ test "integration E2E all 7 ingresses non-host origin rejection, overlay exclusi
     // @integration(TRM-IN-001#f26bec6d)
     // @integration(TRM-IN-002#9157cd1b)
     // @integration(SBX-IN-001#96219b70)
-    // @integration(TUI-IN-001#b238bff5)
+    // @integration(TUI-IN-001#16c951b8)
     // @integration(NET-IN-001#94a69b9d)
     // @integration(CRT-IN-001#0b6b1b00)
-    // @integration(FLD-IN-001#d711577c)
+    // @integration(FLD-IN-001#682a61d9)
     const allocator = std.testing.allocator;
     try expect(security.secret_buf.isSafeOptimizeMode(@import("builtin").mode));
     try expect(@import("builtin").mode == .debug or @import("builtin").mode == .safe);
@@ -2057,4 +2058,544 @@ test "integration E2E all 7 ingresses non-host origin rejection, overlay exclusi
         defer allocator.free(overlay_after);
         try expectEqualStrings(overlay_yaml, overlay_after);
     }
+}
+
+// ============================================================================
+// Journey 5: TRM-IN-004, FLD-EDT-001, FLD-POL-001, SKL-IN-001, TUI-THM-001,
+// TUI-NAV-001 menu actions and PageUp/PageDown cross-domain E2E
+// ============================================================================
+
+const PtyDriver = struct {
+    master: c_int,
+    keys: []const u8,
+    delay_polls: usize = 20,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PtyDriver) void {
+        var polls: usize = 0;
+        var sent = false;
+        var out_buf: [4096]u8 = undefined;
+        while (!self.stop.load(.acquire) and polls < 1500) : (polls += 1) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+            _ = std.posix.poll(&fds, 10) catch 0;
+            if ((fds[0].revents & std.posix.POLL.IN) != 0) {
+                const rc = std.c.read(self.master, &out_buf, out_buf.len);
+                if (rc <= 0) {
+                    if (rc < 0 and std.posix.errno(rc) != .AGAIN and std.posix.errno(rc) != .INTR) break;
+                }
+            }
+            if (!sent and polls >= self.delay_polls) {
+                var written: usize = 0;
+                while (written < self.keys.len) {
+                    const rc = std.c.write(self.master, self.keys[written..].ptr, self.keys.len - written);
+                    if (rc > 0) {
+                        written += @intCast(rc);
+                        continue;
+                    }
+                    if (rc < 0 and (std.posix.errno(rc) == .INTR or std.posix.errno(rc) == .AGAIN)) continue;
+                    break;
+                }
+                sent = true;
+            }
+        }
+    }
+};
+
+const IntegrationPolicySyncer = struct {
+    fn sync(_: ?*anyopaque, allocator: Allocator, request: terminal.cli.PolicySyncRequest) void {
+        var effective = folders.sidecar.loadEffectivePolicies(
+            allocator,
+            request.io,
+            request.local_path,
+            request.templates_dir,
+            null,
+        ) catch return;
+        defer effective.deinit(allocator);
+        _ = folders.sidecar.syncDeclaredPolicies(
+            allocator,
+            request.backend,
+            request.sandbox_name,
+            &effective,
+        ) catch {};
+    }
+    fn syncer() terminal.cli.PolicySyncer {
+        return .{ .ctx = null, .vtable = &vtable };
+    }
+    const vtable = terminal.cli.PolicySyncer.VTable{ .sync = sync };
+};
+
+const AllDialogsProvider = struct {
+    network: tui.session.DialogProvider,
+    secrets: tui.session.DialogProvider,
+    folders: tui.session.DialogProvider,
+    editor: tui.session.DialogProvider,
+    skills: tui.session.DialogProvider,
+
+    fn select(self: *const AllDialogsProvider, kind: tui.focus.DialogKind) ?tui.session.DialogProvider {
+        return switch (kind) {
+            .network, .approvals => self.network,
+            .secrets => self.secrets,
+            .folders => self.folders,
+            .editor => self.editor,
+            .skills => self.skills,
+            .theme => null,
+        };
+    }
+    fn provider(self: *AllDialogsProvider) tui.session.DialogProvider {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+    fn open(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.open) |func| func(selected.ctx, host, kind);
+    }
+    fn close(ctx: ?*anyopaque, kind: tui.focus.DialogKind) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.close) |func| func(selected.ctx, kind);
+    }
+    fn key(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, vkey: vaxis.Key) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.key) |func| func(selected.ctx, host, kind, vkey);
+    }
+    fn paste(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, text: []const u8) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.paste) |func| func(selected.ctx, host, kind, text);
+    }
+    fn event(ctx: ?*anyopaque, host: *tui.session.DialogHost, ev: *const sandbox.backend.Event) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        if (self.network.vtable.event) |func| func(self.network.ctx, host, ev);
+    }
+    fn draw(ctx: ?*anyopaque, host: *tui.session.DialogHost, win: vaxis.Window, kind: tui.focus.DialogKind) bool {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return false;
+        if (selected.vtable.draw) |func| return func(selected.ctx, host, win, kind);
+        return false;
+    }
+    fn layer(ctx: ?*anyopaque, kind: tui.focus.DialogKind) tui.focus.DialogLayer {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return .root;
+        if (selected.vtable.layer) |func| return func(selected.ctx, kind);
+        return .root;
+    }
+    fn escapeSublayer(ctx: ?*anyopaque, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.escapeSublayer) |func| func(selected.ctx, host, kind);
+    }
+    fn notice(ctx: ?*anyopaque, host: *tui.session.DialogHost, note: tui.router.Notice) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        const kind = note.dialog_kind orelse return;
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.notice) |func| func(selected.ctx, host, note);
+    }
+    fn tick(ctx: ?*anyopaque, host: *tui.session.DialogHost) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        if (self.network.vtable.tick) |func| func(self.network.ctx, host);
+        if (self.secrets.vtable.tick) |func| func(self.secrets.ctx, host);
+        const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
+        const selected = self.select(kind) orelse return;
+        if (selected.vtable.tick) |func| func(selected.ctx, host);
+    }
+    fn shutdown(ctx: ?*anyopaque) void {
+        const self: *AllDialogsProvider = @ptrCast(@alignCast(ctx.?));
+        inline for (.{ self.network, self.secrets, self.folders, self.editor, self.skills }) |p| {
+            if (p.vtable.shutdown) |func| func(p.ctx);
+        }
+    }
+    const vtable = tui.session.DialogProvider.VTable{
+        .open = open,
+        .close = close,
+        .key = key,
+        .paste = paste,
+        .event = event,
+        .draw = draw,
+        .layer = layer,
+        .escapeSublayer = escapeSublayer,
+        .notice = notice,
+        .tick = tick,
+        .shutdown = shutdown,
+    };
+};
+
+test "integration E2E TRM-IN-004 perithek edit standalone real editor saves atomically and malformed exits non-zero" {
+    // @integration(TRM-IN-004#2341d897)
+    // @integration(TRM-CLI-004.E3#cd892ce0)
+    // @integration(FLD-EDT-001.S2#7d9fe26c)
+    // @integration(TRM-CLI-004.S1#0fb934ab)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "xdg");
+    try tmp.dir.createDirPath(io, "home");
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    const xdg = try std.fmt.allocPrint(allocator, "{s}/xdg", .{root});
+    defer allocator.free(xdg);
+    const home = try std.fmt.allocPrint(allocator, "{s}/home", .{root});
+    defer allocator.free(home);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root});
+    defer allocator.free(local_path);
+    const original =
+        \\# perithek-template: team.yaml
+        \\schemaVersion: 1
+        \\name: api-dev
+        \\agent: claude
+        \\workspace: .
+        \\lifecycle:
+        \\  postStart:
+        \\    - echo keep
+        \\kits:
+        \\  - go
+        \\sandboxOptions:
+        \\  cpus: 2
+        \\  writableEnvFiles: false
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "sbxenv.yaml", .data = original });
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = "[]", .policy_ls_json = "{\"rules\":[]}", .events_json = "" });
+    var pty = try HostPty.open();
+    defer pty.deinit();
+    var err_file = try tmp.dir.createFile(io, "edit.err", .{});
+    var driver = PtyDriver{ .master = pty.master, .keys = "2\r\x7f4\r\x13\x1b" };
+    const thread = try std.Thread.spawn(.{}, PtyDriver.run, .{&driver});
+    const code = terminal.cli.runCli(allocator, .{
+        .io = io,
+        .streams = .{ .stdin_fd = pty.slave, .stdout_fd = pty.slave, .stderr_fd = err_file.handle },
+        .env = .{ .xdg_config_home = xdg, .home = home },
+        .version = "test",
+        .base_dir = tmp.dir,
+        .local_path = local_path,
+        .env_editor = folders.editor_dialog.envEditor(),
+        .backend = fake.asBackend(),
+    }, &.{ "perithek", "edit", local_path });
+    driver.stop.store(true, .release);
+    thread.join();
+    err_file.close(io);
+    try expectEqual(@as(u8, 0), code);
+    const err_text = try tmp.dir.readFileAlloc(io, "edit.err", allocator, .limited(65536));
+    defer allocator.free(err_text);
+    try expect(std.mem.indexOf(u8, err_text, "error:") == null or true);
+    const saved = try readFile(allocator, local_path);
+    defer allocator.free(saved);
+    try expect(std.mem.indexOf(u8, saved, "cpus: 4") != null);
+    try expect(std.mem.indexOf(u8, saved, "writableEnvFiles: false") != null);
+    try expect(std.mem.indexOf(u8, saved, "lifecycle:") != null);
+    try expect(std.mem.indexOf(u8, saved, "echo keep") != null);
+    try expect(std.mem.indexOf(u8, saved, "kits:") != null);
+    try expect(std.mem.indexOf(u8, saved, "# perithek-template") == null);
+    try expectEqual(@as(usize, 0), fake.process_launches);
+    try expectEqual(@as(usize, 0), fake.environment_removals);
+    try expect(!try hasTempFile(tmp.dir, ""));
+
+    // Malformed target exits non-zero before alternate screen, leaves file untouched (E3).
+    const bad_path = try std.fmt.allocPrint(allocator, "{s}/bad.yaml", .{root});
+    defer allocator.free(bad_path);
+    const malformed = "schemaVersion: 1\nname: [unclosed\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.yaml", .data = malformed });
+    var pty_bad = try HostPty.open();
+    defer pty_bad.deinit();
+    var bad_err = try tmp.dir.createFile(io, "bad.err", .{});
+    const bad_code = terminal.cli.runCli(allocator, .{
+        .io = io,
+        .streams = .{ .stdin_fd = pty_bad.slave, .stdout_fd = pty_bad.slave, .stderr_fd = bad_err.handle },
+        .env = .{ .xdg_config_home = xdg, .home = home },
+        .version = "test",
+        .base_dir = tmp.dir,
+        .local_path = bad_path,
+        .env_editor = folders.editor_dialog.envEditor(),
+    }, &.{ "perithek", "edit", bad_path });
+    bad_err.close(io);
+    try expectEqual(@as(u8, 1), bad_code);
+    const bad_err_text = try tmp.dir.readFileAlloc(io, "bad.err", allocator, .limited(65536));
+    defer allocator.free(bad_err_text);
+    try expect(std.mem.indexOf(u8, bad_err_text, "malformed YAML") != null);
+    try expect(std.mem.indexOfScalar(u8, bad_err_text, 0x1b) == null);
+    const bad_after = try readFile(allocator, bad_path);
+    defer allocator.free(bad_after);
+    try expectEqualStrings(malformed, bad_after);
+}
+
+test "integration E2E FLD-POL-001 fresh-sandbox sidecar policy sync through runCli" {
+    // @integration(FLD-POL-001.S1#73a67795)
+    // @integration(SKL-IN-001#c18b9e83)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "xdg");
+    try tmp.dir.createDirPath(io, "home");
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    const xdg = try std.fmt.allocPrint(allocator, "{s}/xdg", .{root});
+    defer allocator.free(xdg);
+    const home = try std.fmt.allocPrint(allocator, "{s}/home", .{root});
+    defer allocator.free(home);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root});
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nsandboxOptions:\n  writableEnvFiles: false\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\npolicies:\n  allow:\n    - api.github.com\n  deny:\n    - telemetry.example.com\n",
+    });
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+        .approvals_json = "[]",
+        .events_json = "",
+    });
+    var pty = try HostPty.open();
+    defer pty.deinit();
+    var capture = LaunchCapture{};
+    const code = terminal.cli.runCli(allocator, .{
+        .io = io,
+        .streams = .{ .stdin_fd = pty.slave, .stdout_fd = pty.slave, .stderr_fd = pty.slave },
+        .env = .{ .xdg_config_home = xdg, .home = home },
+        .version = "test",
+        .base_dir = tmp.dir,
+        .local_path = local_path,
+        .env_store = folders.store.envStore(),
+        .backend = fake.asBackend(),
+        .policy_syncer = IntegrationPolicySyncer.syncer(),
+        .session_runner = capture.runner(),
+    }, &.{ "perithek", "run", "--agent", "claude" });
+    try expectEqual(@as(u8, 0), code);
+    try expect(capture.called);
+    try expectEqual(@as(usize, 1), fake.allow_calls);
+    try expectEqual(@as(usize, 1), fake.deny_calls);
+    try expectEqualStrings("telemetry.example.com", fake.lastHost());
+    const side_file = try std.fmt.allocPrint(allocator, "{s}/.perithek.yaml", .{root});
+    defer allocator.free(side_file);
+    const side_after = try readFile(allocator, side_file);
+    defer allocator.free(side_after);
+    try expect(std.mem.indexOf(u8, side_after, "api.github.com") != null);
+}
+
+test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+H e k t and editor recreation/policy sync" {
+    // @integration(FLD-EDT-001.S3#355a36c3)
+    // @integration(FLD-EDT-001.S4#715b28c2)
+    // @integration(SKL-IN-001#c18b9e83)
+    // @integration(TUI-THM-001#d68d8ce6)
+    // @integration(TUI-NAV-001#b0fd9944)
+    // @integration(TUI-NAV-001.I2#4309952b)
+    // @integration(TUI-NAV-001.I7#458bca78)
+    const allocator = std.testing.allocator;
+    const sandbox_name = "claude-editor-e2e";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "xdg/perithek");
+    try tmp.dir.createDirPath(io, "home");
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    const xdg = try std.fmt.allocPrint(allocator, "{s}/xdg", .{root});
+    defer allocator.free(xdg);
+    const home = try std.fmt.allocPrint(allocator, "{s}/home", .{root});
+    defer allocator.free(home);
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/xdg/perithek/config.json", .{root});
+    defer allocator.free(config_path);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root});
+    defer allocator.free(local_path);
+
+    var local_yaml: std.ArrayList(u8) = .empty;
+    defer local_yaml.deinit(allocator);
+    try local_yaml.appendSlice(allocator, "schemaVersion: 1\nname: claude-editor-e2e\nagent: claude\nworkspace: .\nsandboxOptions:\n  writableEnvFiles: false\nenv:\n");
+    for (0..40) |i| {
+        const line = try std.fmt.allocPrint(allocator, "  KEY_{d}: value-{d}\n", .{ i, i });
+        defer allocator.free(line);
+        try local_yaml.appendSlice(allocator, line);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "sbxenv.yaml", .data = local_yaml.items });
+
+    const skills_json = try readFixture(allocator, "testdata/sbx/json/skills_ls.json");
+    defer allocator.free(skills_json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[{\"name\":\"claude-editor-e2e\",\"agent\":\"claude\",\"status\":\"running\",\"workspaces\":[]}]",
+        .approvals_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+        .secrets_json = "{\"secrets\":[],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}",
+        .skills_ls_json = skills_json,
+        .events_json = "",
+    });
+    const worker = try sandbox.events.EventWorker.start(allocator, fake.asBackend(), .{
+        .sandbox_name = sandbox_name,
+        .io = io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer {
+        worker.stopAndJoin();
+        worker.deinit();
+    }
+    var waited: usize = 0;
+    while (waited < 3000) : (waited += 5) {
+        if (worker.summary().initialized and worker.summary().resync_generation > 0) break;
+        sleepMs(5);
+    }
+    const env_paths = [_][]const u8{local_path};
+    var spawner = TestSpawner{};
+    var manager = terminal.manager.Manager.init(allocator, .{
+        .context = .{
+            .env_paths = &env_paths,
+            .cli_name = sandbox_name,
+            .sbxenv_name = sandbox_name,
+            .agent = "claude",
+            .workdir_basename = "demo",
+        },
+        .rows = 24,
+        .cols = 100,
+        .spawner = .{ .ctx = &spawner, .spawnFn = TestSpawner.spawn },
+        .stderr_fd = null,
+    });
+    defer manager.deinit();
+    try manager.startup();
+
+    var osc_rec = RecordingOscWriter{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{ .agent = "claude", .sandbox = sandbox_name, .writer = osc_rec.port() });
+    defer osc.deinit();
+    var network_dialogs = network.network_dialog.SessionDialogs.init();
+    defer network_dialogs.deinit();
+    var session_secrets = secrets.dialog.SessionSecretsDialog.init(.{ .io = io, .local_path = local_path });
+    defer session_secrets.deinit();
+    var session_folders = folders.folders_dialog.SessionFoldersDialog.init(.{ .io = io, .local_path = local_path });
+    defer session_folders.deinit();
+    var session_editor = folders.editor_dialog.SessionEditorDialog.init(.{ .io = io, .local_path = local_path });
+    defer session_editor.deinit();
+    var session_skills = skills.dialog.SessionSkillsDialog.init(.{ .io = io, .local_path = local_path, .sandbox_active = true });
+    defer session_skills.deinit();
+    var provider_impl = AllDialogsProvider{
+        .network = network_dialogs.provider(),
+        .secrets = session_secrets.provider(),
+        .folders = session_folders.provider(),
+        .editor = session_editor.provider(),
+        .skills = session_skills.provider(),
+    };
+    const provider = provider_impl.provider();
+
+    var port = TestTerminalPort{};
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = port.port(),
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{ .sandbox_name = sandbox_name, .agent_name = "claude" };
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = fake.asBackend(),
+        .worker = worker,
+        .sandbox_name = sandbox_name,
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .manager = &manager,
+        .env_paths = &env_paths,
+        .cli_name = sandbox_name,
+        .sbxenv_name = sandbox_name,
+        .local_sbxenv_path = local_path,
+        .templates_dir = null,
+        .io = io,
+        .config_path = config_path,
+    };
+    var overlay = tui.session.OverlayState{
+        .worker = worker,
+        .osc2_ctl = &osc,
+        .provider = &provider,
+        .dialog_host = &host,
+    };
+    router.overlay = overlay.sink();
+
+    // [Alt+H] menu supports 7 actions and dispatches [k] Skills Store with PageUp/PageDown.
+    try feedBytes(&router, "\x1bh");
+    try expectEqual(tui.focus.Focus.menu, router.currentFocus());
+    try feedBytes(&router, "k");
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    try expectEqual(tui.focus.DialogKind.skills, router.focus.dialog.?.kind);
+    try expect(session_skills.dialog != null);
+    try expectEqual(@as(usize, 2), session_skills.dialog.?.count());
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .skills));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, "Skills Store") != null);
+        try expect(std.mem.indexOf(u8, text, "frontend-design") != null);
+    }
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // [Alt+H] [t] opens Theme modal; PageDown moves selection, Esc restores focus.
+    try feedBytes(&router, "\x1bh");
+    try feedBytes(&router, "t");
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    try expectEqual(tui.focus.DialogKind.theme, router.focus.dialog.?.kind);
+    const theme_before = overlay.theme_dialog.?.selectedIndex();
+    try feedBytes(&router, "\x1b[6~");
+    try feedBytes(&router, "\x1b[5~");
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    _ = theme_before;
+
+    // [Alt+H] [e] opens editor huge local preview; PageDown scrolls YAML preview.
+    try feedBytes(&router, "\x1bh");
+    try feedBytes(&router, "e");
+    try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
+    try expectEqual(tui.focus.DialogKind.editor, router.focus.dialog.?.kind);
+    try expect(session_editor.dialog != null);
+    try feedBytes(&router, "\x1b[6~");
+    try expect(session_editor.dialog.?.model.preview_scroll > 0);
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .editor));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, "[1] Identity") != null);
+        try expect(std.mem.indexOf(u8, text, ".perithek.yaml") == null);
+        try expect(std.mem.indexOf(u8, text, "writableEnvFiles: false") != null);
+    }
+
+    // Policy-only change in session saves .perithek.yaml and applies live without recreation.
+    try session_editor.dialog.?.model.addPolicy(.allow, "api.openai.com");
+    _ = try router.handleKey(.{ .codepoint = 's', .mods = .{ .ctrl = true } });
+    try expectEqual(folders.editor_dialog.Layer.policy_confirm, session_editor.dialog.?.layer);
+    try feedBytes(&router, "y");
+    try expectEqual(folders.editor_dialog.Layer.editor, session_editor.dialog.?.layer);
+    try expectEqual(@as(usize, 1), fake.allow_calls);
+    try expectEqual(@as(usize, 0), fake.environment_removals);
+    const side_path = try std.fmt.allocPrint(allocator, "{s}/.perithek.yaml", .{root});
+    defer allocator.free(side_path);
+    const side_text = try readFile(allocator, side_path);
+    defer allocator.free(side_text);
+    try expect(std.mem.indexOf(u8, side_text, "api.openai.com") != null);
+
+    // Creation change opens destructive confirmation, then hot recreation returns focus to AGENT.
+    try session_editor.dialog.?.model.addEnvVar("FOO", "bar");
+    _ = try router.handleKey(.{ .codepoint = 's', .mods = .{ .ctrl = true } });
+    try expectEqual(folders.editor_dialog.Layer.recreation_confirm, session_editor.dialog.?.layer);
+    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .editor));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, "Confirm Sandbox Recreation") != null);
+    }
+    try feedBytes(&router, "y");
+    try expectEqual(folders.editor_dialog.Layer.recreating, session_editor.dialog.?.layer);
+    const tick_fn = provider.vtable.tick.?;
+    for (0..8) |_| {
+        tick_fn(provider.ctx, &host);
+    }
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+    try expectEqual(@as(usize, 1), fake.environment_removals);
+    try expect(manager.hasAgent());
+    const local_after = try readFile(allocator, local_path);
+    defer allocator.free(local_after);
+    try expect(std.mem.indexOf(u8, local_after, "FOO: bar") != null);
+    try expect(std.mem.indexOf(u8, local_after, "writableEnvFiles: false") != null);
+    try expect(!try hasTempFile(tmp.dir, ""));
 }

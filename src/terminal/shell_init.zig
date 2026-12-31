@@ -35,7 +35,7 @@ const bash_completion_script =
     \\        prev="${COMP_WORDS[COMP_CWORD-1]}"
     \\    fi
     \\
-    \\    local subcommands="run init completion"
+    \\    local subcommands="run edit init completion"
     \\    local flags="--help -h --version"
     \\    local run_flags="--agent -a --name --help -h --version"
     \\    local agents="claude opencode"
@@ -65,6 +65,13 @@ const bash_completion_script =
     \\        completion)
     \\            COMPREPLY=( $(compgen -W "$shells" -- "$cur") )
     \\            ;;
+    \\        edit)
+    \\            if [[ "$cur" == -* ]]; then
+    \\                COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+    \\            else
+    \\                COMPREPLY=( $(compgen -f -- "$cur") )
+    \\            fi
+    \\            ;;
     \\        run)
     \\            if [[ "$cur" == -* ]]; then
     \\                COMPREPLY=( $(compgen -W "$run_flags" -- "$cur") )
@@ -88,6 +95,7 @@ const zsh_completion_script =
     \\    local -a subcommands shells flags run_flags agents
     \\    subcommands=(
     \\        'run:Run an agent in a sandbox'
+    \\        'edit:Edit environment YAML file'
     \\        'init:Print shell init script'
     \\        'completion:Print shell completion script'
     \\    )
@@ -113,6 +121,9 @@ const zsh_completion_script =
     \\        completion)
     \\            _describe 'shell' shells
     \\            ;;
+    \\        edit)
+    \\            _arguments '--help[print help]' '-h[print help]' '--version[print version]' '*:environment file:_files'
+    \\            ;;
     \\        run)
     \\            _arguments \
     \\                "-a[agent to launch]:agent:($agents)" \
@@ -133,6 +144,7 @@ const zsh_completion_script =
 
 const fish_completion_script =
     \\complete -c perithek -f -n '__fish_use_subcommand' -a run -d 'Run an agent in a sandbox'
+    \\complete -c perithek -f -n '__fish_use_subcommand' -a edit -d 'Edit environment YAML file'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a init -d 'Print shell init script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a completion -d 'Print shell completion script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l help -s h -d 'Print help'
@@ -140,6 +152,9 @@ const fish_completion_script =
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -a 'bash zsh fish' -d 'Shell'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -l no-wrappers -d 'Omit agent shell wrappers'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish' -d 'Shell'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -a '(__fish_complete_path)' -d 'environment file'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l help -s h -d 'Print help'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l version -d 'Print version'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode' -d 'Agent to launch'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l name -r -d 'Override sandbox name'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
@@ -215,7 +230,7 @@ pub fn parseShell(value: []const u8) ?Shell {
 }
 
 /// Returns the static tab completion script only for `shell` (zero wrappers).
-/// @implements(TRM-CLI-002.I4#5938d29e)
+/// @implements(TRM-CLI-002.I4#892377dc)
 /// @implements(TRM-CLI-002.I5#c54f2008)
 pub fn completionScript(shell: Shell) []const u8 {
     return switch (shell) {
@@ -226,7 +241,7 @@ pub fn completionScript(shell: Shell) []const u8 {
 }
 
 /// Returns the static default shell init script for `shell`, with or without wrappers.
-/// @implements(TRM-CLI-002#b4faebe8)
+/// @implements(TRM-CLI-002#ac070693)
 /// @implements(TRM-CLI-002.I2#5abb9da5)
 /// @implements(TRM-CLI-002.I3#e74adfae)
 /// @implements(TRM-CLI-002.I5#c54f2008)
@@ -299,7 +314,7 @@ fn appendWrappers(
 /// Generates a shell init script with wrappers for validated configured `agents`
 /// plus the shell's static tab completion script. `wrappers == false` emits
 /// completion only. Re-validates every agent name as defense-in-depth.
-/// @implements(TRM-CLI-002#b4faebe8)
+/// @implements(TRM-CLI-002#ac070693)
 /// @implements(TRM-CLI-002.I2#5abb9da5)
 /// @implements(TRM-CLI-002.I3#e74adfae)
 /// @implements(TRM-CLI-002.I5#c54f2008)
@@ -355,7 +370,7 @@ const golden_bash_completion =
     \\        prev="${COMP_WORDS[COMP_CWORD-1]}"
     \\    fi
     \\
-    \\    local subcommands="run init completion"
+    \\    local subcommands="run edit init completion"
     \\    local flags="--help -h --version"
     \\    local run_flags="--agent -a --name --help -h --version"
     \\    local agents="claude opencode"
@@ -385,6 +400,13 @@ const golden_bash_completion =
     \\        completion)
     \\            COMPREPLY=( $(compgen -W "$shells" -- "$cur") )
     \\            ;;
+    \\        edit)
+    \\            if [[ "$cur" == -* ]]; then
+    \\                COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+    \\            else
+    \\                COMPREPLY=( $(compgen -f -- "$cur") )
+    \\            fi
+    \\            ;;
     \\        run)
     \\            if [[ "$cur" == -* ]]; then
     \\                COMPREPLY=( $(compgen -W "$run_flags" -- "$cur") )
@@ -408,6 +430,7 @@ const golden_zsh_completion =
     \\    local -a subcommands shells flags run_flags agents
     \\    subcommands=(
     \\        'run:Run an agent in a sandbox'
+    \\        'edit:Edit environment YAML file'
     \\        'init:Print shell init script'
     \\        'completion:Print shell completion script'
     \\    )
@@ -433,6 +456,9 @@ const golden_zsh_completion =
     \\        completion)
     \\            _describe 'shell' shells
     \\            ;;
+    \\        edit)
+    \\            _arguments '--help[print help]' '-h[print help]' '--version[print version]' '*:environment file:_files'
+    \\            ;;
     \\        run)
     \\            _arguments \
     \\                "-a[agent to launch]:agent:($agents)" \
@@ -453,6 +479,7 @@ const golden_zsh_completion =
 
 const golden_fish_completion =
     \\complete -c perithek -f -n '__fish_use_subcommand' -a run -d 'Run an agent in a sandbox'
+    \\complete -c perithek -f -n '__fish_use_subcommand' -a edit -d 'Edit environment YAML file'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a init -d 'Print shell init script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -a completion -d 'Print shell completion script'
     \\complete -c perithek -f -n '__fish_use_subcommand' -l help -s h -d 'Print help'
@@ -460,6 +487,9 @@ const golden_fish_completion =
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -a 'bash zsh fish' -d 'Shell'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from init' -l no-wrappers -d 'Omit agent shell wrappers'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish' -d 'Shell'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -a '(__fish_complete_path)' -d 'environment file'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l help -s h -d 'Print help'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l version -d 'Print version'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode' -d 'Agent to launch'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l name -r -d 'Override sandbox name'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
@@ -721,7 +751,7 @@ test "TRM-CLI-002.I1 property: parseShell iff literal and never panics on advers
 }
 
 test "TRM-CLI-002 golden completion templates exact bytes and no wrappers" {
-    // @test(TRM-CLI-002.I4#5938d29e)
+    // @test(TRM-CLI-002.I4#892377dc)
     // @integration(TRM-CLI-002.S2#7af00eca)
     try std.testing.expectEqualStrings(golden_bash_completion, completionScript(.bash));
     try std.testing.expectEqualStrings(golden_zsh_completion, completionScript(.zsh));
@@ -984,7 +1014,7 @@ test "TRM-CLI-002.I3 bash init --no-wrappers omits wrappers and keeps completion
 }
 
 test "TRM-CLI-002.I4 bash completion resolves subcommands, flags, shells, and real directory paths" {
-    // @test(TRM-CLI-002.I4#5938d29e)
+    // @test(TRM-CLI-002.I4#892377dc)
     const allocator = std.testing.allocator;
     const bash_path = findInPath(allocator, "bash") orelse return error.SkipZigTest;
     defer allocator.free(bash_path);
@@ -1038,7 +1068,7 @@ test "TRM-CLI-002.I4 bash completion resolves subcommands, flags, shells, and re
     if (run.exitCode() != 0) std.debug.print("bash completion stderr: {s}\n", .{run.stderr});
     try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
 
-    for ([_][]const u8{ "TOP:run", "TOP:init", "TOP:completion", "TOP:--help", "TOP:-h", "TOP:--version" }) |needle| {
+    for ([_][]const u8{ "TOP:run", "TOP:edit", "TOP:init", "TOP:completion", "TOP:--help", "TOP:-h", "TOP:--version" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, run.stdout, needle) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, run.stdout, "TOP:claude") == null);

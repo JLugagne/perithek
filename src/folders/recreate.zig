@@ -60,7 +60,8 @@ pub const WriteError = error{
     RenameFailed,
 };
 
-/// Everything the six recreation steps need. Built by the Folders dialog from
+/// Everything the six recreation steps need. Built by the Folders and Editor
+/// dialogs from
 /// `DialogHost` and live session configuration.
 pub const Context = struct {
     allocator: std.mem.Allocator,
@@ -247,7 +248,7 @@ fn executeStep(ctx: *const Context, step: Step, state: *State, retrying: bool) b
 /// Execute exactly one recreation step from the current state, resuming the
 /// failed step on retry. Returns true when the step succeeds (including when
 /// already complete) and false when it fails.
-/// @implements(FLD-REC-001#7e773712)
+/// @implements(FLD-REC-001#d70ea160)
 /// @implements(FLD-REC-001.I5#f6e28d80)
 /// @implements(FLD-REC-001.I6#38d831ed)
 /// @implements(FLD-REC-001.I7#d51cac22)
@@ -266,7 +267,7 @@ pub fn runOneStep(ctx: *const Context, state: *State) bool {
 
 /// Run the remaining recreation steps from the current state, resuming the
 /// failed step on retry. Returns true when step 6 completes.
-/// @implements(FLD-REC-001#7e773712)
+/// @implements(FLD-REC-001#d70ea160)
 /// @implements(FLD-REC-001.I5#f6e28d80)
 /// @implements(FLD-REC-001.I6#38d831ed)
 /// @implements(FLD-REC-001.I7#d51cac22)

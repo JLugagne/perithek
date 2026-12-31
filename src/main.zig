@@ -9,6 +9,7 @@ pub const tui = @import("tui");
 pub const folders = @import("folders");
 pub const network = @import("network");
 pub const secrets = @import("secrets");
+pub const skills = @import("skills");
 
 const DialogVTable = tui.session.DialogProvider.VTable;
 const KeyFnPtr = @typeInfo(@FieldType(DialogVTable, "key")).optional.child;
@@ -21,17 +22,22 @@ const DrawArgs = std.meta.ArgsTuple(DrawFn);
 const VaxisWindow = @typeInfo(DrawArgs).@"struct".field_types[2];
 
 /// Composition-root dialog provider routing `[a]`/`[n]` to the network
-/// controller, `[s]` to the sandbox-scoped secrets dialog, and `[f]` to the
-/// Folders dialog (`FLD-IN-001`).
+/// controller, `[s]` to the sandbox-scoped secrets dialog, `[f]` to the
+/// Folders dialog, `[e]` to the WYSIWYG editor, and `[k]` to the Skills store
+/// (`FLD-IN-001`, `TUI-NAV-001.I2`, `SKL-IN-001`).
 const CompositeDialogProvider = struct {
     network: tui.session.DialogProvider,
     secrets: tui.session.DialogProvider,
     folders: tui.session.DialogProvider,
+    editor: tui.session.DialogProvider,
+    skills: tui.session.DialogProvider,
 
     fn select(self: *const CompositeDialogProvider, kind: tui.focus.DialogKind) tui.session.DialogProvider {
         return switch (kind) {
             .secrets => self.secrets,
             .folders => self.folders,
+            .editor => self.editor,
+            .skills => self.skills,
             else => self.network,
         };
     }
@@ -104,6 +110,10 @@ const CompositeDialogProvider = struct {
         const kind = if (host.router.focus.dialog) |dlg| dlg.kind else return;
         if (kind == .folders) {
             if (self.folders.vtable.tick) |func| func(self.folders.ctx, host);
+        } else if (kind == .editor) {
+            if (self.editor.vtable.tick) |func| func(self.editor.ctx, host);
+        } else if (kind == .skills) {
+            if (self.skills.vtable.tick) |func| func(self.skills.ctx, host);
         }
     }
 
@@ -112,6 +122,8 @@ const CompositeDialogProvider = struct {
         if (self.network.vtable.shutdown) |func| func(self.network.ctx);
         if (self.secrets.vtable.shutdown) |func| func(self.secrets.ctx);
         if (self.folders.vtable.shutdown) |func| func(self.folders.ctx);
+        if (self.editor.vtable.shutdown) |func| func(self.editor.ctx);
+        if (self.skills.vtable.shutdown) |func| func(self.skills.ctx);
     }
 
     const vtable = tui.session.DialogProvider.VTable{
@@ -129,15 +141,43 @@ const CompositeDialogProvider = struct {
     };
 };
 
-/// Composition root. Dispatches TRM-IN-001 (agent invocation) and TRM-IN-002
-/// (`init` / `completion` and help/version) via `terminal.cli`, wiring `[a]`/`[n]`
-/// network dialogs and `[s]` secrets dialogs into the live TUI session via a
-/// composite `DialogProvider`.
+const FreshPolicySyncer = struct {
+    fn sync(_: ?*anyopaque, allocator: std.mem.Allocator, request: terminal.cli.PolicySyncRequest) void {
+        var effective = folders.sidecar.loadEffectivePolicies(
+            allocator,
+            request.io,
+            request.local_path,
+            request.templates_dir,
+            null,
+        ) catch return;
+        defer effective.deinit(allocator);
+        _ = folders.sidecar.syncDeclaredPolicies(
+            allocator,
+            request.backend,
+            request.sandbox_name,
+            &effective,
+        ) catch {};
+    }
+
+    fn syncer() terminal.cli.PolicySyncer {
+        return .{ .ctx = null, .vtable = &vtable };
+    }
+
+    const vtable = terminal.cli.PolicySyncer.VTable{ .sync = sync };
+};
+
+/// Composition root. Dispatches TRM-IN-001 (agent invocation), TRM-IN-004
+/// (`perithek edit [path]`), and TRM-IN-002 (`init` / `completion` and
+/// help/version) via `terminal.cli`, wiring all modal dialogs, `[k]` Skills,
+/// `[t]` Theme, `[e]` WYSIWYG editor, and fresh-sandbox policy sync into the
+/// live TUI session via a composite `DialogProvider`.
 /// @implements(TRM-IN-001#f26bec6d)
 /// @implements(TRM-IN-002#9157cd1b)
+/// @implements(TRM-IN-004#2341d897)
 /// @implements(NET-IN-001#94a69b9d)
 /// @implements(CRT-IN-001#0b6b1b00)
-/// @implements(FLD-IN-001#d711577c)
+/// @implements(FLD-IN-001#682a61d9)
+/// @implements(SKL-IN-001#c18b9e83)
 pub fn main(init: std.process.Init) u8 {
     // Avoid eager host config loading before CLI dispatch: `--help`, `--version`,
     // `completion`, `init --no-wrappers`, and `run` load config only on demand.
@@ -153,16 +193,31 @@ pub fn main(init: std.process.Init) u8 {
         .local_path = "./sbxenv.yaml",
     });
     defer folders_dialogs.deinit();
+    var editor_dialogs = folders.editor_dialog.SessionEditorDialog.init(.{
+        .io = init.io,
+        .local_path = "./sbxenv.yaml",
+    });
+    defer editor_dialogs.deinit();
+    var skills_dialogs = skills.dialog.SessionSkillsDialog.init(.{
+        .io = init.io,
+        .local_path = "./sbxenv.yaml",
+        .sandbox_active = true,
+    });
+    defer skills_dialogs.deinit();
 
     var composite = CompositeDialogProvider{
         .network = network_dialogs.provider(),
         .secrets = secrets_dialogs.provider(),
         .folders = folders_dialogs.provider(),
+        .editor = editor_dialogs.provider(),
+        .skills = skills_dialogs.provider(),
     };
     const provider = composite.provider();
     return terminal.cli.runFromInitWithHooks(init, build_options.version, .{
         .env_store = folders.store.envStore(),
         .template_picker = folders.template_dialog.picker(),
         .session_runner = tui.session.runnerWithProvider(&provider),
+        .env_editor = folders.editor_dialog.envEditor(),
+        .policy_syncer = FreshPolicySyncer.syncer(),
     });
 }

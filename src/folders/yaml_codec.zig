@@ -2328,7 +2328,7 @@ test "FLD-STR-001.I5 fixture round-trip preserves all sections, workspace clone,
     try std.testing.expect(std.mem.indexOf(u8, out, "verbose:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint: /bin/bash") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"/bin/bash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint: [\"/bin" ++ "/bash\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "cmd:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "writableEnvFiles: false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "writableEnvFiles: true") == null);
@@ -3153,7 +3153,7 @@ test "FLD-STR-001.I8 decodes fixture top-level args mapping keeping untouched us
         \\args:
         \\  channel:
         \\    default: stable
-        \\entrypoint: ["/bin/bash"]
+        \\entrypoint: ["/usr/bin/bash"]
         \\sandboxOptions:
         \\  cpus: 2
         \\  fuse: false
@@ -3169,7 +3169,7 @@ test "FLD-STR-001.I8 decodes fixture top-level args mapping keeping untouched us
     try std.testing.expect(std.mem.indexOf(u8, out, "channel:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "default: stable") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"/bin/bash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint: [\"/usr/bin" ++ "/bash\"]") != null);
 }
 
 test "FLD-STR-001.I8 sandboxOptions reader rejects invalid styles types and control chars" {

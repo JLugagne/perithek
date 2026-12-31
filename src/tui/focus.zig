@@ -33,15 +33,19 @@ pub const DialogKind = enum {
     network,
     secrets,
     folders,
+    editor,
+    skills,
     theme,
 
-    /// Map single-key menu dispatch chars (`a`, `n`, `s`, `f`, `t`) to their dialog kind.
+    /// Map single-key menu dispatch chars (`a`, `n`, `s`, `f`, `e`, `k`, `t`) to their dialog kind.
     pub fn fromMenuChar(ch: u8) ?DialogKind {
         return switch (ch) {
             'a' => .approvals,
             'n' => .network,
             's' => .secrets,
             'f' => .folders,
+            'e' => .editor,
+            'k' => .skills,
             't' => .theme,
             else => null,
         };
@@ -54,6 +58,8 @@ pub const DialogKind = enum {
             .network => 'n',
             .secrets => 's',
             .folders => 'f',
+            .editor => 'e',
+            .skills => 'k',
             .theme => 't',
         };
     }
@@ -119,7 +125,7 @@ pub const Decision = enum {
 };
 
 /// Pure, allocation-free focus state machine for TUI-NAV-001 and TUI-NAV-002.
-/// @implements(TUI-NAV-001#d8a4123b)
+/// @implements(TUI-NAV-001#b0fd9944)
 pub const FocusMachine = struct {
     mode: Focus = .agent,
     return_target: PtyTarget = .agent,
@@ -217,7 +223,7 @@ pub const FocusMachine = struct {
         }
     }
 
-    /// @implements(TUI-NAV-001.I2#91b9576c)
+    /// @implements(TUI-NAV-001.I2#4309952b)
     /// @implements(TUI-NAV-002.I5#dbb5f450)
     pub fn handleKey(self: *FocusMachine, input: KeyInput) Decision {
         switch (input.class) {
@@ -400,11 +406,13 @@ fn expectSameState(a: FocusMachine, b: FocusMachine) !void {
 }
 
 test "FocusMachine menu char mapping round-trips only a/n/s/f" {
-    // @test(TUI-NAV-001.I2#91b9576c)
+    // @test(TUI-NAV-001.I2#4309952b)
     try expectEqual(DialogKind.approvals, DialogKind.fromMenuChar('a').?);
     try expectEqual(DialogKind.network, DialogKind.fromMenuChar('n').?);
     try expectEqual(DialogKind.secrets, DialogKind.fromMenuChar('s').?);
     try expectEqual(DialogKind.folders, DialogKind.fromMenuChar('f').?);
+    try expectEqual(DialogKind.editor, DialogKind.fromMenuChar('e').?);
+    try expectEqual(DialogKind.skills, DialogKind.fromMenuChar('k').?);
     try expectEqual(DialogKind.theme, DialogKind.fromMenuChar('t').?);
     try expect(DialogKind.fromMenuChar('A') == null);
     try expect(DialogKind.fromMenuChar('x') == null);
@@ -417,6 +425,8 @@ test "FocusMachine menu char mapping round-trips only a/n/s/f" {
         .{ DialogKind.network, @as(u8, 'n') },
         .{ DialogKind.secrets, @as(u8, 's') },
         .{ DialogKind.folders, @as(u8, 'f') },
+        .{ DialogKind.editor, @as(u8, 'e') },
+        .{ DialogKind.skills, @as(u8, 'k') },
         .{ DialogKind.theme, @as(u8, 't') },
     }) |pair| {
         try expectEqual(pair[1], pair[0].menuChar());
@@ -426,7 +436,7 @@ test "FocusMachine menu char mapping round-trips only a/n/s/f" {
 
 test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inputs" {
     // @test(TUI-NAV-001.I1#1bb42c6a)
-    // @test(TUI-NAV-001.I2#91b9576c)
+    // @test(TUI-NAV-001.I2#4309952b)
     // @test(TUI-NAV-001.I3#ea024270)
     // @test(TUI-NAV-001.E1#6f41801f)
     // @test(TUI-NAV-002.I5#dbb5f450)
@@ -460,6 +470,8 @@ test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inp
         .{ .label = "n", .input = .{ .class = .char, .ch = 'n' } },
         .{ .label = "s", .input = .{ .class = .char, .ch = 's' } },
         .{ .label = "f", .input = .{ .class = .char, .ch = 'f' } },
+        .{ .label = "e", .input = .{ .class = .char, .ch = 'e' } },
+        .{ .label = "k", .input = .{ .class = .char, .ch = 'k' } },
         .{ .label = "t", .input = .{ .class = .char, .ch = 't' } },
         .{ .label = "r", .input = .{ .class = .char, .ch = 'r' } },
         .{ .label = "q", .input = .{ .class = .char, .ch = 'q' } },
@@ -468,7 +480,7 @@ test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inp
         .{ .label = "other_tab", .input = .{ .class = .other } },
     };
 
-    const kinds = [_]DialogKind{ .approvals, .network, .secrets, .folders, .theme };
+    const kinds = [_]DialogKind{ .approvals, .network, .secrets, .folders, .editor, .skills, .theme };
 
     var bases: std.ArrayList(Base) = .empty;
     defer bases.deinit(std.testing.allocator);
@@ -528,6 +540,8 @@ test "TUI-NAV-001 exhaustive focus transition matrix across 44 states and 13 inp
                             'n' => .network,
                             's' => .secrets,
                             'f' => .folders,
+                            'e' => .editor,
+                            'k' => .skills,
                             't' => .theme,
                             else => null,
                         };

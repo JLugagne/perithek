@@ -173,7 +173,7 @@ fn buildFileCandidate(
 
 /// Discovers startup template candidates: sorted template-dir YAML files, then
 /// host `~/.sbxenv.yaml` when present, then `Minimal blank`.
-/// @implements(FLD-TPL-001#a3066c1d)
+/// @implements(FLD-TPL-001#36e0f73f)
 /// @implements(FLD-TPL-001.I2#bb73187e)
 /// @implements(FLD-TPL-001.I4#523e4304)
 /// @implements(FLD-TPL-001.E2#319b78e3)
@@ -359,12 +359,13 @@ fn loadCopyDocument(
 }
 
 /// Atomically materializes the selected template candidate into `local_path`.
+/// The same candidate metadata is used by the WYSIWYG editor initializer.
 /// Returns the ordered launch environment paths (`[template, local]` for
 /// override or `[local]` for copy/blank).
 /// @implements(FLD-TPL-001.I4#523e4304)
-/// @implements(FLD-TPL-001.I5#dc34fc4a)
-/// @implements(FLD-TPL-001.I6#ee280e72)
-/// @implements(FLD-TPL-001.I7#66e51574)
+/// @implements(FLD-TPL-001.I5#3fe56d76)
+/// @implements(FLD-TPL-001.I6#9d49f10f)
+/// @implements(FLD-TPL-001.I7#797b6dd9)
 /// @implements(FLD-TPL-001.I8#d4422a23)
 /// @implements(FLD-TPL-001.I9#d3f1003c)
 /// @implements(FLD-TPL-001.E1#29556af3)
@@ -607,9 +608,9 @@ test "FLD-TPL-001.I8 property: template filename validation rejects separators, 
 }
 
 test "FLD-TPL-001.S1 I5 override materializes header, resolved fields, CLI name and additionalWorkspaces atomically" {
-    // @integration(FLD-TPL-001.S1#1981002f)
-    // @test(FLD-TPL-001.I5#dc34fc4a)
-    // @test(FLD-TPL-001.I6#ee280e72)
+    // @integration(FLD-TPL-001.S1#b44c0a23)
+    // @test(FLD-TPL-001.I5#3fe56d76)
+    // @test(FLD-TPL-001.I6#9d49f10f)
     // @test(FLD-TPL-001.I9#d3f1003c)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -686,7 +687,7 @@ test "FLD-TPL-001.S1 I5 override materializes header, resolved fields, CLI name 
 }
 
 test "FLD-TPL-001.I5 override derives name from agent and workdir basename and supports open-ended agents" {
-    // @test(FLD-TPL-001.I5#dc34fc4a)
+    // @test(FLD-TPL-001.I5#3fe56d76)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -734,7 +735,7 @@ test "FLD-TPL-001.I5 override derives name from agent and workdir basename and s
 test "FLD-TPL-001.S2 I4 I7 I9 copy home sbxenv preserves sections, overrides identity fields, skips static secrets and env paths" {
     // @integration(FLD-TPL-001.S2#72fbac2c)
     // @test(FLD-TPL-001.I4#523e4304)
-    // @test(FLD-TPL-001.I7#66e51574)
+    // @test(FLD-TPL-001.I7#797b6dd9)
     // @test(FLD-TPL-001.I9#d3f1003c)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -828,7 +829,7 @@ test "FLD-TPL-001.S2 I4 I7 I9 copy home sbxenv preserves sections, overrides ide
 }
 
 test "FLD-TPL-001.I7 minimal blank copy and template-dir copy modes write standalone files with CLI mounts" {
-    // @test(FLD-TPL-001.I7#66e51574)
+    // @test(FLD-TPL-001.I7#797b6dd9)
     // @test(FLD-TPL-001.I9#d3f1003c)
     // @test(FLD-TPL-001.I4#523e4304)
     const allocator = std.testing.allocator;
@@ -978,7 +979,7 @@ test "FLD-TPL-001.E1 copy-mode malformed or missing template returns error and w
 
 test "FLD-TPL-001 OOM: discovery and materialization clean up on allocation failure" {
     // @test(FLD-TPL-001.I2#bb73187e)
-    // @test(FLD-TPL-001.I5#dc34fc4a)
+    // @test(FLD-TPL-001.I5#3fe56d76)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

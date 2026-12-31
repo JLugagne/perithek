@@ -1437,10 +1437,16 @@ pub const SessionSkillsDialog = struct {
         job.start();
     }
 
+    fn updateMenuCount(self: *SessionSkillsDialog, host: *tui.session.DialogHost) void {
+        const dialog = if (self.dialog) |*d| d else return;
+        var counts = host.menu_model.counts;
+        counts.skills_count = @intCast(@min(dialog.count(), std.math.maxInt(u32)));
+        host.menu_model.setCounts(counts);
+    }
+
     fn finishJob(self: *SessionSkillsDialog, host: *tui.session.DialogHost, job: *SkillsJob) void {
         defer job.deinit();
         const dialog = if (self.dialog) |*d| d else return;
-        _ = host;
         dialog.loading.clear();
 
         const detached = job.detached;
@@ -1452,6 +1458,7 @@ pub const SessionSkillsDialog = struct {
                     r.list = null;
                     dialog.manager.replaceList(list);
                     dialog.clampSelected();
+                    self.updateMenuCount(host);
                 }
                 if (!detached) {
                     if (r.err_msg) |msg| {
@@ -1479,6 +1486,7 @@ pub const SessionSkillsDialog = struct {
                     r.list = null;
                     dialog.manager.replaceList(list);
                     dialog.clampSelected();
+                    self.updateMenuCount(host);
                 }
                 if (detached) return;
                 if (r.err_msg) |msg| {
@@ -1625,6 +1633,7 @@ pub const SessionSkillsDialog = struct {
                 }
             } else {
                 dialog.loadFromBackend(host.backend) catch {};
+                self.updateMenuCount(host);
             }
         }
     }
