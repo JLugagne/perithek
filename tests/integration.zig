@@ -706,7 +706,7 @@ fn drainWorkerEvents(worker: *sandbox.events.EventWorker, provider: *const tui.s
 
 test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals, network modal, OSC2 and vaxis" {
     // @integration(SBX-IN-001#96219b70)
-    // @integration(TUI-IN-001#aec52756)
+    // @integration(TUI-IN-001#b238bff5)
     // @integration(NET-IN-001#94a69b9d)
     const allocator = std.testing.allocator;
     const active = "opencode-perithek";
@@ -986,7 +986,10 @@ test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals,
     try expectEqual(removals_before_deny + 1, fake.rule_removals);
     try expect(std.mem.indexOf(u8, fake.lastHost(), "perdu.com") != null);
 
-    // Render Network modal into real vaxis.Screen: no shadow warning, no escape/sentinel leaks.
+    // Render Network modal Active Rules tab into real vaxis.Screen: no shadow warning,
+    // compact scope/decision/resource formatting (no noisy rule IDs), no escape/sentinel leaks.
+    _ = try router.feedHostBytes("\t");
+    try expectEqual(network.network_dialog.Section.rules, net.section);
     {
         var screen = try vaxis.Screen.init(allocator, .{ .rows = 30, .cols = 110, .x_pixel = 0, .y_pixel = 0 });
         defer screen.deinit(allocator);
@@ -996,7 +999,8 @@ test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals,
         defer allocator.free(text);
         try expect(std.mem.indexOf(u8, text, "[!] shadowed") == null);
         try expect(std.mem.indexOf(u8, text, "shadowed") == null);
-        try expect(std.mem.indexOf(u8, text, "default-deny-all") != null);
+        try expect(std.mem.indexOf(u8, text, "[global] DENY") != null);
+        try expect(std.mem.indexOf(u8, text, "**") != null);
     }
 
     // Close network dialog, focus returns to AGENT, zero external process launches.
@@ -1797,7 +1801,7 @@ test "integration E2E all 7 ingresses non-host origin rejection, overlay exclusi
     // @integration(TRM-IN-001#f26bec6d)
     // @integration(TRM-IN-002#9157cd1b)
     // @integration(SBX-IN-001#96219b70)
-    // @integration(TUI-IN-001#aec52756)
+    // @integration(TUI-IN-001#b238bff5)
     // @integration(NET-IN-001#94a69b9d)
     // @integration(CRT-IN-001#0b6b1b00)
     // @integration(FLD-IN-001#d711577c)

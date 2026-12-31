@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:fae4df278d0256080291d49aa81c4dceeb70741c4ba2f2e30ec5617e5513f3f6
+code_hash: sha256:7732cef01a5266fa51992c5de0c7523de4ce9b9b8dfa297c09a6d875d53b5f60
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -43,14 +43,14 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/sandbox/events.zig` — dedicated-thread `EventWorker` (`SBX-IN-001`), 64 KiB `LineFramer`, `sbx v0.54.1` `known_event_types`, per-stream `sync_completed` reset, and reconnect/resync loop.
 - `terminal` (`src/terminal/mod.zig`, links libc, imports `ghostty-vt` and `vaxis`):
   - `src/terminal/pty.zig` — `PtyHandle` POSIX PTY spawn/resize/reap/terminate, fake handles, output queue, and reply buffer.
-  - `src/terminal/manager.zig` — `Manager` agent/VM PTY lifecycle, `Spawner`/`HostTerminal`/`Hooks` seams, recreation helpers (`closeVmForRecreation`, `detachAndReapAgentForRecreation`, `relaunchAgentForRecreation`, `shutdownForExit`), and argv builders (`buildRecreationAgentArgv`).
-  - `src/terminal/vt.zig` & `src/terminal/viewport.zig` — `VtState` (`ghostty-vt`) with scrollback/sync-output/paste/mouse/replies, and `Viewport` rendering into `vaxis` `Screen`/`Window`.
-  - `src/terminal/shell_init.zig` & `src/terminal/cli.zig` — `bash`/`zsh`/`fish` wrappers (`TRM-CLI-002`), `perithek run [-a|--agent]` parser (`TRM-CLI-001`), `0o600` temp overlay YAML, `EnvStore`/`TemplatePicker`/`SessionRunner` vtables, `runFromInitWithHooks`, `SignalGuard`, and `runCli`.
+  - `src/terminal/manager.zig` — `Manager` agent/VM PTY lifecycle, `agentHasOutput`, `Spawner`/`HostTerminal`/`Hooks`, recreation helpers (`closeVmForRecreation`, `detachAndReapAgentForRecreation`, `relaunchAgentForRecreation`, `shutdownForExit`), and `buildRecreationAgentArgv`.
+  - `src/terminal/vt.zig`, `src/terminal/viewport.zig` & `src/terminal/splash.zig` — `VtState` (`ghostty-vt`), `Viewport` with floating VM (`FloatingVmRect`, `translateVmMouse`, `drawFloatingVmFrame`), and `SplashRenderer` startup logo view.
+  - `src/terminal/shell_init.zig`, `src/terminal/cli.zig` & `src/terminal/upgrade.zig` — `bash`/`zsh`/`fish` wrappers (`TRM-CLI-002`), `perithek run`/`upgrade` (`TRM-CLI-001`, `TRM-CLI-003`), bare-agent `-a` hint, SGR mouse (`?1000h`/`?1006h`) in `TerminalSession`, `0o600` overlay YAML, `EnvStore`/`TemplatePicker`/`SessionRunner`/`Fetcher`/`PureHttpFetcher`, `SignalGuard`, `runFromInitWithHooks`, and `runCli`.
 - `tui` (`src/tui/mod.zig`, imports `vaxis`):
   - `src/tui/tokens.zig`, `src/tui/focus.zig` & `src/tui/menu.zig` — 24-bit `Rgb` tokens, `FocusMachine` (`agent`/`vm`/`menu`/`dialog`), `MenuModel`, and `computeChromeLayout`.
-  - `src/tui/router.zig` — bounded streaming `Router` (`TUI-IN-001`), `TerminalPort`/`OverlaySink`, `encodeKey`/`matchChord`, and 64 KiB partial-sequence cap.
-  - `src/tui/status_bar.zig` & `src/tui/osc2.zig` — UTF-8/wide-column `StatusBarState`/`StatusBarRenderer` and lazy `Osc2Controller` (`TUI-OSC-001`).
-  - `src/tui/session.zig` — live session loop, `ExitTail`, `resolveLocalSbxenvPath`, `DialogHost` (env/manager/exit metadata), `DialogProvider` (incl. `notice` & `tick`), `OverlayState`, `runner()`, and `runnerWithProvider()`.
+  - `src/tui/router.zig` — bounded streaming `Router` (`TUI-IN-001`), `TerminalPort`/`OverlaySink` (incl. `hostHitTest` click-to-approvals dispatch), `encodeKey`/`matchChord`, and 64 KiB partial-sequence cap.
+  - `src/tui/status_bar.zig`, `src/tui/toast.zig` & `src/tui/osc2.zig` — `StatusBarRenderer` (`ColSpan`/`Hitboxes`, `hitTestApprovalsOrUnread`, green `✓ 0` counters), bounded 3-card `ToastStack` (TTL, hitboxes), and lazy `Osc2Controller` (`TUI-OSC-001`).
+  - `src/tui/session.zig` — live session loop, `ExitTail`, `resolveLocalSbxenvPath`, `DialogHost`, `DialogProvider` (`notice`/`tick`), `OverlayState` (`toast_stack`, `bar_renderer`, `hostHitTest`, `recreation_base_generation`), and `runner()`/`runnerWithProvider()`.
 - `folders` (`src/folders/mod.zig`, links libc, imports `vaxis` and `yaml_c`/`libyaml`):
   - `src/folders/yaml_codec.zig` — hardened `libyaml` AST codec (`CommandSecret`, `hasSecret`, `removeSecret`, `listCommandSecrets`), `writableEnvFiles: false`, and template header comments (`FLD-STR-001`).
   - `src/folders/store.zig` — atomic temp/fsync/rename store with fault-injection `Hooks`, `canonicalizeRequestMounts`, and `envStore()` implementing `terminal.cli.EnvStore`.
@@ -59,15 +59,15 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/folders/folders_dialog.zig` — `FoldersDialog` (`root`/`add_form`/`confirm_recreate`/`recreating`/`recovery_error`), `FoldersDialogRenderer`, and `SessionFoldersDialog` (`[f]`, `FLD-IN-001`).
 - `network` (`src/network/mod.zig`, imports `vaxis`):
   - `src/network/approvals.zig` & `src/network/notifications.zig` — `ApprovalStore`/`ApprovalItem` (`NET-APR-001`) and deduplicating `NotificationFeed` (`NET-NTF-001`).
-  - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer` and `RuleScope`/outer-deny shadowing/rule actions (`NET-POL-001`).
-  - `src/network/network_dialog.zig` — `NetworkDialog` (`[a]`/`[n]`), `NetworkDialogRenderer`, and `SessionDialogs` implementing `tui.session.DialogProvider`.
+  - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer`, `RuleScope`, `ruleBelongsToSandbox`/`ruleMatchesHost`/`isImplicitFallbackDeny`, outer-deny shadowing, and rule actions (`NET-POL-001`).
+  - `src/network/network_dialog.zig` — tabbed `NetworkDialog` (`connections`/`rules`/`approvals`, `success()` feedback), `NetworkDialogRenderer` (`BadgeMatch`), and `SessionDialogs` (`[a]`/`[n]`).
 - `secrets` (`src/secrets/mod.zig`, imports `vaxis`):
   - `src/secrets/manager.zig` — `Manager` sandbox-scoped static/command secret CRUD, refresh/command safety checks, and local `sbxenv.yaml` persistence (`CRT-MGT-001`).
   - `src/secrets/dialog.zig` — `SecretsDialog` (`root`/`add_form`/`confirm_delete`/`confirm_overwrite`, zeroing `AddForm`), `SecretsDialogRenderer`, and `SessionSecretsDialog` (`[s]`, `CRT-IN-001`).
 
 ## Composition Root & Integration Tests
 
-- `src/main.zig` is the sole composition root wiring all 8 domain modules into `perithek`; `main(init: std.process.Init) u8` dispatches CLI (`TRM-IN-001`, `TRM-IN-002`) via `terminal.cli.runFromInitWithHooks` with `folders.store.envStore()`, `folders.template_dialog.picker()`, and `tui.session.runnerWithProvider(&provider)` backed by `CompositeDialogProvider` routing `[a]`/`[n]` (`network.network_dialog.SessionDialogs`, `NET-IN-001`), `[s]` (`secrets.dialog.SessionSecretsDialog`, `CRT-IN-001`), and `[f]` (`folders.folders_dialog.SessionFoldersDialog`, `FLD-IN-001`).
+- `src/main.zig` is the sole composition root wiring all 8 domain modules into `perithek` with lazy host config loading (deferred until CLI dispatch needs it); `main(init: std.process.Init) u8` dispatches CLI (`TRM-IN-001`, `TRM-IN-002`) via `terminal.cli.runFromInitWithHooks` with `folders.store.envStore()`, `folders.template_dialog.picker()`, and `tui.session.runnerWithProvider(&provider)` backed by `CompositeDialogProvider` routing `[a]`/`[n]` (`network.network_dialog.SessionDialogs`, `NET-IN-001`), `[s]` (`secrets.dialog.SessionSecretsDialog`, `CRT-IN-001`), and `[f]` (`folders.folders_dialog.SessionFoldersDialog`, `FLD-IN-001`).
 - `build.zig` and `build.zig.zon` pin `ghostty` (`vt-1.1.0`, `ghostty-vt` + `uucode`), `vaxis` (`v0.6.0` sharing Ghostty's `uucode`), and `libyaml` (`0.2.5`, `TDR-0003`) compiled via `buildLibyaml` + `b.addTranslateC` (`yaml_c`, no C stubs) and attached to `folders`.
 - `tests/integration.zig` wires cross-domain E2E tests across all 7 `tropis` ingress points (config/CLI, live events/network, secrets containment & hot recreation, non-host origin rejection).
 - `testdata/sbx/help/`, `testdata/sbx/json/` (including `sbx v0.54.1` `events.json` and `real_v054_{policy_ls,policy_log,approval_ls,secret_ls}.json`), and `testdata/sbxenv/` (`minimal.yaml`, `full.yaml`, `malformed.yaml`) back `ADR-0002`, `SBX-BCK-001`, `SBX-EVT-001`, `FLD-STR-001`, `NET-APR-001`, and `CRT-MGT-001`.

@@ -651,7 +651,7 @@ pub const PtyHandle = struct {
     }
 
     /// Encode and write pasted text to the PTY honoring DEC mode 2004.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn writePaste(self: *PtyHandle, text: []const u8) Error!void {
         const encoded = self.vt_state.encodePaste(self.allocator, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -662,7 +662,7 @@ pub const PtyHandle = struct {
     }
 
     /// Snap the local scrollback viewport back to the active area on input.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn snapScrollOnInput(self: *PtyHandle) void {
         self.vt_state.snapScrollOnInput();
     }

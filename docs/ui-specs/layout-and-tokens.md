@@ -41,9 +41,9 @@ Shortcut hints display the configured `host shortcut` and `guest shortcut` dynam
 ```text
 [ AGENT ] claude-perithek │ claude │ tpl:zig.yaml        ▲ 2 apr │ ✕ 5 unread │ Alt+H menu · Alt+G vm
 ```
-In `VM` focus mode:
+In `VM` focus mode (when `open_approvals == 0` / `unread_count == 0`, zero counters render in `#4ade80` with `✓` instead of red `✕` / amber `▲`):
 ```text
-[  VM   ] claude-perithek │ claude │ tpl:zig.yaml        ▲ 0 apr │ ✕ 0 unread │ Alt+H menu · Alt+G agent
+[  VM   ] claude-perithek │ claude │ tpl:zig.yaml        ✓ 0 apr │ ✓ 0 unread │ Alt+H menu · Alt+G agent
 ```
 
 ### Narrow Width (`W < 80`)

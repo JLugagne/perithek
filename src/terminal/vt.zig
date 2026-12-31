@@ -65,9 +65,9 @@ pub const MouseEvent = struct {
 };
 
 /// Headless libghostty-vt emulator dedicated to one PTY.
-/// @implements(TRM-RND-001#75a59858)
-/// @implements(TRM-RND-001.I2#8453ee48)
-/// @implements(TRM-RND-001.I4#e092c347)
+/// @implements(TRM-RND-001#d9c15d5e)
+/// @implements(TRM-RND-001.I2#8271e72e)
+/// @implements(TRM-RND-001.I4#d56173be)
 /// @implements(TRM-RND-001.I5#14897ac3)
 /// @implements(TRM-RND-001.I6#04709488)
 pub const VtState = struct {
@@ -144,7 +144,7 @@ pub const VtState = struct {
     }
 
     /// Feed a PTY output chunk into the persistent VT stream parser.
-    /// @implements(TRM-RND-001#75a59858)
+    /// @implements(TRM-RND-001#d9c15d5e)
     pub fn feed(self: *VtState, bytes: []const u8) Error!void {
         var reply_buf: [pending_reply_capacity]u8 = undefined;
         var reply_len: usize = 0;
@@ -259,7 +259,7 @@ pub const VtState = struct {
     }
 
     /// Scroll the active VT viewport by a signed row delta (negative is up).
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn scrollViewport(self: *VtState, delta: isize) void {
         self.lock_state.acquire();
         defer self.lock_state.release();
@@ -300,7 +300,7 @@ pub const VtState = struct {
     }
 
     /// Encode clipboard/selection text for the PTY, honoring DEC 2004.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn encodePaste(self: *VtState, allocator: std.mem.Allocator, text: []const u8) Error![]u8 {
         const work = try allocator.dupe(u8, text);
         defer allocator.free(work);
@@ -319,7 +319,7 @@ pub const VtState = struct {
     }
 
     /// Encode a viewport mouse event using Ghostty's active mouse protocol.
-    /// @implements(TRM-RND-001.I4#e092c347)
+    /// @implements(TRM-RND-001.I4#d56173be)
     pub fn encodeMouse(self: *VtState, allocator: std.mem.Allocator, event: MouseEvent) Error![]u8 {
         const action: ghostty.input.MouseAction = switch (event.action) {
             .press => .press,
@@ -514,7 +514,7 @@ test "TRM-RND-001.I6 VT replies to DSR, DA and OSC 10/11 queries with defaults" 
 }
 
 test "TRM-RND-001.I4 VT tracks brackets, mouse, paste and mouse encoding" {
-    // @test(TRM-RND-001.I4#e092c347)
+    // @test(TRM-RND-001.I4#d56173be)
     const allocator = std.testing.allocator;
     var vt_state = try VtState.init(allocator, 80, 24);
     defer vt_state.deinit();
@@ -571,7 +571,7 @@ test "TRM-RND-001.I5 synchronized output toggles render hold on DEC 2026" {
 
 test "TRM-PTY-001.I4 and TRM-RND-001 clean VT reset clears screen, scrollback and modes" {
     // @test(TRM-PTY-001.I4#60493f4d)
-    // @test(TRM-RND-001.I4#e092c347)
+    // @test(TRM-RND-001.I4#d56173be)
     // @test(TRM-RND-001.I5#14897ac3)
     const allocator = std.testing.allocator;
     var vt_state = try VtState.init(allocator, 40, 5);
@@ -629,7 +629,7 @@ test "TRM-RND-001.I3 ghostty render state carries truecolor, palette and attribu
 }
 
 test "TRM-RND-001.I4 VT scrollback moves viewport and snaps to bottom" {
-    // @test(TRM-RND-001.I4#e092c347)
+    // @test(TRM-RND-001.I4#d56173be)
     const allocator = std.testing.allocator;
     var vt_state = try VtState.init(allocator, 20, 4);
     defer vt_state.deinit();
