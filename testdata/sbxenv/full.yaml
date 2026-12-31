@@ -9,6 +9,8 @@ kits:
   - go
   - zig
   - source: org/kit:latest
+    args:
+      mode: strict
 env:
   FOO: bar
 ports:
@@ -28,8 +30,10 @@ mcp:
     - name: web
       url: https://example.com/mcp
 args:
-  - --verbose
-entrypoint: /bin/bash
+  verbose:
+    default: "--verbose"
+    description: Verbose logging
+entrypoint: ["/bin/bash"]
 cmd: ["-lc", "echo hi"]
 sandboxOptions:
   cpus: 4

@@ -617,9 +617,11 @@ pub const Document = struct {
     pub fn setWorkspaceObject(self: *Document, allocator: std.mem.Allocator, path: []const u8, clone: bool) Error!void {
         const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         var item = try newMapping(allocator);
-        errdefer item.deinit(allocator);
+        var item_owned = true;
+        defer if (item_owned) item.deinit(allocator);
         try mappingSetOwned(allocator, &item.mapping, "path", try newStringScalar(allocator, path));
         try mappingSetOwned(allocator, &item.mapping, "clone", try newPlainScalar(allocator, if (clone) "true" else "false"));
+        item_owned = false;
         try mappingSetOwned(allocator, map, "workspace", item);
     }
 
@@ -634,26 +636,63 @@ pub const Document = struct {
                 .scalar => |s| s.text,
                 else => return error.InvalidSandboxOptions,
             };
-            if (!isAllowedSandboxOptionKey(key)) return error.InvalidSandboxOptions;
-            const text = switch (pair.value) {
-                .scalar => |s| s.text,
+            const kind = sandboxOptionKind(key) orelse return error.InvalidSandboxOptions;
+            const scalar = switch (pair.value) {
+                .scalar => |s| s,
                 else => return error.InvalidSandboxOptions,
             };
-            if (std.mem.eql(u8, key, "cpus")) options.cpus = try allocator.dupe(u8, text) else if (std.mem.eql(u8, key, "memory")) options.memory = try allocator.dupe(u8, text) else if (std.mem.eql(u8, key, "skills")) options.skills = try allocator.dupe(u8, text) else if (std.mem.eql(u8, key, "profile")) options.profile = try allocator.dupe(u8, text) else if (std.mem.eql(u8, key, "pullPolicy")) options.pull_policy = try allocator.dupe(u8, text) else if (std.mem.eql(u8, key, "template")) options.template = try allocator.dupe(u8, text) else if (std.mem.eql(u8, key, "fuse")) options.fuse = try allocator.dupe(u8, text);
+            switch (kind) {
+                .integer => {
+                    if (scalar.style != .plain) return error.InvalidSandboxOptions;
+                    try validatePositiveInteger(scalar.text);
+                },
+                .boolean => {
+                    if (scalar.style != .plain) return error.InvalidSandboxOptions;
+                    if (!isValidBooleanText(scalar.text)) return error.InvalidSandboxOptions;
+                },
+                .string => {
+                    if (containsControlChars(scalar.text)) return error.InvalidSandboxOptions;
+                },
+            }
+            if (std.mem.eql(u8, key, "cpus")) {
+                options.cpus = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "memory")) {
+                options.memory = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "skills")) {
+                options.skills = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "profile")) {
+                options.profile = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "pullPolicy")) {
+                options.pull_policy = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "template")) {
+                options.template = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "fuse")) {
+                options.fuse = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            }
         }
         return options;
     }
 
     /// Sets one valid scalar `sandboxOptions` key, never enabling writable env files.
     pub fn setSandboxOption(self: *Document, allocator: std.mem.Allocator, key: []const u8, value: []const u8) Error!void {
-        if (!isAllowedSandboxOptionKey(key)) return error.InvalidSandboxOptions;
+        const kind = sandboxOptionKind(key) orelse return error.InvalidSandboxOptions;
+        if (!std.mem.eql(u8, key, "writableEnvFiles")) {
+            switch (kind) {
+                .integer => try validatePositiveInteger(value),
+                .boolean => if (!isValidBooleanText(value)) return error.InvalidSandboxOptions,
+                .string => if (containsControlChars(value)) return error.InvalidSandboxOptions,
+            }
+        }
         const root_map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         const options_map = try ensureMappingKey(allocator, root_map, "sandboxOptions");
         if (std.mem.eql(u8, key, "writableEnvFiles")) {
             try mappingSetOwned(allocator, options_map, key, try newPlainScalar(allocator, "false"));
             return;
         }
-        try mappingSetOwned(allocator, options_map, key, try newPlainScalar(allocator, value));
+        switch (kind) {
+            .integer, .boolean => try mappingSetOwned(allocator, options_map, key, try newPlainScalar(allocator, value)),
+            .string => try mappingSetOwned(allocator, options_map, key, try newStringScalar(allocator, value)),
+        }
     }
 
     /// Reads `env` key/value string pairs in source order.
@@ -719,7 +758,8 @@ pub const Document = struct {
     pub fn setPorts(self: *Document, allocator: std.mem.Allocator, port_list: []const PortMapping) Error!void {
         const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         var seq_value = try newSequence(allocator);
-        errdefer seq_value.deinit(allocator);
+        var seq_owned = true;
+        defer if (seq_owned) seq_value.deinit(allocator);
         for (port_list) |port| {
             var item = try buildPortValue(allocator, port);
             seq_value.sequence.items.append(allocator, item) catch {
@@ -727,6 +767,7 @@ pub const Document = struct {
                 return error.OutOfMemory;
             };
         }
+        seq_owned = false;
         try mappingSetOwned(allocator, map, "ports", seq_value);
     }
 
@@ -757,7 +798,8 @@ pub const Document = struct {
     pub fn setKits(self: *Document, allocator: std.mem.Allocator, kit_list: []const Kit) Error!void {
         const map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         var seq_value = try newSequence(allocator);
-        errdefer seq_value.deinit(allocator);
+        var seq_owned = true;
+        defer if (seq_owned) seq_value.deinit(allocator);
         for (kit_list) |kit| {
             var item = try buildKitValue(allocator, kit);
             seq_value.sequence.items.append(allocator, item) catch {
@@ -765,6 +807,7 @@ pub const Document = struct {
                 return error.OutOfMemory;
             };
         }
+        seq_owned = false;
         try mappingSetOwned(allocator, map, "kits", seq_value);
     }
 
@@ -853,7 +896,8 @@ pub const Document = struct {
         const root_map = asMappingMut(&self.root) orelse return error.MalformedYaml;
         const mcp_map = try ensureMappingKey(allocator, root_map, "mcp");
         var seq_value = try newSequence(allocator);
-        errdefer seq_value.deinit(allocator);
+        var seq_owned = true;
+        defer if (seq_owned) seq_value.deinit(allocator);
         for (servers) |server| {
             var item = try buildMcpServerValue(allocator, server);
             seq_value.sequence.items.append(allocator, item) catch {
@@ -861,6 +905,7 @@ pub const Document = struct {
                 return error.OutOfMemory;
             };
         }
+        seq_owned = false;
         try mappingSetOwned(allocator, mcp_map, "servers", seq_value);
     }
 
@@ -896,6 +941,7 @@ pub const Document = struct {
 pub fn validateTemplateFilename(name: []const u8) Error!void {
     if (name.len == 0) return error.InvalidTemplateHeader;
     if (std.mem.eql(u8, name, ".")) return error.InvalidTemplateHeader;
+    if (std.mem.eql(u8, name, ".yaml") or std.mem.eql(u8, name, ".yml")) return error.InvalidTemplateHeader;
     if (name[0] == '-') return error.InvalidTemplateHeader;
     if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidTemplateHeader;
     if (std.mem.indexOfScalar(u8, name, '\\') != null) return error.InvalidTemplateHeader;
@@ -959,36 +1005,65 @@ fn emitValueBytes(allocator: std.mem.Allocator, value: *const Value) Error![]u8 
     return buf.list.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
 
+fn sandboxOptionKind(key: []const u8) ?enum { integer, boolean, string } {
+    if (std.mem.eql(u8, key, "cpus")) return .integer;
+    if (std.mem.eql(u8, key, "memory") or std.mem.eql(u8, key, "skills") or
+        std.mem.eql(u8, key, "profile") or std.mem.eql(u8, key, "pullPolicy") or
+        std.mem.eql(u8, key, "template")) return .string;
+    if (std.mem.eql(u8, key, "fuse") or std.mem.eql(u8, key, "gpu") or
+        std.mem.eql(u8, key, "display") or std.mem.eql(u8, key, "writableEnvFiles")) return .boolean;
+    return null;
+}
+
 fn isAllowedSandboxOptionKey(key: []const u8) bool {
-    const allowed = [_][]const u8{
-        "cpus", "memory", "skills",  "profile",          "pullPolicy", "template",
-        "fuse", "gpu",    "display", "writableEnvFiles",
-    };
-    for (allowed) |candidate| {
-        if (std.mem.eql(u8, key, candidate)) return true;
+    return sandboxOptionKind(key) != null;
+}
+
+fn validatePositiveInteger(text: []const u8) Error!void {
+    if (text.len == 0) return error.InvalidSandboxOptions;
+    if (text.len > 1 and text[0] == '0') return error.InvalidSandboxOptions;
+    for (text) |ch| {
+        if (!std.ascii.isDigit(ch)) return error.InvalidSandboxOptions;
     }
-    return false;
+    const parsed = std.fmt.parseInt(u64, text, 10) catch return error.InvalidSandboxOptions;
+    if (parsed == 0) return error.InvalidSandboxOptions;
+}
+
+fn isValidBooleanText(text: []const u8) bool {
+    return std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false");
 }
 
 fn validateSandboxOptionsRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
     _ = allocator;
     const map = asMappingMut(root) orelse return error.MalformedYaml;
-    const value = mappingGetConst(map, "sandboxOptions") orelse return;
-    const options_map = asMappingConst(value) orelse return error.InvalidSandboxOptions;
+    const value = mappingGetMut(map, "sandboxOptions") orelse return;
+    const options_map = asMappingMut(value) orelse return error.InvalidSandboxOptions;
     for (options_map.pairs.items) |*pair| {
         const key = switch (pair.key) {
             .scalar => |s| s.text,
             else => return error.InvalidSandboxOptions,
         };
-        if (!isAllowedSandboxOptionKey(key)) return error.InvalidSandboxOptions;
-        if (std.mem.eql(u8, key, "gpu") or std.mem.eql(u8, key, "display")) continue;
-        switch (pair.value) {
-            .scalar => {},
+        const kind = sandboxOptionKind(key) orelse return error.InvalidSandboxOptions;
+        const scalar = switch (pair.value) {
+            .scalar => |*s| s,
             else => return error.InvalidSandboxOptions,
+        };
+        switch (kind) {
+            .integer => {
+                try validatePositiveInteger(scalar.text);
+                scalar.style = .plain;
+            },
+            .boolean => {
+                if (!isValidBooleanText(scalar.text)) return error.InvalidSandboxOptions;
+                scalar.style = .plain;
+            },
+            .string => {
+                if (containsControlChars(scalar.text)) return error.InvalidSandboxOptions;
+                scalar.style = if (lookupStringNeedsQuoting(scalar.text)) .single_quoted else .plain;
+            },
         }
     }
 }
-
 fn validatePortNumber(text: []const u8) Error!void {
     if (text.len == 0) return error.InvalidPort;
     for (text) |ch| {
@@ -1113,15 +1188,17 @@ fn buildPortValue(allocator: std.mem.Allocator, port: PortMapping) Error!Value {
     try validatePortNumber(port.sandbox);
     if (port.host) |h| try validatePortNumber(h);
     if (port.host_ip) |ip| try validateHostIpScalar(ip);
-    if (port.protocol) |proto| {
-        if (!std.ascii.eqlIgnoreCase(proto, "tcp") and !std.ascii.eqlIgnoreCase(proto, "udp")) return error.InvalidPort;
-    }
+    const normalized_protocol: ?[]const u8 = if (port.protocol) |proto| blk: {
+        if (std.ascii.eqlIgnoreCase(proto, "tcp")) break :blk "tcp";
+        if (std.ascii.eqlIgnoreCase(proto, "udp")) break :blk "udp";
+        return error.InvalidPort;
+    } else null;
     var item = try newMapping(allocator);
     errdefer item.deinit(allocator);
     try mappingSetOwned(allocator, &item.mapping, "sandbox", try newPlainScalar(allocator, port.sandbox));
     if (port.host) |h| try mappingSetOwned(allocator, &item.mapping, "host", try newPlainScalar(allocator, h));
     if (port.host_ip) |ip| try mappingSetOwned(allocator, &item.mapping, "hostIP", try newPlainScalar(allocator, ip));
-    if (port.protocol) |proto| try mappingSetOwned(allocator, &item.mapping, "protocol", try newPlainScalar(allocator, proto));
+    if (normalized_protocol) |proto| try mappingSetOwned(allocator, &item.mapping, "protocol", try newPlainScalar(allocator, proto));
     return item;
 }
 
@@ -1133,7 +1210,8 @@ fn normalizePortsInRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
         else => return error.InvalidPort,
     };
     var normalized = try newSequence(allocator);
-    errdefer normalized.deinit(allocator);
+    var normalized_owned = true;
+    defer if (normalized_owned) normalized.deinit(allocator);
     for (seq.items.items) |*item| {
         var port = try parsePortEntry(allocator, item);
         defer port.deinit(allocator);
@@ -1143,7 +1221,25 @@ fn normalizePortsInRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
             return error.OutOfMemory;
         };
     }
+    normalized_owned = false;
     try mappingSetOwned(allocator, map, "ports", normalized);
+}
+
+fn validateKitArgs(value: *const Value) Error!void {
+    const map = switch (value.*) {
+        .mapping => |*m| m,
+        else => return error.InvalidKit,
+    };
+    for (map.pairs.items) |*pair| {
+        switch (pair.key) {
+            .scalar => |s| if (containsControlChars(s.text)) return error.InvalidKit,
+            else => return error.InvalidKit,
+        }
+        switch (pair.value) {
+            .scalar => |s| if (containsControlChars(s.text)) return error.InvalidKit,
+            else => return error.InvalidKit,
+        }
+    }
 }
 
 fn parseKitEntry(allocator: std.mem.Allocator, value: *const Value) Error!Kit {
@@ -1170,6 +1266,7 @@ fn parseKitEntry(allocator: std.mem.Allocator, value: *const Value) Error!Kit {
                     if (text.len == 0 or containsControlChars(text)) return error.InvalidKit;
                     source_text = text;
                 } else if (std.mem.eql(u8, key, "args")) {
+                    try validateKitArgs(&pair.value);
                     args_clone = try cloneValue(allocator, &pair.value);
                 } else return error.InvalidKit;
             }
@@ -1187,6 +1284,9 @@ fn buildKitValue(allocator: std.mem.Allocator, kit: Kit) Error!Value {
     var item = try newMapping(allocator);
     errdefer item.deinit(allocator);
     try mappingSetOwned(allocator, &item.mapping, "source", try newStringScalar(allocator, kit.source));
+    if (kit.args) |*args| {
+        try validateKitArgs(args);
+    }
     const args_copy = try cloneValue(allocator, &kit.args.?);
     try mappingSetOwned(allocator, &item.mapping, "args", args_copy);
     return item;
@@ -1212,7 +1312,8 @@ fn normalizeKitsInRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
         };
     }
     var normalized = try newSequence(allocator);
-    errdefer normalized.deinit(allocator);
+    var normalized_owned = true;
+    defer if (normalized_owned) normalized.deinit(allocator);
     for (kits.items) |kit| {
         var built = try buildKitValue(allocator, kit);
         normalized.sequence.items.append(allocator, built) catch {
@@ -1220,6 +1321,7 @@ fn normalizeKitsInRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
             return error.OutOfMemory;
         };
     }
+    normalized_owned = false;
     try mappingSetOwned(allocator, map, "kits", normalized);
 }
 
@@ -1279,7 +1381,7 @@ fn parseMcpServerItem(allocator: std.mem.Allocator, value: *const Value, legacy_
     }
     const name_value = name_text orelse return error.InvalidMcpServer;
     if (name_value.len == 0 or containsControlChars(name_value)) return error.InvalidMcpServer;
-    if (command_text == null and url_text == null) return error.InvalidMcpServer;
+    if ((command_text == null) == (url_text == null)) return error.InvalidMcpServer;
 
     const name_copy = allocator.dupe(u8, name_value) catch return error.OutOfMemory;
     errdefer allocator.free(name_copy);
@@ -1336,7 +1438,7 @@ fn buildMcpServerValue(allocator: std.mem.Allocator, server: McpServer) Error!Va
     if (server.url) |url| {
         if (url.len == 0 or containsControlChars(url)) return error.InvalidMcpServer;
     }
-    if (server.command == null and server.url == null) return error.InvalidMcpServer;
+    if ((server.command == null) == (server.url == null)) return error.InvalidMcpServer;
     if (server.args) |*args| try validateMcpArgs(allocator, args);
     var item = try newMapping(allocator);
     errdefer item.deinit(allocator);
@@ -1361,7 +1463,8 @@ fn normalizeMcpInRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
         allocator.free(servers);
     }
     var normalized = try newSequence(allocator);
-    errdefer normalized.deinit(allocator);
+    var normalized_owned = true;
+    defer if (normalized_owned) normalized.deinit(allocator);
     for (servers) |server| {
         var built = try buildMcpServerValue(allocator, server);
         normalized.sequence.items.append(allocator, built) catch {
@@ -1369,6 +1472,7 @@ fn normalizeMcpInRoot(allocator: std.mem.Allocator, root: *Value) Error!void {
             return error.OutOfMemory;
         };
     }
+    normalized_owned = false;
     try mappingSetOwned(allocator, mcp_map, "servers", normalized);
 }
 
@@ -2221,7 +2325,10 @@ test "FLD-STR-001.I5 fixture round-trip preserves all sections, workspace clone,
     try std.testing.expect(std.mem.indexOf(u8, out, "ports:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "mcp:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "args:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint: /bin/bash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "verbose:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint: /bin/bash") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"/bin/bash\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "cmd:") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "writableEnvFiles: false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "writableEnvFiles: true") == null);
@@ -2285,7 +2392,7 @@ test "FLD-STR-001.I5 validates template header filenames" {
     // @test(FLD-STR-001.I5#a175150d)
     try validateTemplateFilename("team.yaml");
     const invalid = [_][]const u8{
-        "", "/team.yaml", "../team.yaml", "a..b", "-team.yaml", "sub/team.yaml", "bad\x01.yaml", "bad\xC2\x80.yaml",
+        "", ".yaml", ".yml", "/team.yaml", "../team.yaml", "a..b", "-team.yaml", "sub/team.yaml", "bad\x01.yaml", "bad\xC2\x80.yaml",
     };
     for (invalid) |name| {
         try std.testing.expectError(error.InvalidTemplateHeader, validateTemplateFilename(name));
@@ -2700,6 +2807,10 @@ test "FLD-STR-001.I8 structured codec reads and serializes verified sbx v0.54.1 
     try std.testing.expectEqualStrings("go", kits[0].source);
     try std.testing.expect(kits[0].args == null);
     try std.testing.expectEqualStrings("org/kit:latest", kits[2].source);
+    switch (kits[2].args.?) {
+        .mapping => {},
+        else => return error.TestUnexpectedResult,
+    }
 
     const servers = try doc.mcpServers(allocator);
     defer {
@@ -2797,16 +2908,46 @@ test "FLD-STR-001.I8 converts legacy port shorthand and mcp mapping and validate
     try std.testing.expectEqualStrings("docs", servers[0].name);
     try std.testing.expectEqualStrings("docs-mcp", servers[0].command.?);
 
+    // Protocol is normalized to lowercase consistently with parsePortEntry.
+    var upper_proto = try Document.parse(allocator, "ports:\n  - sandbox: 80\n    protocol: TCP\n");
+    defer upper_proto.deinit(allocator);
+    const upper_out = try upper_proto.serialize(allocator);
+    defer allocator.free(upper_out);
+    try std.testing.expect(std.mem.indexOf(u8, upper_out, "protocol: tcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upper_out, "protocol: TCP") == null);
+    var upper_reparsed = try Document.parse(allocator, upper_out);
+    defer upper_reparsed.deinit(allocator);
+    const upper_ports = try upper_reparsed.ports(allocator);
+    defer {
+        for (upper_ports) |*port| port.deinit(allocator);
+        allocator.free(upper_ports);
+    }
+    try std.testing.expectEqualStrings("tcp", upper_ports[0].protocol.?);
+
     const invalid_docs = [_][]const u8{
         "sandboxOptions:\n  network: strict\n",
         "ports:\n  - host: 8080\n",
         "ports:\n  - sandbox: 80\n    bogus: 1\n",
         "ports:\n  - sandbox: 99999\n",
         "kits:\n  - args: [x]\n",
+        "kits:\n  - source: go\n    args: [x]\n",
+        "kits:\n  - source: go\n    args: mode\n",
+        "kits:\n  - source: go\n    args:\n      mode:\n        nested: strict\n",
+        "kits:\n  - source: go\n    args:\n      \"bad\\u0001\": strict\n",
+        "kits:\n  - source: go\n    args:\n      mode: \"bad\\u0001\"\n",
         "kits:\n  - source: go\n    bogus: true\n",
         "mcp:\n  servers:\n    - command: docs\n",
         "mcp:\n  servers:\n    - name: docs\n      bogus: 1\n",
         "mcp:\n  servers:\n    - name: docs\n",
+        "mcp:\n  servers:\n    - name: docs\n      command: docs-mcp\n      url: https://example.com/mcp\n",
+        "sandboxOptions:\n  cpus: 0\n",
+        "sandboxOptions:\n  cpus: -1\n",
+        "sandboxOptions:\n  cpus: 4.5\n",
+        "sandboxOptions:\n  cpus: four\n",
+        "sandboxOptions:\n  fuse: [true]\n",
+        "sandboxOptions:\n  gpu: {}\n",
+        "sandboxOptions:\n  display: \"maybe\"\n",
+        "sandboxOptions:\n  memory: \"bad\\u0001g\"\n",
     };
     for (invalid_docs) |text| {
         var bad = try Document.parse(allocator, text);
@@ -2817,6 +2958,30 @@ test "FLD-STR-001.I8 converts legacy port shorthand and mcp mapping and validate
             return error.TestUnexpectedResult;
         } else |_| {}
     }
+
+    // Explicit negative test: mcp.servers[] cannot specify both command and url.
+    var both_doc = try Document.parse(
+        allocator,
+        "mcp:\n  servers:\n    - name: docs\n      command: docs-mcp\n      url: https://example.com/mcp\n",
+    );
+    defer both_doc.deinit(allocator);
+    try std.testing.expectError(error.InvalidMcpServer, both_doc.mcpServers(allocator));
+    try std.testing.expectError(error.InvalidMcpServer, both_doc.serialize(allocator));
+
+    // Quoted integer/boolean styles are normalized to plain scalars for sbx.
+    var quoted_styles = try Document.parse(
+        allocator,
+        "sandboxOptions:\n  cpus: \"4\"\n  memory: \"8g\"\n  fuse: \"true\"\n  gpu: \"false\"\n",
+    );
+    defer quoted_styles.deinit(allocator);
+    const normalized = try quoted_styles.serialize(allocator);
+    defer allocator.free(normalized);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "cpus: 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "cpus: \"4\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "fuse: true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "fuse: \"true\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "gpu: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "gpu: \"false\"") == null);
 }
 
 test "FLD-STR-001.I8 structured setters write workspace env ports kits secrets and mcp then preserve untouched sections" {
@@ -2837,22 +3002,26 @@ test "FLD-STR-001.I8 structured setters write workspace env ports kits secrets a
     try doc.setSandboxOption(allocator, "template", "ghcr.io/example/team");
     try doc.setSandboxOption(allocator, "fuse", "true");
     try doc.setEnvVar(allocator, "TOKEN_NAME", "value");
-    var port1 = PortMapping{ .sandbox = try allocator.dupe(u8, "8080"), .host = try allocator.dupe(u8, "8080"), .protocol = try allocator.dupe(u8, "tcp") };
+    var port1 = PortMapping{ .sandbox = try allocator.dupe(u8, "8080"), .host = try allocator.dupe(u8, "8080"), .protocol = try allocator.dupe(u8, "TCP") };
     defer port1.deinit(allocator);
     try doc.setPorts(allocator, &.{port1});
-    var kit_args = try newSequence(allocator);
-    errdefer kit_args.deinit(allocator);
-    try kit_args.sequence.items.append(allocator, try newStringScalar(allocator, "mode=strict"));
+    var kit_args = try newMapping(allocator);
+    var kit_args_owned = true;
+    defer if (kit_args_owned) kit_args.deinit(allocator);
+    try mappingSetOwned(allocator, &kit_args.mapping, "mode", try newStringScalar(allocator, "strict"));
     var kit1 = Kit{ .source = try allocator.dupe(u8, "org/kit:latest"), .args = kit_args };
+    kit_args_owned = false;
     defer kit1.deinit(allocator);
     var kit2 = Kit{ .source = try allocator.dupe(u8, "go") };
     defer kit2.deinit(allocator);
     try doc.setKits(allocator, &.{ kit1, kit2 });
     try doc.upsertRefSecret(allocator, "api", "vault://api");
     var srv_args = try newSequence(allocator);
-    errdefer srv_args.deinit(allocator);
+    var srv_args_owned = true;
+    defer if (srv_args_owned) srv_args.deinit(allocator);
     try srv_args.sequence.items.append(allocator, try newStringScalar(allocator, "--stdio"));
     var server = McpServer{ .name = try allocator.dupe(u8, "docs"), .command = try allocator.dupe(u8, "docs-mcp"), .args = srv_args };
+    srv_args_owned = false;
     defer server.deinit(allocator);
     try doc.setMcpServers(allocator, &.{server});
     try doc.setWritableEnvFilesFalse(allocator);
@@ -2866,10 +3035,11 @@ test "FLD-STR-001.I8 structured setters write workspace env ports kits secrets a
     const out = try doc.serialize(allocator);
     defer allocator.free(out);
     for ([_][]const u8{
-        "clone: true",               "cpus: 4",                     "memory: 8g",           "skills: readonly",           "profile: strict",
-        "pullPolicy: missing",       "fuse: true",                  "TOKEN_NAME: value",    "sandbox: 8080",              "source: org/kit:latest",
-        "name: docs",                "command: docs-mcp",           "ref: vault://api",     "marker: lifecycle-sentinel", "marker: mounts-sentinel",
-        "marker: bindings-sentinel", "marker: registries-sentinel", "marker: gpu-sentinel", "marker: display-sentinel",   "writableEnvFiles: false",
+        "clone: true",                "cpus: 4",                 "memory: 8g",                "skills: readonly",            "profile: strict",
+        "pullPolicy: missing",        "fuse: true",              "TOKEN_NAME: value",         "sandbox: 8080",               "protocol: tcp",
+        "source: org/kit:latest",     "mode: strict",            "name: docs",                "command: docs-mcp",           "ref: vault://api",
+        "marker: lifecycle-sentinel", "marker: mounts-sentinel", "marker: bindings-sentinel", "marker: registries-sentinel", "marker: gpu-sentinel",
+        "marker: display-sentinel",   "writableEnvFiles: false",
     }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
     }
@@ -2915,28 +3085,31 @@ test "FLD-STR-001.I8 property: randomized structured sections serialize strictly
             }
             defer for (&ports_buf) |*port| port.deinit(allocator);
             try doc.setPorts(allocator, &ports_buf);
-            var arg_node = try newSequence(allocator);
-            errdefer arg_node.deinit(allocator);
-            const arg_text = try std.fmt.allocPrint(allocator, "iter={d}", .{iter});
+            var arg_node = try newMapping(allocator);
+            var arg_owned = true;
+            defer if (arg_owned) arg_node.deinit(allocator);
+            const arg_text = try std.fmt.allocPrint(allocator, "iter-{d}", .{iter});
             defer allocator.free(arg_text);
-            try arg_node.sequence.items.append(allocator, try newStringScalar(allocator, arg_text));
+            try mappingSetOwned(allocator, &arg_node.mapping, "iter", try newStringScalar(allocator, arg_text));
+            const include_args = rng.boolean();
             var kit = Kit{
                 .source = try std.fmt.allocPrint(allocator, "kit-{d}", .{iter}),
-                .args = if (rng.boolean()) arg_node else null,
+                .args = if (include_args) arg_node else null,
             };
+            if (include_args) arg_owned = false;
             defer kit.deinit(allocator);
-            if (kit.args == null) arg_node.deinit(allocator);
             try doc.setKits(allocator, &.{kit});
             const server_name = try std.fmt.allocPrint(allocator, "srv-{d}", .{iter});
             defer allocator.free(server_name);
-            const command = try std.fmt.allocPrint(allocator, "cmd-{d}", .{iter});
-            defer allocator.free(command);
             var server = McpServer{
                 .name = try allocator.dupe(u8, server_name),
-                .command = try allocator.dupe(u8, command),
             };
             defer server.deinit(allocator);
-            if (rng.boolean()) server.url = try std.fmt.allocPrint(allocator, "https://host-{d}.example.com/mcp", .{iter});
+            if (rng.boolean()) {
+                server.command = try std.fmt.allocPrint(allocator, "cmd-{d}", .{iter});
+            } else {
+                server.url = try std.fmt.allocPrint(allocator, "https://host-{d}.example.com/mcp", .{iter});
+            }
             try doc.setMcpServers(allocator, &.{server});
             const env_key = try std.fmt.allocPrint(allocator, "PROP_{d}", .{iter});
             defer allocator.free(env_key);
@@ -2964,9 +3137,82 @@ test "FLD-STR-001.I8 property: randomized structured sections serialize strictly
                 allocator.free(servers);
             }
             try std.testing.expectEqual(@as(usize, 1), servers.len);
+            try std.testing.expectEqual(servers[0].command == null, servers[0].url != null);
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "FLD-STR-001.I8 decodes fixture top-level args mapping keeping untouched user sections" {
+    // @test(FLD-STR-001.I8#cef71b7e)
+    const allocator = std.testing.allocator;
+    const text =
+        \\schemaVersion: "1"
+        \\name: env-args
+        \\agent: claude
+        \\args:
+        \\  channel:
+        \\    default: stable
+        \\entrypoint: ["/bin/bash"]
+        \\sandboxOptions:
+        \\  cpus: 2
+        \\  fuse: false
+        \\  gpu: false
+        \\  display: false
+        \\  writableEnvFiles: false
+        \\
+    ;
+    var doc = try Document.parse(allocator, text);
+    defer doc.deinit(allocator);
+    const out = try doc.serialize(allocator);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "channel:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "default: stable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "entrypoint:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"/bin/bash\"") != null);
+}
+
+test "FLD-STR-001.I8 sandboxOptions reader rejects invalid styles types and control chars" {
+    // @test(FLD-STR-001.I8#cef71b7e)
+    const allocator = std.testing.allocator;
+    const bad_docs = [_][]const u8{
+        "sandboxOptions:\n  cpus: \"4\"\n",
+        "sandboxOptions:\n  cpus: 0\n",
+        "sandboxOptions:\n  cpus: -2\n",
+        "sandboxOptions:\n  fuse: \"true\"\n",
+        "sandboxOptions:\n  fuse: yes\n",
+        "sandboxOptions:\n  gpu: {}\n",
+        "sandboxOptions:\n  display: [true]\n",
+        "sandboxOptions:\n  memory: \"8\\u0001g\"\n",
+    };
+    for (bad_docs) |text| {
+        var bad = try Document.parse(allocator, text);
+        defer bad.deinit(allocator);
+        try std.testing.expectError(error.InvalidSandboxOptions, bad.sandboxOptions(allocator));
+    }
+
+    var valid = try Document.parse(allocator, "sandboxOptions:\n  cpus: 4\n  fuse: true\n  gpu: false\n  display: false\n  writableEnvFiles: false\n  template: \"true\"\n");
+    defer valid.deinit(allocator);
+    var opts = try valid.sandboxOptions(allocator);
+    defer opts.deinit(allocator);
+    try std.testing.expectEqualStrings("4", opts.cpus.?);
+    try std.testing.expectEqualStrings("true", opts.fuse.?);
+    try std.testing.expectEqualStrings("true", opts.template.?);
+
+    var setter_doc = try Document.initEmpty(allocator);
+    defer setter_doc.deinit(allocator);
+    try setter_doc.setSandboxOption(allocator, "gpu", "false");
+    try setter_doc.setSandboxOption(allocator, "display", "true");
+    try std.testing.expectError(error.InvalidSandboxOptions, setter_doc.setSandboxOption(allocator, "cpus", "0"));
+    try std.testing.expectError(error.InvalidSandboxOptions, setter_doc.setSandboxOption(allocator, "cpus", "four"));
+    try std.testing.expectError(error.InvalidSandboxOptions, setter_doc.setSandboxOption(allocator, "fuse", "yes"));
+    try std.testing.expectError(error.InvalidSandboxOptions, setter_doc.setSandboxOption(allocator, "memory", "8\x01g"));
+    try setter_doc.setSandboxOption(allocator, "memory", "true");
+    const setter_out = try setter_doc.serialize(allocator);
+    defer allocator.free(setter_out);
+    try std.testing.expect(std.mem.indexOf(u8, setter_out, "gpu: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, setter_out, "display: true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, setter_out, "memory: 'true'") != null);
 }
 
 test "FLD-STR-001.I8 OOM: structured codec parse serialize setters and fixture normalization clean up" {
@@ -2974,7 +3220,63 @@ test "FLD-STR-001.I8 OOM: structured codec parse serialize setters and fixture n
     const allocator = std.testing.allocator;
     const full = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "testdata/sbxenv/full.yaml", allocator, .limited(1024 * 1024));
     defer allocator.free(full);
-    const Runner = struct {
+
+    const FreshRunner = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var doc = try Document.initEmpty(a);
+            defer doc.deinit(a);
+            try doc.setSchemaVersion(a, "1");
+            try doc.setName(a, "structured");
+            try doc.setAgent(a, "claude");
+            try doc.setWorkspaceObject(a, ".", true);
+            try doc.setSandboxOption(a, "cpus", "4");
+            try doc.setSandboxOption(a, "memory", "8g");
+            try doc.setSandboxOption(a, "skills", "readonly");
+            try doc.setSandboxOption(a, "profile", "strict");
+            try doc.setSandboxOption(a, "pullPolicy", "missing");
+            try doc.setSandboxOption(a, "template", "ghcr.io/example/team");
+            try doc.setSandboxOption(a, "fuse", "true");
+            try doc.setSandboxOption(a, "gpu", "false");
+            try doc.setSandboxOption(a, "display", "false");
+            try doc.setSandboxOption(a, "writableEnvFiles", "true");
+            try doc.setEnvVar(a, "TOKEN_NAME", "value");
+            var port = PortMapping{ .sandbox = try a.dupe(u8, "8080") };
+            defer port.deinit(a);
+            port.host = try a.dupe(u8, "8080");
+            port.protocol = try a.dupe(u8, "TCP");
+            try doc.setPorts(a, &.{port});
+            var kit_args = try newMapping(a);
+            var kit_args_owned = true;
+            defer if (kit_args_owned) kit_args.deinit(a);
+            try mappingSetOwned(a, &kit_args.mapping, "mode", try newStringScalar(a, "strict"));
+            var kit = Kit{ .source = try a.dupe(u8, "org/kit:latest"), .args = kit_args };
+            kit_args_owned = false;
+            defer kit.deinit(a);
+            try doc.setKits(a, &.{kit});
+            try doc.upsertRefSecret(a, "api", "vault://api");
+            var srv_args = try newSequence(a);
+            var srv_args_owned = true;
+            defer if (srv_args_owned) srv_args.deinit(a);
+            const arg_scalar = try newStringScalar(a, "--stdio");
+            srv_args.sequence.items.append(a, arg_scalar) catch |err| {
+                var tmp = arg_scalar;
+                tmp.deinit(a);
+                return err;
+            };
+            var server = McpServer{ .name = try a.dupe(u8, "docs") };
+            defer server.deinit(a);
+            server.command = try a.dupe(u8, "docs-mcp");
+            server.args = srv_args;
+            srv_args_owned = false;
+            try doc.setMcpServers(a, &.{server});
+            try doc.setWritableEnvFilesFalse(a);
+            const out = try doc.serialize(a);
+            defer a.free(out);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, FreshRunner.run, .{});
+
+    const FixtureRunner = struct {
         fn run(a: std.mem.Allocator, text: []const u8) !void {
             var doc = try Document.parse(a, text);
             defer doc.deinit(a);
@@ -3004,5 +3306,5 @@ test "FLD-STR-001.I8 OOM: structured codec parse serialize setters and fixture n
             defer a.free(out);
         }
     };
-    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{full});
+    try std.testing.checkAllAllocationFailures(allocator, FixtureRunner.run, .{full});
 }

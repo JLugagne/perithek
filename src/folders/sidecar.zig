@@ -421,10 +421,15 @@ pub fn resolveTemplateFilename(allocator: std.mem.Allocator, io: std.Io, sbxenv_
     return null;
 }
 
-fn templateStem(template_filename: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, template_filename, ".yaml")) return template_filename[0 .. template_filename.len - 5];
-    if (std.mem.endsWith(u8, template_filename, ".yml")) return template_filename[0 .. template_filename.len - 4];
-    return template_filename;
+fn templateStem(template_filename: []const u8) Error![]const u8 {
+    const stem = if (std.mem.endsWith(u8, template_filename, ".yaml"))
+        template_filename[0 .. template_filename.len - 5]
+    else if (std.mem.endsWith(u8, template_filename, ".yml"))
+        template_filename[0 .. template_filename.len - 4]
+    else
+        template_filename;
+    if (stem.len == 0) return error.InvalidTemplate;
+    return stem;
 }
 
 fn joinTemplatesSibling(allocator: std.mem.Allocator, templates_dir: []const u8, stem: []const u8) Error![]u8 {
@@ -491,7 +496,7 @@ pub fn loadEffectivePolicies(
     if (effective_template) |tpl| {
         if (templates_dir) |dir_path| {
             if (dir_path.len > 0) {
-                const sibling = try joinTemplatesSibling(allocator, dir_path, templateStem(tpl));
+                const sibling = try joinTemplatesSibling(allocator, dir_path, try templateStem(tpl));
                 defer allocator.free(sibling);
                 var inherited_opt = try readAtImpl(io, allocator, sibling);
                 defer if (inherited_opt) |*inherited| inherited.deinit(allocator);
@@ -515,6 +520,11 @@ fn validateSyncInputs(sandbox_name: []const u8, policies: *const Policies) Error
     try validatePoliciesStrict(policies);
 }
 
+fn scopeTokenMatches(value: []const u8, token: []const u8) bool {
+    if (std.mem.eql(u8, value, token)) return true;
+    return value.len > token.len and std.mem.startsWith(u8, value, token) and value[token.len] == ':';
+}
+
 fn ruleIsSandboxScopedNetwork(rule: *const sandbox.backend.PolicyRule, sandbox_name: []const u8) bool {
     if (!std.ascii.eqlIgnoreCase(rule.resource_type, "network")) return false;
     if (rule.status) |status| {
@@ -526,17 +536,16 @@ fn ruleIsSandboxScopedNetwork(rule: *const sandbox.backend.PolicyRule, sandbox_n
         }
     }
     if (rule.layer) |layer| {
-        if (std.mem.startsWith(u8, layer, "kit") or std.mem.startsWith(u8, layer, "org") or std.mem.startsWith(u8, layer, "global")) return false;
+        if (scopeTokenMatches(layer, "kit") or scopeTokenMatches(layer, "org") or scopeTokenMatches(layer, "global")) return false;
     }
     if (rule.policy_name) |name| {
-        if (std.mem.startsWith(u8, name, "kit:")) return false;
+        if (std.mem.startsWith(u8, name, "kit:") or std.mem.startsWith(u8, name, "org:")) return false;
     }
     if (rule.id) |id| {
-        if (std.mem.startsWith(u8, id, "kit:")) return false;
+        if (std.mem.startsWith(u8, id, "kit:") or std.mem.startsWith(u8, id, "org:")) return false;
     }
     const scope = rule.scope orelse return false;
-    if (std.mem.eql(u8, scope, "global") or std.mem.eql(u8, scope, "org") or std.mem.eql(u8, scope, "kit")) return false;
-    if (std.mem.startsWith(u8, scope, "kit:") or std.mem.startsWith(u8, scope, "org:") or std.mem.startsWith(u8, scope, "global:")) return false;
+    if (scopeTokenMatches(scope, "global") or scopeTokenMatches(scope, "org") or scopeTokenMatches(scope, "kit")) return false;
     if (std.mem.startsWith(u8, scope, "sandbox:")) {
         return std.mem.eql(u8, scope["sandbox:".len..], sandbox_name);
     }
@@ -719,11 +728,14 @@ pub fn readOnlyMountIfInsideWorkspace(
         std.Io.Dir.cwd().realPathFile(io, path, &sidecar_buf) catch return error.ReadFailed;
     const sidecar_real = sidecar_buf[0..sidecar_n];
 
+    const sbxenv_dir = std.fs.path.dirname(sbxenv_path) orelse ".";
+    const resolved_workspace = std.fs.path.resolveAlloc(allocator, &.{ sbxenv_dir, workspace_path }) catch return error.OutOfMemory;
+    defer allocator.free(resolved_workspace);
     var workspace_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const workspace_n = if (std.fs.path.isAbsolute(workspace_path))
-        std.Io.Dir.realPathFileAbsolute(io, workspace_path, &workspace_buf) catch return error.ReadFailed
+    const workspace_n = if (std.fs.path.isAbsolute(resolved_workspace))
+        std.Io.Dir.realPathFileAbsolute(io, resolved_workspace, &workspace_buf) catch return error.ReadFailed
     else
-        std.Io.Dir.cwd().realPathFile(io, workspace_path, &workspace_buf) catch return error.ReadFailed;
+        std.Io.Dir.cwd().realPathFile(io, resolved_workspace, &workspace_buf) catch return error.ReadFailed;
     const workspace_real = workspace_buf[0..workspace_n];
 
     const inside = if (std.mem.eql(u8, workspace_real, "/"))
@@ -877,13 +889,19 @@ test "FLD-POL-001.E1 rejects malformed YAML unknown keys bad schema invalid temp
     try std.testing.expectError(error.InvalidTemplate, Sidecar.parse(allocator, "schemaVersion: \"1\"\ntemplate: { name: team.yaml }\n"));
 
     const bad_templates = [_][]const u8{
-        "\"\"", "\"../evil.yaml\"", "\"sub/team.yaml\"", "\"-team.yaml\"", "\"a..b.yaml\"", "\"bad\\u0001.yaml\"",
+        "\"\"",              "\".yaml\"",      "\".yml\"",      "\"../evil.yaml\"",
+        "\"sub/team.yaml\"", "\"-team.yaml\"", "\"a..b.yaml\"", "\"bad\\u0001.yaml\"",
     };
     for (bad_templates) |tpl| {
         const text = try std.fmt.allocPrint(allocator, "schemaVersion: \"1\"\ntemplate: {s}\n", .{tpl});
         defer allocator.free(text);
         try std.testing.expectError(error.InvalidTemplate, Sidecar.parse(allocator, text));
     }
+    try std.testing.expectEqualStrings("team", try templateStem("team.yaml"));
+    try std.testing.expectEqualStrings("team", try templateStem("team.yml"));
+    try std.testing.expectEqualStrings("team", try templateStem("team"));
+    try std.testing.expectError(error.InvalidTemplate, templateStem(".yaml"));
+    try std.testing.expectError(error.InvalidTemplate, templateStem(".yml"));
 
     const bad_hosts = [_][]const u8{
         "-flag.example.com",    "bad host.example.com", "bad\\u0001.example.com",  "bad\\u0080.example.com",
@@ -1251,6 +1269,69 @@ test "FLD-POL-001.I8 validates before backend invocation and provides read-only 
     try std.testing.expect((try readOnlyMountIfInsideWorkspace(allocator, std.testing.io, sbxenv_path, sub_workspace)) == null);
 }
 
+test "FLD-POL-001.I8 resolves relative workspace_path against dirname(sbxenv_path)" {
+    // @test(FLD-POL-001.I8#2b46e726)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".perithek.yaml", .data = "schemaVersion: \"1\"\npolicies:\n  allow:\n    - api.github.com\n" });
+    const sbxenv_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(sbxenv_path);
+    const sidecar_abs = try testAbsPath(&tmp, allocator, ".perithek.yaml");
+    defer allocator.free(sidecar_abs);
+    // Temp dir is outside process cwd; "." must resolve relative to sbxenv_path dirname.
+    var mount = (try readOnlyMountIfInsideWorkspace(allocator, std.testing.io, sbxenv_path, ".")).?;
+    defer mount.deinit(allocator);
+    try std.testing.expect(mount.read_only);
+    try std.testing.expectEqualStrings(sidecar_abs, mount.path);
+    try std.testing.expect(mount.target == null);
+}
+
+test "FLD-POL-001.I7 imports host-captured real_v054 policy ls fixture filtering non-sandbox rules" {
+    // @test(FLD-POL-001.I7#efcf0a0d)
+    const allocator = std.testing.allocator;
+    const fixture = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_ls.json");
+    defer allocator.free(fixture);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_ls_json = fixture });
+    var imported = try importSandboxPolicies(allocator, fake.asBackend(), "opencode-perithek");
+    defer imported.deinit(allocator);
+    // Only the editable sandbox-scoped network rule ([**]) is importable; kit,
+    // global default-deny, filesystem rules, and "*" (rejected by host validation) are excluded.
+    try std.testing.expectEqual(@as(usize, 1), imported.allow.len);
+    try std.testing.expectEqualStrings("**", imported.allow[0]);
+    try std.testing.expectEqual(@as(usize, 0), imported.deny.len);
+    try std.testing.expectEqual(@as(usize, 1), fake.policy_list_calls);
+}
+
+test "FLD-POL-001.I7 layer token boundaries and org policy_name/id prefixes exclude outer rules" {
+    // @test(FLD-POL-001.I7#efcf0a0d)
+    const allocator = std.testing.allocator;
+    const fixture_json =
+        \\{"rules":[
+        \\  {"decision":"allow","resource_type":"network","resources":["kit-layer.example.com"],"scope":"sandbox:claude-api","layer":"kit","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["kit-token.example.com"],"scope":"sandbox:claude-api","layer":"kit:extra","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["org-token.example.com"],"scope":"sandbox:claude-api","layer":"org:acme","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["global-token.example.com"],"scope":"sandbox:claude-api","layer":"global:extra","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["kitten-layer.example.com"],"scope":"sandbox:claude-api","layer":"kitten","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["org-layer.example.com"],"scope":"sandbox:claude-api","layer":"organization","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["global-layer.example.com"],"scope":"sandbox:claude-api","layer":"globalized","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["org-name.example.com"],"scope":"sandbox:claude-api","layer":"local","policy_name":"org:acme","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["org-id.example.com"],"scope":"sandbox:claude-api","layer":"local","id":"org:acme","status":"active"},
+        \\  {"decision":"allow","resource_type":"network","resources":["scoped.example.com"],"scope":"sandbox:claude-api","layer":"local","status":"active"}
+        \\]}
+    ;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_ls_json = fixture_json });
+    var imported = try importSandboxPolicies(allocator, fake.asBackend(), "claude-api");
+    defer imported.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), imported.allow.len);
+    try std.testing.expectEqualStrings("kitten-layer.example.com", imported.allow[0]);
+    try std.testing.expectEqualStrings("org-layer.example.com", imported.allow[1]);
+    try std.testing.expectEqualStrings("global-layer.example.com", imported.allow[2]);
+    try std.testing.expectEqualStrings("scoped.example.com", imported.allow[3]);
+    try std.testing.expectEqual(@as(usize, 0), imported.deny.len);
+}
+
 test "FLD-POL-001.E2 sync reports applied skipped failed counts sanitized without sidecar data loss" {
     // @test(FLD-POL-001.E2#8cce777f)
     const allocator = std.testing.allocator;
@@ -1296,15 +1377,39 @@ test "FLD-POL-001 OOM: sidecar parse serialize save and effective merge clean up
     const allocator = std.testing.allocator;
     const fixture = try readFixture(allocator, "testdata/sbxenv/perithek_sidecar.yaml");
     defer allocator.free(fixture);
+    const real_ls_json = try readFixture(allocator, "testdata/sbx/json/real_v054_policy_ls.json");
+    defer allocator.free(real_ls_json);
+    const real_rules = try sandbox.json_parsers.parsePolicyLs(allocator, real_ls_json);
+    defer sandbox.backend.freeItems(sandbox.backend.PolicyRule, allocator, real_rules);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.perithek.yaml",
+        .data =
+        \\schemaVersion: "1"
+        \\policies:
+        \\  allow:
+        \\    - "inherited.example.com"
+        \\    - "shared.example.com"
+        \\  deny:
+        \\    - "inherited-deny.example.com"
+        \\
+        ,
+    });
     const sbxenv_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
     defer allocator.free(sbxenv_path);
     const templates_dir = try testAbsPath(&tmp, allocator, "templates");
     defer allocator.free(templates_dir);
 
     const Runner = struct {
-        fn run(a: std.mem.Allocator, text: []const u8, target: []const u8, templates: []const u8) !void {
+        fn run(
+            a: std.mem.Allocator,
+            text: []const u8,
+            target: []const u8,
+            templates: []const u8,
+            rules: []const sandbox.backend.PolicyRule,
+        ) !void {
             var parsed = try Sidecar.parse(a, text);
             defer parsed.deinit(a);
             const out = try parsed.serialize(a);
@@ -1314,9 +1419,18 @@ test "FLD-POL-001 OOM: sidecar parse serialize save and effective merge clean up
             defer if (resolved) |value| a.free(value);
             var effective = try loadEffectivePolicies(a, std.testing.io, target, templates, "legacy.yaml");
             defer effective.deinit(a);
+            try std.testing.expectEqual(@as(usize, 6), effective.total());
+            var extracted = try extractSandboxPolicies(a, rules, "opencode-perithek");
+            defer extracted.deinit(a);
+            const mount = try readOnlyMountIfInsideWorkspace(a, std.testing.io, target, ".");
+            defer if (mount) |m| {
+                var guard = m;
+                guard.deinit(a);
+            };
+            try std.testing.expect(mount != null);
         }
     };
-    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ fixture, sbxenv_path, templates_dir });
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ fixture, sbxenv_path, templates_dir, real_rules });
 }
 
 test "FLD-POL-001 property: randomized sidecar parse serialize and merge preserves decisions without conflicts" {
