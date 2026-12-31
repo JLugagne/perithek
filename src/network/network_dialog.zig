@@ -726,11 +726,7 @@ pub const NetworkDialog = struct {
                 return .prompted;
             },
             else => {
-                if (backend_message) |message| {
-                    try self.setError(message);
-                } else {
-                    try self.setError(validationMessage(err));
-                }
+                try self.applyOperationError(err, backend_message);
                 return .failed;
             },
         }
