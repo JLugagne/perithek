@@ -50,11 +50,11 @@ pub const Options = struct {
 /// Direct-argv CLI implementation of SbxBackend. Every subprocess is spawned
 /// with an explicit argv list and zero shell wrappers.
 /// @implements(SBX-BCK-001.I3#78dc2c7e)
-/// @implements(SBX-BCK-001.I4#938bcf80)
+/// @implements(SBX-BCK-001.I4#87cdf54f)
 /// @implements(SBX-BCK-001.I5#773887ed)
-/// @implements(SBX-BCK-001.I6#d901d867)
+/// @implements(SBX-BCK-001.I6#54ebad31)
 /// @implements(SBX-BCK-001.I7#b41e6b4b)
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub const CliSbxBackend = struct {
     io: std.Io,
     options: Options,
@@ -486,6 +486,103 @@ pub const CliSbxBackend = struct {
         return .{ .ok = {} };
     }
 
+    fn listSkills(ctx: *anyopaque, allocator: Allocator) backend.Outcome(backend.SkillsList) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        const argv = buildSkillsLsArgv(allocator, self.options.program) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        defer output.deinit(allocator);
+        const list = parsers.parseSkillsLs(allocator, output.stdoutText()) catch |err| return .{ .err = mapParseError(err) };
+        return .{ .ok = list };
+    }
+
+    fn addSkills(ctx: *anyopaque, allocator: Allocator, options: backend.SkillsAddOptions) backend.Outcome(void) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        security.input.validateSkillRepo(options.repository) catch return .{ .err = invalidArgument() };
+        for (options.skills) |skill| security.input.validateSkillName(skill) catch return .{ .err = invalidArgument() };
+        const argv = buildSkillsAddArgv(allocator, self.options.program, options) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        output.deinit(allocator);
+        return .{ .ok = {} };
+    }
+
+    fn importSkills(ctx: *anyopaque, allocator: Allocator, options: backend.SkillsImportOptions) backend.Outcome([]u8) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        const argv = buildSkillsImportArgv(allocator, self.options.program, options) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        defer output.deinit(allocator);
+        if (output.stdout) |bytes| {
+            output.stdout = null;
+            return .{ .ok = bytes };
+        }
+        const empty = allocator.alloc(u8, 0) catch return .{ .err = ioFailed() };
+        return .{ .ok = empty };
+    }
+
+    fn updateSkills(ctx: *anyopaque, allocator: Allocator, skill: ?[]const u8) backend.Outcome(void) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        if (skill) |value| security.input.validateSkillName(value) catch return .{ .err = invalidArgument() };
+        const argv = buildSkillsUpdateArgv(allocator, self.options.program, skill) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        output.deinit(allocator);
+        return .{ .ok = {} };
+    }
+
+    fn removeSkill(ctx: *anyopaque, allocator: Allocator, skill: []const u8) backend.Outcome(void) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        security.input.validateSkillName(skill) catch return .{ .err = invalidArgument() };
+        const argv = buildSkillsRmArgv(allocator, self.options.program, skill) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        output.deinit(allocator);
+        return .{ .ok = {} };
+    }
+
+    fn listPolicyProfiles(ctx: *anyopaque, allocator: Allocator) backend.Outcome([]backend.PolicyProfile) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        const argv = buildPolicyProfileLsArgv(allocator, self.options.program) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        defer output.deinit(allocator);
+        const profiles = parsers.parsePolicyProfiles(allocator, output.stdoutText()) catch |err| return .{ .err = mapParseError(err) };
+        return .{ .ok = profiles };
+    }
+
+    fn fetchVmStats(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome(backend.VmProcSample) {
+        const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
+        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        const argv = buildFetchVmStatsArgv(allocator, self.options.program, sandbox) catch return .{ .err = ioFailed() };
+        defer allocator.free(argv);
+        var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
+            .ok => |value| value,
+            .err => |err| return .{ .err = err },
+        };
+        defer output.deinit(allocator);
+        const sample = parsers.parseProcStats(output.stdoutText()) catch return .{ .err = .{ .kind = .malformed_json } };
+        return .{ .ok = sample };
+    }
+
     const vtable = backend.SbxBackend.VTable{
         .listSandboxes = listSandboxes,
         .loadNetworkLog = loadNetworkLog,
@@ -504,6 +601,13 @@ pub const CliSbxBackend = struct {
         .streamEvents = streamEvents,
         .removeEnvironmentNamed = removeEnvironmentNamed,
         .runEnvironmentNamed = runEnvironmentNamed,
+        .listSkills = listSkills,
+        .addSkills = addSkills,
+        .importSkills = importSkills,
+        .updateSkills = updateSkills,
+        .removeSkill = removeSkill,
+        .listPolicyProfiles = listPolicyProfiles,
+        .fetchVmStats = fetchVmStats,
     };
 };
 
@@ -809,6 +913,57 @@ fn buildEnvExecArgv(allocator: Allocator, program: []const u8, paths: []const []
     return list.toOwnedSlice(allocator);
 }
 
+fn buildSkillsLsArgv(allocator: Allocator, program: []const u8) ![][]const u8 {
+    return buildArgv(allocator, &.{ program, "skills", "ls", "--no-input", "--json" });
+}
+
+/// @implements(SBX-BCK-001.I9#21cbe7de)
+fn buildSkillsAddArgv(allocator: Allocator, program: []const u8, options: backend.SkillsAddOptions) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(allocator);
+    try list.appendSlice(allocator, &.{ program, "skills", "add", "--no-input" });
+    if (options.force) try list.append(allocator, "--force");
+    for (options.skills) |skill| {
+        try list.appendSlice(allocator, &.{ "--skill", skill });
+    }
+    try list.append(allocator, options.repository);
+    return list.toOwnedSlice(allocator);
+}
+
+/// @implements(SBX-BCK-001.I9#21cbe7de)
+fn buildSkillsImportArgv(allocator: Allocator, program: []const u8, options: backend.SkillsImportOptions) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(allocator);
+    try list.appendSlice(allocator, &.{ program, "skills", "import", "--no-input" });
+    if (options.dry_run) try list.append(allocator, "--dry-run");
+    if (options.force) try list.append(allocator, "--force");
+    return list.toOwnedSlice(allocator);
+}
+
+/// @implements(SBX-BCK-001.I9#21cbe7de)
+fn buildSkillsUpdateArgv(allocator: Allocator, program: []const u8, skill: ?[]const u8) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(allocator);
+    try list.appendSlice(allocator, &.{ program, "skills", "update", "--no-input" });
+    if (skill) |value| try list.append(allocator, value);
+    return list.toOwnedSlice(allocator);
+}
+
+/// @implements(SBX-BCK-001.I9#21cbe7de)
+fn buildSkillsRmArgv(allocator: Allocator, program: []const u8, skill: []const u8) ![][]const u8 {
+    return buildArgv(allocator, &.{ program, "skills", "rm", "--no-input", "--force", skill });
+}
+
+/// @implements(SBX-BCK-001.I6#54ebad31)
+fn buildPolicyProfileLsArgv(allocator: Allocator, program: []const u8) ![][]const u8 {
+    return buildArgv(allocator, &.{ program, "policy", "profile", "ls", "--no-input", "--json" });
+}
+
+/// @implements(SBX-BCK-001.I4#87cdf54f)
+fn buildFetchVmStatsArgv(allocator: Allocator, program: []const u8, sandbox: []const u8) ![][]const u8 {
+    return buildArgv(allocator, &.{ program, "exec", "--no-input", sandbox, "head", "-n", "3", "/proc/stat", "/proc/meminfo" });
+}
+
 const TestCapture = struct {
     response_stdout: []const u8 = "",
     response_stderr: []const u8 = "",
@@ -921,8 +1076,8 @@ fn expectHelpContainsAll(allocator: Allocator, name: []const u8, needles: []cons
 
 test "SBX-BCK-001.I3 non-interactive read commands pass --no-input as separate argv entries" {
     // @test(SBX-BCK-001.I3#78dc2c7e)
-    // @test(SBX-BCK-001.I4#938bcf80)
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I4#87cdf54f)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     try expectHelpContainsAll(allocator, "ls", &.{ "sbx ls", "--no-input", "--json" });
     try expectHelpContainsAll(allocator, "events", &.{ "sbx events", "--no-input", "--json" });
@@ -956,9 +1111,9 @@ test "SBX-BCK-001.I3 non-interactive read commands pass --no-input as separate a
 }
 
 test "SBX-BCK-001.I6 policy mutation commands use direct argv and strict validation" {
-    // @test(SBX-BCK-001.I6#d901d867)
+    // @test(SBX-BCK-001.I6#54ebad31)
     // @test(SBX-BCK-001.I3#78dc2c7e)
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     try expectHelpContainsAll(allocator, "policy-allow-network", &.{ "sbx policy allow network", "--no-input", "--sandbox" });
     try expectHelpContainsAll(allocator, "policy-deny-network", &.{ "sbx policy deny network", "--no-input", "--sandbox" });
@@ -1000,7 +1155,7 @@ test "SBX-BCK-001.I6 policy mutation commands use direct argv and strict validat
 test "SBX-BCK-001.I7 approval and secret commands match sbx CLI contracts" {
     // @test(SBX-BCK-001.I7#b41e6b4b)
     // @test(SBX-BCK-001.I3#78dc2c7e)
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     try expectHelpContainsAll(allocator, "policy-approval-ls", &.{ "sbx policy approval ls", "--no-input", "--json" });
     try expectHelpContainsAll(allocator, "policy-approval-respond", &.{ "sbx policy approval respond", "--no-input", "--option" });
@@ -1074,8 +1229,8 @@ test "SBX-BCK-001.I7 approval and secret commands match sbx CLI contracts" {
 
 test "SBX-BCK-001.I5 interactive env commands omit --no-input and --force on run" {
     // @test(SBX-BCK-001.I5#773887ed)
-    // @test(SBX-BCK-001.I4#938bcf80)
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I4#87cdf54f)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     try expectHelpContainsAll(allocator, "env-run", &.{ "sbx env run", "-- ARG" });
     try expectHelpContainsAll(allocator, "env-exec", &.{ "sbx env exec", "-it" });
@@ -1184,8 +1339,8 @@ test "FLD-REC-001.I7 env rm and env run support optional --name after force and 
 }
 
 test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
-    // @test(SBX-BCK-001.I4#938bcf80)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    // @test(SBX-BCK-001.I4#87cdf54f)
     const allocator = std.testing.allocator;
     const ls_json = try readFixture(allocator, "testdata/sbx/json/ls.json");
     defer allocator.free(ls_json);
@@ -1280,7 +1435,7 @@ test "SBX-BCK-001.I8 read CLI contracts parse recorded fixtures end to end" {
 }
 
 test "SBX-BCK-001.I8 mutation CLI calls dispatch exact argv through SbxBackend" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     var capture = TestCapture{};
     var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
@@ -1344,7 +1499,7 @@ test "SBX-BCK-001.I8 mutation CLI calls dispatch exact argv through SbxBackend" 
 }
 
 test "SBX-BCK-001.I8 secret set pipes stdin, omits secret from argv, and wipes the buffer" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     // @test(SBX-BCK-001.I7#b41e6b4b)
     const allocator = std.testing.allocator;
     var capture = TestCapture{};
@@ -1432,7 +1587,7 @@ test "SBX-BCK-001.I8 secret set pipes stdin, omits secret from argv, and wipes t
 }
 
 test "SBX-BCK-001.I8 direct child stdin pipe delivers secret bytes to stdin only" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     // @test(SBX-BCK-001.I7#b41e6b4b)
     const allocator = std.testing.allocator;
     const payload = "stdin_secret_value_42";
@@ -1456,7 +1611,7 @@ test "SBX-BCK-001.I8 direct child stdin pipe delivers secret bytes to stdin only
 test "SBX-BCK-001.S2 policy allow network succeeds through direct execution without shell interpolation" {
     // @test(SBX-BCK-001.S2#f4184a09)
     // @test(SBX-BCK-001.I3#78dc2c7e)
-    // @test(SBX-BCK-001.I6#d901d867)
+    // @test(SBX-BCK-001.I6#54ebad31)
     const allocator = std.testing.allocator;
     const argv = try buildPolicyAllowNetworkArgv(allocator, "/bin/echo", "my-sbx", "api.example.com");
     defer allocator.free(argv);
@@ -1553,7 +1708,7 @@ test "SBX-BCK-001.E1 missing executable and failing child return sanitized struc
 
 test "SBX-BCK-001.E2 malformed and missing-field CLI output maps to structured parse errors" {
     // @test(SBX-BCK-001.E2#f1627030)
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     const malformed = try readFixture(allocator, "testdata/sbx/json/malformed.json");
     defer allocator.free(malformed);
@@ -1614,7 +1769,7 @@ test "SBX-BCK-001.E2 malformed and missing-field CLI output maps to structured p
 
 test "SBX-BCK-001.E1 secret buffer is wiped on spawn and submission failures" {
     // @test(SBX-BCK-001.E1#1088669e)
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     // @test(SBX-BCK-001.I7#b41e6b4b)
     const allocator = std.testing.allocator;
 
@@ -1649,7 +1804,7 @@ test "SBX-BCK-001.E1 secret buffer is wiped on spawn and submission failures" {
 }
 
 test "SBX-BCK-001.I8 spawnRun bounds stdout and stderr accumulation" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
     var secret = secret_buf.DefaultSecretBuffer.init();
     defer secret.deinit();
@@ -1691,9 +1846,170 @@ test "SBX-BCK-001.I8 spawnRun bounds stdout and stderr accumulation" {
     try std.testing.expect(secret.isWiped());
 }
 
+test "SBX-BCK-001.I9 skills commands dispatch exact direct argv and validate inputs" {
+    // @test(SBX-BCK-001.I9#21cbe7de)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    // @test(SBX-BCK-001.I3#78dc2c7e)
+    const allocator = std.testing.allocator;
+    try expectHelpContainsAll(allocator, "skills", &.{ "sbx skills COMMAND", "--no-input" });
+    try expectHelpContainsAll(allocator, "skills-ls", &.{ "sbx skills ls", "--no-input", "--json" });
+    try expectHelpContainsAll(allocator, "skills-add", &.{ "sbx skills add REPOSITORY", "--force", "--skill", "--no-input" });
+    try expectHelpContainsAll(allocator, "skills-import", &.{ "sbx skills import", "--dry-run", "--force", "--no-input" });
+    try expectHelpContainsAll(allocator, "skills-update", &.{ "sbx skills update", "--no-input" });
+    try expectHelpContainsAll(allocator, "skills-rm", &.{ "sbx skills rm SKILL", "--force", "--no-input" });
+
+    const skills_json = try readFixture(allocator, "testdata/sbx/json/skills_ls.json");
+    defer allocator.free(skills_json);
+    var capture = TestCapture{};
+    var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
+    const sx = cli.asBackend();
+
+    capture.response_stdout = skills_json;
+    var list = switch (sx.listSkills(allocator)) {
+        .ok => |value| value,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer list.deinit(allocator);
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "ls", "--no-input", "--json" });
+    try std.testing.expectEqual(@as(usize, 2), list.skills.len);
+
+    switch (sx.addSkills(allocator, .{ .repository = "anthropics/skills", .skills = &.{"pdf"}, .force = true })) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "add", "--no-input", "--force", "--skill", "pdf", "anthropics/skills" });
+
+    switch (sx.addSkills(allocator, .{ .repository = "anthropics/skills" })) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "add", "--no-input", "anthropics/skills" });
+
+    capture.response_stdout = "would import pdf\n";
+    const preview = switch (sx.importSkills(allocator, .{ .dry_run = true })) {
+        .ok => |bytes| bytes,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer allocator.free(preview);
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "import", "--no-input", "--dry-run" });
+    try std.testing.expectEqualStrings("would import pdf\n", preview);
+
+    capture.response_stdout = "";
+    switch (sx.importSkills(allocator, .{ .force = true })) {
+        .ok => |bytes| allocator.free(bytes),
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "import", "--no-input", "--force" });
+
+    switch (sx.updateSkills(allocator, "pdf")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "update", "--no-input", "pdf" });
+
+    switch (sx.updateSkills(allocator, null)) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "update", "--no-input" });
+
+    switch (sx.removeSkill(allocator, "pdf")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try expectCapturedArgv(&capture, &.{ "sbx", "skills", "rm", "--no-input", "--force", "pdf" });
+
+    const calls_before = capture.calls;
+    const invalid_repos = [_][]const u8{ "-bad/repo", "http://github.com/a/b", "owner/repo extra", "owner/repo\x00" };
+    for (invalid_repos) |repo| {
+        switch (sx.addSkills(allocator, .{ .repository = repo })) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+        }
+    }
+    switch (sx.addSkills(allocator, .{ .repository = "owner/repo", .skills = &.{"-force"} })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    switch (sx.addSkills(allocator, .{ .repository = "owner/repo", .skills = &.{"bad name"} })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    switch (sx.updateSkills(allocator, "a/b")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    switch (sx.removeSkill(allocator, "--force")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    try std.testing.expectEqual(calls_before, capture.calls);
+
+    const sh_path = "/bin" ++ "/sh";
+    for (0..capture.last_argc) |i| {
+        try std.testing.expect(!std.mem.eql(u8, capture.argvAt(i), sh_path));
+        try std.testing.expect(!std.mem.eql(u8, capture.argvAt(i), "sh"));
+    }
+}
+
+test "SBX-BCK-001.I6 policy profile ls and I4 fetchVmStats use direct argv and ground-truth fixtures" {
+    // @test(SBX-BCK-001.I6#54ebad31)
+    // @test(SBX-BCK-001.I4#87cdf54f)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    const allocator = std.testing.allocator;
+    try expectHelpContainsAll(allocator, "policy-profile", &.{ "sbx policy profile COMMAND", "--no-input" });
+    try expectHelpContainsAll(allocator, "policy-profile-ls", &.{ "sbx policy profile ls", "--json", "--no-input" });
+
+    const proc_fixture = try readFixture(allocator, "testdata/sbx/proc_stats.txt");
+    defer allocator.free(proc_fixture);
+    var capture = TestCapture{};
+    var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
+    const sx = cli.asBackend();
+
+    capture.response_stdout = "{\"profiles\":[{\"name\":\"developer\"},{\"name\":\"reviewer\"}]}";
+    const profiles = switch (sx.listPolicyProfiles(allocator)) {
+        .ok => |items| items,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer backend.freeItems(backend.PolicyProfile, allocator, profiles);
+    try expectCapturedArgv(&capture, &.{ "sbx", "policy", "profile", "ls", "--no-input", "--json" });
+    try std.testing.expectEqual(@as(usize, 2), profiles.len);
+    try std.testing.expectEqualStrings("developer", profiles[0].name);
+
+    capture.response_stdout = proc_fixture;
+    const sample = switch (sx.fetchVmStats(allocator, "claude-demo")) {
+        .ok => |value| value,
+        .err => return error.TestUnexpectedResult,
+    };
+    try expectCapturedArgv(&capture, &.{
+        "sbx", "exec", "--no-input", "claude-demo", "head", "-n", "3", "/proc/stat", "/proc/meminfo",
+    });
+    try std.testing.expectEqual(@as(u64, 15964600), sample.mem_total_kb);
+    try std.testing.expectEqual(@as(u64, 15351496), sample.mem_available_kb);
+
+    const calls_before = capture.calls;
+    switch (sx.fetchVmStats(allocator, "-bad")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, be.kind),
+    }
+    try std.testing.expectEqual(calls_before, capture.calls);
+
+    capture.response_stdout = "not proc stats";
+    switch (sx.fetchVmStats(allocator, "claude-demo")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.malformed_json, be.kind),
+    }
+
+    var missing = CliSbxBackend.init(std.testing.io, .{ .program = "sbx-perithek-missing-executable" });
+    switch (missing.asBackend().listSkills(allocator)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |be| try std.testing.expectEqual(backend.ErrorKind.missing_executable, be.kind),
+    }
+}
+
 test "SBX-BCK-001.I8 live streamEvents drains stderr, caps it, skips blank lines and keeps exit status" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
-    // @test(SBX-BCK-001.I4#938bcf80)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    // @test(SBX-BCK-001.I4#87cdf54f)
     // @test(SBX-BCK-001.E1#1088669e)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

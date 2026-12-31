@@ -254,6 +254,82 @@ pub const Event = struct {
     }
 };
 
+/// Shared agent skills store listing (`SKL-MGT-001.I1`).
+pub const SkillsList = struct {
+    store: []u8,
+    skills: [][]u8 = &.{},
+
+    pub fn deinit(self: *SkillsList, allocator: std.mem.Allocator) void {
+        if (self.store.len > 0) allocator.free(self.store);
+        for (self.skills) |item| allocator.free(item);
+        if (self.skills.len > 0) allocator.free(self.skills);
+        self.* = undefined;
+    }
+};
+
+/// Governance policy profile name from `sbx policy profile ls --json`.
+pub const PolicyProfile = struct {
+    name: []u8,
+
+    pub fn deinit(self: *PolicyProfile, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+    }
+};
+
+pub const SkillsAddOptions = struct {
+    repository: []const u8,
+    skills: []const []const u8 = &.{},
+    force: bool = false,
+};
+
+pub const SkillsImportOptions = struct {
+    dry_run: bool = false,
+    force: bool = false,
+};
+
+/// Raw `/proc/stat` aggregate CPU counters + `/proc/meminfo` values captured
+/// via `sbx exec --no-input <sandbox> head -n 3 /proc/stat /proc/meminfo`.
+pub const VmProcSample = struct {
+    cpu_total: u64 = 0,
+    cpu_idle: u64 = 0,
+    mem_total_kb: u64 = 0,
+    mem_available_kb: u64 = 0,
+};
+
+/// Derived VM telemetry consumed by the status bar (`TUI-BAR-001.I6`).
+pub const VmMetrics = struct {
+    cpu_percent: f32 = 0,
+    mem_used_kb: u64 = 0,
+    mem_available_kb: u64 = 0,
+    mem_total_kb: u64 = 0,
+    mem_used_bytes: u64 = 0,
+    mem_total_bytes: u64 = 0,
+};
+
+/// Compute CPU percentage from a `/proc/stat` delta and memory usage from
+/// `/proc/meminfo`. Counters that reset or stay flat yield 0%.
+pub fn computeVmMetrics(prev: VmProcSample, curr: VmProcSample) VmMetrics {
+    const delta_total = curr.cpu_total -| prev.cpu_total;
+    const delta_idle = curr.cpu_idle -| prev.cpu_idle;
+    const busy = delta_total -| delta_idle;
+    const cpu_percent: f32 = if (delta_total == 0 or delta_idle > delta_total)
+        0
+    else
+        @as(f32, @floatFromInt(busy)) * 100.0 / @as(f32, @floatFromInt(delta_total));
+
+    const mem_total_kb = curr.mem_total_kb;
+    const mem_available_kb = @min(curr.mem_available_kb, mem_total_kb);
+    const mem_used_kb = mem_total_kb -| mem_available_kb;
+    return .{
+        .cpu_percent = cpu_percent,
+        .mem_used_kb = mem_used_kb,
+        .mem_available_kb = mem_available_kb,
+        .mem_total_kb = mem_total_kb,
+        .mem_used_bytes = mem_used_kb *| 1024,
+        .mem_total_bytes = mem_total_kb *| 1024,
+    };
+}
+
 pub const SetSecretOptions = struct {
     sandbox: []const u8,
     force: bool = false,
@@ -274,7 +350,7 @@ pub const EventCallback = struct {
 
 /// Runtime-vtable interface for every sbx command and event stream call.
 /// Application and TUI modules depend on this value instead of process APIs.
-/// @implements(SBX-BCK-001#d783404f)
+/// @implements(SBX-BCK-001#321f4611)
 /// @implements(SBX-BCK-001.I1#4963f4f3)
 pub const SbxBackend = struct {
     ctx: *anyopaque,
@@ -301,6 +377,14 @@ pub const SbxBackend = struct {
         removeEnvironmentNamed: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, name: ?[]const u8) Outcome(void) = null,
         /// Optional `--name <name>` variant for `sbx env run`.
         runEnvironmentNamed: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, paths: []const []const u8, args: []const []const u8, name: ?[]const u8) Outcome(void) = null,
+        /// Skills store and telemetry operations (`SBX-BCK-001.I4`, `I9`).
+        listSkills: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) Outcome(SkillsList) = null,
+        addSkills: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, options: SkillsAddOptions) Outcome(void) = null,
+        importSkills: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, options: SkillsImportOptions) Outcome([]u8) = null,
+        updateSkills: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, skill: ?[]const u8) Outcome(void) = null,
+        removeSkill: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, skill: []const u8) Outcome(void) = null,
+        listPolicyProfiles: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) Outcome([]PolicyProfile) = null,
+        fetchVmStats: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, sandbox: []const u8) Outcome(VmProcSample) = null,
     };
 
     pub fn listSandboxes(self: SbxBackend, allocator: std.mem.Allocator) Outcome([]SandboxInfo) {
@@ -379,6 +463,45 @@ pub const SbxBackend = struct {
 
     pub fn streamEvents(self: SbxBackend, allocator: std.mem.Allocator, callback: EventCallback) Outcome(void) {
         return self.vtable.streamEvents(self.ctx, allocator, callback);
+    }
+
+    fn unsupported(comptime T: type) Outcome(T) {
+        return .{ .err = .{ .kind = .invalid_argument } };
+    }
+
+    pub fn listSkills(self: SbxBackend, allocator: std.mem.Allocator) Outcome(SkillsList) {
+        const func = self.vtable.listSkills orelse return unsupported(SkillsList);
+        return func(self.ctx, allocator);
+    }
+
+    pub fn addSkills(self: SbxBackend, allocator: std.mem.Allocator, options: SkillsAddOptions) Outcome(void) {
+        const func = self.vtable.addSkills orelse return unsupported(void);
+        return func(self.ctx, allocator, options);
+    }
+
+    pub fn importSkills(self: SbxBackend, allocator: std.mem.Allocator, options: SkillsImportOptions) Outcome([]u8) {
+        const func = self.vtable.importSkills orelse return unsupported([]u8);
+        return func(self.ctx, allocator, options);
+    }
+
+    pub fn updateSkills(self: SbxBackend, allocator: std.mem.Allocator, skill: ?[]const u8) Outcome(void) {
+        const func = self.vtable.updateSkills orelse return unsupported(void);
+        return func(self.ctx, allocator, skill);
+    }
+
+    pub fn removeSkill(self: SbxBackend, allocator: std.mem.Allocator, skill: []const u8) Outcome(void) {
+        const func = self.vtable.removeSkill orelse return unsupported(void);
+        return func(self.ctx, allocator, skill);
+    }
+
+    pub fn listPolicyProfiles(self: SbxBackend, allocator: std.mem.Allocator) Outcome([]PolicyProfile) {
+        const func = self.vtable.listPolicyProfiles orelse return unsupported([]PolicyProfile);
+        return func(self.ctx, allocator);
+    }
+
+    pub fn fetchVmStats(self: SbxBackend, allocator: std.mem.Allocator, sandbox: []const u8) Outcome(VmProcSample) {
+        const func = self.vtable.fetchVmStats orelse return unsupported(VmProcSample);
+        return func(self.ctx, allocator, sandbox);
     }
 };
 

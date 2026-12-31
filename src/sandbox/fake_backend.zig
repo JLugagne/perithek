@@ -12,6 +12,10 @@ pub const Fixtures = struct {
     approvals_json: []const u8 = "[]",
     secrets_json: []const u8 = "{\"secrets\":[],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}",
     events_json: []const u8 = "",
+    skills_ls_json: []const u8 = "{\"store\":\"\",\"skills\":[]}",
+    skills_import_output: []const u8 = "",
+    policy_profiles_json: []const u8 = "{\"profiles\":[]}",
+    proc_stats_text: []const u8 = "cpu 100 0 50 850 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 500 kB\n",
 };
 
 fn mapParseError(err: parsers.ParseError) backend.BackendError {
@@ -53,6 +57,13 @@ pub const FakeSbxBackend = struct {
     environment_runs: usize = 0,
     environment_execs: usize = 0,
     event_stream_calls: usize = 0,
+    skills_list_calls: usize = 0,
+    skills_add_calls: usize = 0,
+    skills_import_calls: usize = 0,
+    skills_update_calls: usize = 0,
+    skills_remove_calls: usize = 0,
+    policy_profile_list_calls: usize = 0,
+    vm_stats_calls: usize = 0,
 
     forced_error_kind: ?backend.ErrorKind = null,
 
@@ -74,6 +85,17 @@ pub const FakeSbxBackend = struct {
     last_env_run_name_buf: [128]u8 = @splat(0),
     last_env_run_name_len: usize = 0,
     remove_environment_failures_remaining: usize = 0,
+    last_skill_repo_buf: [256]u8 = @splat(0),
+    last_skill_repo_len: usize = 0,
+    last_skill_name_buf: [128]u8 = @splat(0),
+    last_skill_name_len: usize = 0,
+    last_skill_filters_buf: [8][128]u8 = @splat(@splat(0)),
+    last_skill_filters_len: [8]usize = @splat(0),
+    last_skill_filters_count: usize = 0,
+    last_skill_force: bool = false,
+    last_import_dry_run: bool = false,
+    last_import_force: bool = false,
+    last_update_all: bool = false,
 
     /// @implements(SBX-BCK-001.I2#da6dd14e)
     pub fn init(fixtures: Fixtures) FakeSbxBackend {
@@ -115,6 +137,19 @@ pub const FakeSbxBackend = struct {
 
     pub fn lastEnvironmentRunName(self: *const FakeSbxBackend) []const u8 {
         return self.last_env_run_name_buf[0..self.last_env_run_name_len];
+    }
+
+    pub fn lastSkillRepo(self: *const FakeSbxBackend) []const u8 {
+        return self.last_skill_repo_buf[0..self.last_skill_repo_len];
+    }
+
+    pub fn lastSkillName(self: *const FakeSbxBackend) []const u8 {
+        return self.last_skill_name_buf[0..self.last_skill_name_len];
+    }
+
+    pub fn lastSkillFilter(self: *const FakeSbxBackend, index: usize) ?[]const u8 {
+        if (index >= self.last_skill_filters_count or index >= self.last_skill_filters_buf.len) return null;
+        return self.last_skill_filters_buf[index][0..self.last_skill_filters_len[index]];
     }
 
     fn maybeForcedError(self: *const FakeSbxBackend) ?backend.BackendError {
@@ -278,6 +313,77 @@ pub const FakeSbxBackend = struct {
         return .{ .ok = {} };
     }
 
+    fn listSkills(ctx: *anyopaque, allocator: Allocator) backend.Outcome(backend.SkillsList) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        self.skills_list_calls += 1;
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        const list = parsers.parseSkillsLs(allocator, self.fixtures.skills_ls_json) catch |err| return .{ .err = mapParseError(err) };
+        return .{ .ok = list };
+    }
+
+    fn addSkills(ctx: *anyopaque, allocator: Allocator, options: backend.SkillsAddOptions) backend.Outcome(void) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        _ = allocator;
+        self.skills_add_calls += 1;
+        self.last_skill_force = options.force;
+        copySlice(&self.last_skill_repo_buf, &self.last_skill_repo_len, options.repository);
+        self.last_skill_filters_count = @min(options.skills.len, self.last_skill_filters_buf.len);
+        for (0..self.last_skill_filters_count) |i| {
+            self.last_skill_filters_len[i] = 0;
+            copySlice(&self.last_skill_filters_buf[i], &self.last_skill_filters_len[i], options.skills[i]);
+        }
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        return .{ .ok = {} };
+    }
+
+    fn importSkills(ctx: *anyopaque, allocator: Allocator, options: backend.SkillsImportOptions) backend.Outcome([]u8) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        self.skills_import_calls += 1;
+        self.last_import_dry_run = options.dry_run;
+        self.last_import_force = options.force;
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        const bytes = allocator.dupe(u8, self.fixtures.skills_import_output) catch return .{ .err = .{ .kind = .io_failed } };
+        return .{ .ok = bytes };
+    }
+
+    fn updateSkills(ctx: *anyopaque, allocator: Allocator, skill: ?[]const u8) backend.Outcome(void) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        _ = allocator;
+        self.skills_update_calls += 1;
+        self.last_update_all = skill == null;
+        self.last_skill_name_len = 0;
+        if (skill) |value| copySlice(&self.last_skill_name_buf, &self.last_skill_name_len, value);
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        return .{ .ok = {} };
+    }
+
+    fn removeSkill(ctx: *anyopaque, allocator: Allocator, skill: []const u8) backend.Outcome(void) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        _ = allocator;
+        self.skills_remove_calls += 1;
+        copySlice(&self.last_skill_name_buf, &self.last_skill_name_len, skill);
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        return .{ .ok = {} };
+    }
+
+    fn listPolicyProfiles(ctx: *anyopaque, allocator: Allocator) backend.Outcome([]backend.PolicyProfile) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        self.policy_profile_list_calls += 1;
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        const items = parsers.parsePolicyProfiles(allocator, self.fixtures.policy_profiles_json) catch |err| return .{ .err = mapParseError(err) };
+        return .{ .ok = items };
+    }
+
+    fn fetchVmStats(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome(backend.VmProcSample) {
+        const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
+        _ = allocator;
+        self.vm_stats_calls += 1;
+        copySlice(&self.last_sandbox_buf, &self.last_sandbox_len, sandbox);
+        if (self.maybeForcedError()) |err| return .{ .err = err };
+        const sample = parsers.parseProcStats(self.fixtures.proc_stats_text) catch return .{ .err = .{ .kind = .malformed_json } };
+        return .{ .ok = sample };
+    }
+
     fn streamEvents(ctx: *anyopaque, allocator: Allocator, callback: backend.EventCallback) backend.Outcome(void) {
         const self: *FakeSbxBackend = @ptrCast(@alignCast(ctx));
         self.event_stream_calls += 1;
@@ -315,6 +421,13 @@ pub const FakeSbxBackend = struct {
         .streamEvents = streamEvents,
         .removeEnvironmentNamed = removeEnvironmentNamed,
         .runEnvironmentNamed = runEnvironmentNamed,
+        .listSkills = listSkills,
+        .addSkills = addSkills,
+        .importSkills = importSkills,
+        .updateSkills = updateSkills,
+        .removeSkill = removeSkill,
+        .listPolicyProfiles = listPolicyProfiles,
+        .fetchVmStats = fetchVmStats,
     };
 };
 
@@ -453,6 +566,83 @@ test "SBX-BCK-001.I2 fake streamEvents matches CLI malformed and blank line hand
     try std.testing.expectEqual(@as(usize, 2), collector.events);
     try std.testing.expectEqual(@as(usize, 1), collector.malformed);
     try std.testing.expectEqualStrings("network.blocked", collector.last_type[0..collector.last_type_len]);
+}
+
+test "SBX-BCK-001.I2 I9 fake backend records skills and VM telemetry with zero launches" {
+    // @test(SBX-BCK-001.I2#da6dd14e)
+    // @test(SBX-BCK-001.I9#21cbe7de)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    const fixture = struct {
+        fn read(allocator: Allocator, path: []const u8) ![]u8 {
+            return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(1024 * 1024));
+        }
+    };
+    const skills_json = try fixture.read(std.testing.allocator, "testdata/sbx/json/skills_ls.json");
+    defer std.testing.allocator.free(skills_json);
+    const proc_stats = try fixture.read(std.testing.allocator, "testdata/sbx/proc_stats.txt");
+    defer std.testing.allocator.free(proc_stats);
+    var fake = FakeSbxBackend.init(.{
+        .skills_ls_json = skills_json,
+        .proc_stats_text = proc_stats,
+        .skills_import_output = "would import pdf\n",
+        .policy_profiles_json = "{\"profiles\":[{\"name\":\"developer\"}]}",
+    });
+    const sx = fake.asBackend();
+
+    var list = switch (sx.listSkills(std.testing.allocator)) {
+        .ok => |value| value,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer list.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), list.skills.len);
+
+    switch (sx.addSkills(std.testing.allocator, .{ .repository = "anthropics/skills", .skills = &.{"pdf"}, .force = true })) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqualStrings("anthropics/skills", fake.lastSkillRepo());
+    try std.testing.expectEqualStrings("pdf", fake.lastSkillFilter(0).?);
+    try std.testing.expect(fake.last_skill_force);
+
+    const preview = switch (sx.importSkills(std.testing.allocator, .{ .dry_run = true })) {
+        .ok => |bytes| bytes,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer std.testing.allocator.free(preview);
+    try std.testing.expectEqualStrings("would import pdf\n", preview);
+    try std.testing.expect(fake.last_import_dry_run);
+
+    switch (sx.updateSkills(std.testing.allocator, "pdf")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqualStrings("pdf", fake.lastSkillName());
+    switch (sx.updateSkills(std.testing.allocator, null)) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(fake.last_update_all);
+
+    switch (sx.removeSkill(std.testing.allocator, "pdf")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqualStrings("pdf", fake.lastSkillName());
+
+    const profiles = switch (sx.listPolicyProfiles(std.testing.allocator)) {
+        .ok => |items| items,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer backend.freeItems(backend.PolicyProfile, std.testing.allocator, profiles);
+    try std.testing.expectEqualStrings("developer", profiles[0].name);
+
+    const sample = switch (sx.fetchVmStats(std.testing.allocator, "claude-demo")) {
+        .ok => |value| value,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(u64, 15964600), sample.mem_total_kb);
+    try std.testing.expectEqualStrings("claude-demo", fake.lastSandbox());
+    try std.testing.expectEqual(@as(usize, 0), fake.process_launches);
 }
 
 test "SBX-BCK-001.I2 fake records last sandbox for log, policies and secrets" {

@@ -164,7 +164,7 @@ fn parsePublishedPort(allocator: Allocator, value: Value) ParseError!backend.Pub
     };
 }
 
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parseLs(allocator: Allocator, input: []const u8) ParseError![]backend.SandboxInfo {
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
@@ -289,7 +289,7 @@ fn appendPolicyLogEntries(
     }
 }
 
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parsePolicyLog(allocator: Allocator, input: []const u8) ParseError![]backend.NetworkLogEntry {
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
@@ -345,7 +345,7 @@ fn parsePolicyProvenance(allocator: Allocator, obj: ObjectMap) ParseError!?backe
     };
 }
 
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parsePolicyLs(allocator: Allocator, input: []const u8) ParseError![]backend.PolicyRule {
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
@@ -413,7 +413,7 @@ pub fn parsePolicyLs(allocator: Allocator, input: []const u8) ParseError![]backe
     return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parseApprovalLs(allocator: Allocator, input: []const u8) ParseError![]backend.ApprovalRequest {
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
@@ -588,7 +588,7 @@ fn parseCustomSecretEntry(allocator: Allocator, value: Value) ParseError!backend
     };
 }
 
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parseSecretLs(allocator: Allocator, input: []const u8) ParseError![]backend.SecretEntry {
     var parsed = try parseJson(allocator, input);
     defer parsed.deinit();
@@ -639,7 +639,130 @@ pub fn parseSecretLs(allocator: Allocator, input: []const u8) ParseError![]backe
     return result.toOwnedSlice(allocator) catch error.OutOfMemory;
 }
 
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// Parse `sbx skills ls --no-input --json` output, treating Go `null` skills as empty.
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
+/// @implements(SBX-BCK-001.I9#21cbe7de)
+/// @implements(SKL-MGT-001.I1#6e61a526)
+pub fn parseSkillsLs(allocator: Allocator, input: []const u8) ParseError!backend.SkillsList {
+    var parsed = try parseJson(allocator, input);
+    defer parsed.deinit();
+
+    const obj = try asObject(parsed.value);
+    const store_text = try requiredString(obj, "store");
+    const store = try dupe(allocator, store_text);
+    errdefer allocator.free(store);
+    const skills_value = obj.get("skills") orelse return error.MissingField;
+    const skills = try dupeStringArrayFromValue(allocator, skills_value);
+    return .{ .store = store, .skills = skills };
+}
+
+/// Parse `sbx policy profile ls --json` output into profile names. Accepts
+/// either a root array or an object with a `profiles` array of strings/objects.
+/// @implements(SBX-BCK-001.I6#54ebad31)
+pub fn parsePolicyProfiles(allocator: Allocator, input: []const u8) ParseError![]backend.PolicyProfile {
+    var parsed = try parseJson(allocator, input);
+    defer parsed.deinit();
+
+    const items = try rootArray(parsed.value, "profiles", null);
+    var result: std.ArrayList(backend.PolicyProfile) = .empty;
+    errdefer {
+        for (result.items) |*item| item.deinit(allocator);
+        result.deinit(allocator);
+    }
+    for (items) |item| {
+        const name_text = switch (item) {
+            .string => |text| text,
+            .object => |obj| try requiredString(obj, "name"),
+            else => return error.InvalidFieldType,
+        };
+        const name = try dupe(allocator, name_text);
+        errdefer allocator.free(name);
+        try result.append(allocator, .{ .name = name });
+    }
+    if (result.items.len == 0) {
+        result.deinit(allocator);
+        return &.{};
+    }
+    return result.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+/// Errors returned when parsing `/proc/stat` + `/proc/meminfo` output.
+pub const ProcStatsError = error{MalformedProcStats};
+
+fn parseProcNumber(token: []const u8) ProcStatsError!u64 {
+    if (token.len == 0) return error.MalformedProcStats;
+    for (token) |ch| {
+        if (!std.ascii.isDigit(ch)) return error.MalformedProcStats;
+    }
+    return std.fmt.parseInt(u64, token, 10) catch error.MalformedProcStats;
+}
+
+/// Parse the combined `/proc/stat` + `/proc/meminfo` fixture captured from
+/// `sbx exec --no-input <sandbox> head -n 3 /proc/stat /proc/meminfo`.
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
+/// @implements(SBX-BCK-001.I4#87cdf54f)
+pub fn parseProcStats(input: []const u8) ProcStatsError!backend.VmProcSample {
+    var cpu_total: u64 = 0;
+    var cpu_idle: u64 = 0;
+    var mem_total_kb: u64 = 0;
+    var mem_available_kb: u64 = 0;
+    var have_cpu = false;
+    var have_mem_total = false;
+    var have_mem_available = false;
+
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "cpu ") or std.mem.startsWith(u8, line, "cpu\t")) {
+            if (have_cpu) continue;
+            var tokens = std.mem.tokenizeAny(u8, line, " \t");
+            const label = tokens.next() orelse return error.MalformedProcStats;
+            if (!std.mem.eql(u8, label, "cpu")) continue;
+            var index: usize = 0;
+            var seen: usize = 0;
+            while (tokens.next()) |tok| : (index += 1) {
+                if (index >= 8) break;
+                const value = try parseProcNumber(tok);
+                seen += 1;
+                cpu_total +|= value;
+                if (index == 3 or index == 4) cpu_idle +|= value;
+            }
+            if (seen < 4) return error.MalformedProcStats;
+            have_cpu = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "MemTotal:")) {
+            var tokens = std.mem.tokenizeAny(u8, line, " \t");
+            _ = tokens.next();
+            const value_text = tokens.next() orelse return error.MalformedProcStats;
+            const unit = tokens.next() orelse return error.MalformedProcStats;
+            if (!std.mem.eql(u8, unit, "kB")) return error.MalformedProcStats;
+            mem_total_kb = try parseProcNumber(value_text);
+            have_mem_total = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+            var tokens = std.mem.tokenizeAny(u8, line, " \t");
+            _ = tokens.next();
+            const value_text = tokens.next() orelse return error.MalformedProcStats;
+            const unit = tokens.next() orelse return error.MalformedProcStats;
+            if (!std.mem.eql(u8, unit, "kB")) return error.MalformedProcStats;
+            mem_available_kb = try parseProcNumber(value_text);
+            have_mem_available = true;
+            continue;
+        }
+    }
+    if (!have_cpu or !have_mem_total or !have_mem_available) return error.MalformedProcStats;
+    return .{
+        .cpu_total = cpu_total,
+        .cpu_idle = cpu_idle,
+        .mem_total_kb = mem_total_kb,
+        .mem_available_kb = mem_available_kb,
+    };
+}
+
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parseEventLine(allocator: Allocator, line: []const u8) ParseError!backend.Event {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     if (trimmed.len == 0) return error.MalformedJson;
@@ -715,7 +838,7 @@ pub fn parseEventLine(allocator: Allocator, line: []const u8) ParseError!backend
 
 /// Parses newline-delimited JSON events from a recorded `sbx events --json`
 /// fixture.
-/// @implements(SBX-BCK-001.I8#09c0ac24)
+/// @implements(SBX-BCK-001.I8#13fa1d7a)
 pub fn parseEvents(allocator: Allocator, input: []const u8) ParseError![]backend.Event {
     var result: std.ArrayList(backend.Event) = .empty;
     errdefer {
@@ -744,7 +867,7 @@ fn readFixture(allocator: Allocator, path: []const u8) ![]u8 {
 }
 
 test "SBX-BCK-001.I8 parses sbx ls fixture" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/ls.json");
     defer std.testing.allocator.free(input);
 
@@ -774,7 +897,7 @@ test "SBX-BCK-001.I8 parses sbx ls fixture" {
 }
 
 test "SBX-BCK-001.I8 parses sbx policy log fixture" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/policy_log.json");
     defer std.testing.allocator.free(input);
 
@@ -799,7 +922,7 @@ test "SBX-BCK-001.I8 parses sbx policy log fixture" {
 }
 
 test "SBX-BCK-001.I8 parses sbx policy ls fixture" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/policy_ls.json");
     defer std.testing.allocator.free(input);
 
@@ -829,7 +952,7 @@ test "SBX-BCK-001.I8 parses sbx policy ls fixture" {
 }
 
 test "SBX-BCK-001.I8 parses sbx policy approval ls fixture" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/approval_ls.json");
     defer std.testing.allocator.free(input);
 
@@ -850,7 +973,7 @@ test "SBX-BCK-001.I8 parses sbx policy approval ls fixture" {
 }
 
 test "SBX-BCK-001.I8 parses sbx secret ls fixture including custom secrets" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/secret_ls.json");
     defer std.testing.allocator.free(input);
 
@@ -883,7 +1006,7 @@ test "SBX-BCK-001.I8 parses sbx secret ls fixture including custom secrets" {
 }
 
 test "SBX-BCK-001.I8 parses sbx events fixture line by line" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const input = try readFixture(std.testing.allocator, "testdata/sbx/json/events.json");
     defer std.testing.allocator.free(input);
 
@@ -975,7 +1098,7 @@ test "SBX-BCK-001.I8 parses sbx events fixture line by line" {
 }
 
 test "SBX-BCK-001.I8 parseEventLine falls back to data.reason for sbx v0.54.1 policy events" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
 
     var blocked = try parseEventLine(allocator, "{\"type\":\"policy.network\",\"action\":\"blocked\",\"seq\":7,\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"foo:443\",\"count\":3,\"reason\":\"No matching allow rule (default deny)\"}}");
@@ -1016,7 +1139,7 @@ test "SBX-BCK-001.I8 parseEventLine falls back to data.reason for sbx v0.54.1 po
 }
 
 test "SBX-BCK-001.I8 parseEventLine parses real sbx v0.54.1 sandbox.ports data.ports arrays" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
 
     var empty = try parseEventLine(allocator, "{\"type\":\"sandbox.ports\",\"action\":\"published\",\"data\":{\"ports\":[]},\"id\":\"evt-ports-empty\",\"sandbox_name\":\"claude-demo\",\"timestamp\":\"2026-12-30T10:00:01Z\"}");
@@ -1041,7 +1164,7 @@ test "SBX-BCK-001.I8 parseEventLine parses real sbx v0.54.1 sandbox.ports data.p
 }
 
 test "SBX-BCK-001.I8 parseEventLine parses real sbx v0.54.1 policy.network fields and validates data.count" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
 
     const real_blocked =
@@ -1070,7 +1193,7 @@ test "SBX-BCK-001.I8 parseEventLine parses real sbx v0.54.1 policy.network field
 }
 
 test "SBX-BCK-001.I8 parsers treat Go null slices as empty" {
-    // @test(SBX-BCK-001.I8#09c0ac24)
+    // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
 
     const ls_items = try parseLs(allocator, "[{\"name\":\"s\",\"agent\":\"a\",\"status\":\"stopped\",\"workspaces\":null,\"ports\":null}]");
@@ -1201,6 +1324,100 @@ test "SBX-BCK-001.E2 parsers never crash on deterministic adversarial input" {
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "SBX-BCK-001.I8 I9 SKL-MGT-001.I1 parses skills ls fixture and null arrays" {
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    // @test(SBX-BCK-001.I9#21cbe7de)
+    // @test(SKL-MGT-001.I1#6e61a526)
+    const input = try readFixture(std.testing.allocator, "testdata/sbx/json/skills_ls.json");
+    defer std.testing.allocator.free(input);
+
+    var list = try parseSkillsLs(std.testing.allocator, input);
+    defer list.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("/tmp/sbx-skills-cap/sandboxes/sandboxes/agent-skills", list.store);
+    try std.testing.expectEqual(@as(usize, 2), list.skills.len);
+    try std.testing.expectEqualStrings("frontend-design", list.skills[0]);
+    try std.testing.expectEqualStrings("pdf", list.skills[1]);
+
+    var empty = try parseSkillsLs(std.testing.allocator, "{\"store\":\"/tmp/store\",\"skills\":null}");
+    defer empty.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("/tmp/store", empty.store);
+    try std.testing.expectEqual(@as(usize, 0), empty.skills.len);
+
+    try std.testing.expectError(error.MissingField, parseSkillsLs(std.testing.allocator, "{\"skills\":[]}"));
+    try std.testing.expectError(error.MissingField, parseSkillsLs(std.testing.allocator, "{\"store\":\"/tmp\"}"));
+    try std.testing.expectError(error.InvalidFieldType, parseSkillsLs(std.testing.allocator, "{\"store\":1,\"skills\":[]}"));
+    try std.testing.expectError(error.InvalidFieldType, parseSkillsLs(std.testing.allocator, "{\"store\":\"/tmp\",\"skills\":[1]}"));
+    try std.testing.expectError(error.MalformedJson, parseSkillsLs(std.testing.allocator, "{bad"));
+}
+
+test "SBX-BCK-001.I6 parses policy profile names defensively" {
+    // @test(SBX-BCK-001.I6#54ebad31)
+    const profiles = try parsePolicyProfiles(std.testing.allocator, "{\"profiles\":[{\"name\":\"developer\"},{\"name\":\"reviewer\"}]}");
+    defer backend.freeItems(backend.PolicyProfile, std.testing.allocator, profiles);
+    try std.testing.expectEqual(@as(usize, 2), profiles.len);
+    try std.testing.expectEqualStrings("developer", profiles[0].name);
+    try std.testing.expectEqualStrings("reviewer", profiles[1].name);
+
+    const from_strings = try parsePolicyProfiles(std.testing.allocator, "[\"developer\",\"reviewer\"]");
+    defer backend.freeItems(backend.PolicyProfile, std.testing.allocator, from_strings);
+    try std.testing.expectEqual(@as(usize, 2), from_strings.len);
+    try std.testing.expectEqualStrings("reviewer", from_strings[1].name);
+
+    const empty = try parsePolicyProfiles(std.testing.allocator, "{\"profiles\":null}");
+    defer backend.freeItems(backend.PolicyProfile, std.testing.allocator, empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    try std.testing.expectError(error.MissingField, parsePolicyProfiles(std.testing.allocator, "{\"profiles\":[{}]}"));
+    try std.testing.expectError(error.InvalidFieldType, parsePolicyProfiles(std.testing.allocator, "{\"profiles\":[42]}"));
+}
+
+test "SBX-BCK-001.I8 I4 parses recorded proc stats fixture and computes metrics" {
+    // @test(SBX-BCK-001.I8#13fa1d7a)
+    // @test(SBX-BCK-001.I4#87cdf54f)
+    const input = try readFixture(std.testing.allocator, "testdata/sbx/proc_stats.txt");
+    defer std.testing.allocator.free(input);
+    const sample = try parseProcStats(input);
+    try std.testing.expectEqual(@as(u64, 2667 + 0 + 890 + 1083547 + 49 + 0 + 191 + 390), sample.cpu_total);
+    try std.testing.expectEqual(@as(u64, 1083547 + 49), sample.cpu_idle);
+    try std.testing.expectEqual(@as(u64, 15964600), sample.mem_total_kb);
+    try std.testing.expectEqual(@as(u64, 15351496), sample.mem_available_kb);
+
+    const next = backend.VmProcSample{
+        .cpu_total = sample.cpu_total + 100,
+        .cpu_idle = sample.cpu_idle + 75,
+        .mem_total_kb = sample.mem_total_kb,
+        .mem_available_kb = sample.mem_total_kb / 2,
+    };
+    const metrics = backend.computeVmMetrics(sample, next);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), metrics.cpu_percent, 0.001);
+    try std.testing.expectEqual(@as(u64, 7982300), metrics.mem_used_kb);
+    try std.testing.expectEqual(@as(u64, 7982300 * 1024), metrics.mem_used_bytes);
+    try std.testing.expectEqual(@as(u64, 15964600 * 1024), metrics.mem_total_bytes);
+
+    const flat = backend.computeVmMetrics(sample, sample);
+    try std.testing.expectEqual(@as(f32, 0.0), flat.cpu_percent);
+    const reset = backend.computeVmMetrics(next, sample);
+    try std.testing.expectEqual(@as(f32, 0.0), reset.cpu_percent);
+
+    try std.testing.expectError(error.MalformedProcStats, parseProcStats("garbage"));
+    try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu 1 2 3 4\nMemTotal: 1 kB\n"));
+    try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu 1 2 3 4\nMemTotal: 1 MB\nMemAvailable: 1 kB\n"));
+    try std.testing.expectError(error.MalformedProcStats, parseProcStats("cpu a 2 3 4\nMemTotal: 1 kB\nMemAvailable: 1 kB\n"));
+}
+
+test "SBX-BCK-001.E2 skills and profile parsers free partial allocations on OOM" {
+    // @test(SBX-BCK-001.E2#f1627030)
+    const Impl = struct {
+        fn run(allocator: Allocator) !void {
+            var list = try parseSkillsLs(allocator, "{\"store\":\"/tmp/store\",\"skills\":[\"frontend-design\",\"pdf\"]}");
+            list.deinit(allocator);
+            const profiles = try parsePolicyProfiles(allocator, "{\"profiles\":[{\"name\":\"developer\"},{\"name\":\"reviewer\"}]}");
+            backend.freeItems(backend.PolicyProfile, allocator, profiles);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }
 
 test "SBX-BCK-001.E2 parsers free partial allocations on OOM" {

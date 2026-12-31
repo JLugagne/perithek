@@ -13,6 +13,8 @@ pub const ValidationError = error{
     InvalidExecutable,
     InvalidTargetPath,
     InvalidDaemonIdentifier,
+    InvalidSkillName,
+    InvalidSkillRepo,
     ShellWrapperForbidden,
 };
 
@@ -302,6 +304,104 @@ pub fn validatePolicyRuleId(value: []const u8) ValidationError!void {
     return validateDaemonIdentifier(value);
 }
 
+fn isSkillRepoShorthand(value: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, value, ':') != null) return false;
+    var slash: ?usize = null;
+    for (value, 0..) |ch, i| {
+        if (ch == '/') {
+            if (slash != null) return false;
+            slash = i;
+            continue;
+        }
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') continue;
+        return false;
+    }
+    const sep = slash orelse return false;
+    const owner = value[0..sep];
+    const repo = value[sep + 1 ..];
+    if (owner.len == 0 or repo.len == 0) return false;
+    if (std.mem.eql(u8, owner, ".") or std.mem.eql(u8, owner, "..")) return false;
+    if (std.mem.eql(u8, repo, ".") or std.mem.eql(u8, repo, "..")) return false;
+    if (std.mem.indexOf(u8, owner, "..") != null or std.mem.indexOf(u8, repo, "..") != null) return false;
+    if (owner[0] == '-' or repo[0] == '-') return false;
+    return true;
+}
+
+fn isHttpsGitUrl(value: []const u8) bool {
+    const prefix = "https://";
+    if (!std.mem.startsWith(u8, value, prefix)) return false;
+    const rest = value[prefix.len..];
+    if (rest.len == 0) return false;
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+    const host = rest[0..slash];
+    const path = rest[slash + 1 ..];
+    if (host.len == 0 or path.len == 0) return false;
+    if (host[0] == '-' or host[0] == '.') return false;
+    if (std.mem.indexOf(u8, host, "..") != null) return false;
+    for (host) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_') continue;
+        return false;
+    }
+    return true;
+}
+
+fn isSshGitUrl(value: []const u8) bool {
+    if (std.mem.startsWith(u8, value, "ssh://")) {
+        const rest = value["ssh://".len..];
+        if (rest.len == 0) return false;
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+        const authority = rest[0..slash];
+        const path = rest[slash + 1 ..];
+        return authority.len > 0 and path.len > 0;
+    }
+    const at = std.mem.indexOfScalar(u8, value, '@') orelse return false;
+    if (at == 0) return false;
+    const after = value[at + 1 ..];
+    const colon = std.mem.indexOfScalar(u8, after, ':') orelse return false;
+    const host = after[0..colon];
+    const path = after[colon + 1 ..];
+    if (host.len == 0 or path.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, host, '/') != null) return false;
+    if (host[0] == '-' or host[0] == '.') return false;
+    return true;
+}
+
+/// Validate a shared agent skill name (`SKL-MGT-001.I5`: 1..64 printable ASCII
+/// bytes, no leading hyphen, whitespace, path separators, ".." or controls).
+pub fn validateSkillName(value: []const u8) ValidationError!void {
+    if (value.len == 0) return error.Empty;
+    if (value.len > 64) return error.InvalidSkillName;
+    if (value[0] == '-') return error.InitialHyphen;
+    if (containsUtf8C1(value)) return error.ControlCharacter;
+    for (value) |b| {
+        if (b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C) {
+            return error.Whitespace;
+        }
+        if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
+        if (b > 0x7E) return error.InvalidSkillName;
+        if (b == '/' or b == '\\') return error.InvalidSkillName;
+    }
+    if (std.mem.indexOf(u8, value, "..") != null) return error.InvalidSkillName;
+}
+
+/// Validate a skill repository reference (`SKL-MGT-001.I5`): HTTPS Git URL,
+/// SSH Git URL, or GitHub `owner/repo` shorthand with no leading hyphen,
+/// whitespace, or controls.
+pub fn validateSkillRepo(value: []const u8) ValidationError!void {
+    if (value.len == 0) return error.Empty;
+    if (value[0] == '-') return error.InitialHyphen;
+    if (containsUtf8C1(value)) return error.ControlCharacter;
+    for (value) |b| {
+        if (b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C) {
+            return error.Whitespace;
+        }
+        if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
+        if (b > 0x7E) return error.InvalidSkillRepo;
+    }
+    if (isHttpsGitUrl(value) or isSshGitUrl(value) or isSkillRepoShorthand(value)) return;
+    return error.InvalidSkillRepo;
+}
+
 /// @implements(SEC-INP-001.I2#ab91e2ed)
 pub fn invokeProgramIsShell(program: []const u8) bool {
     const base = std.fs.path.basename(program);
@@ -573,6 +673,74 @@ test "SEC-INP-001.S2 rejects flag-like hostnames without invoking sbx" {
 test "SEC-INP-001.S3 rejects container target traversal segments" {
     // @test(SEC-INP-001.S3#908c0c78)
     try std.testing.expectError(error.InvalidTargetPath, validateContainerTargetPath("/workspace/../etc"));
+}
+
+test "SKL-MGT-001.I5 skill names are bounded printable ASCII without separators or controls" {
+    // @test(SKL-MGT-001.I5#cbb9c18c)
+    for ([_][]const u8{ "pdf", "frontend-design", "my_skill.v2", "abcXYZ019", "a" }) |valid| {
+        try validateSkillName(valid);
+    }
+    var max_len_name: [64]u8 = undefined;
+    @memset(&max_len_name, 'a');
+    try validateSkillName(&max_len_name);
+
+    var too_long: [65]u8 = undefined;
+    @memset(&too_long, 'b');
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName(&too_long));
+    try std.testing.expectError(error.Empty, validateSkillName(""));
+    try std.testing.expectError(error.InitialHyphen, validateSkillName("-pdf"));
+    try std.testing.expectError(error.Whitespace, validateSkillName("pdf skill"));
+    try std.testing.expectError(error.Whitespace, validateSkillName("pdf\tskill"));
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName("pdf/skill"));
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName("pdf\\skill"));
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName("pdf..skill"));
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName(".."));
+    try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\x00skill"));
+    try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\x1bskill"));
+    try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\x7fskill"));
+    try std.testing.expectError(error.ControlCharacter, validateSkillName("pdf\xC2\x9Bskill"));
+    try std.testing.expectError(error.InvalidSkillName, validateSkillName("caf\xc3\xa9"));
+}
+
+test "SKL-MGT-001.I5 skill repositories accept HTTPS, SSH, and owner/repo shorthand" {
+    // @test(SKL-MGT-001.I5#cbb9c18c)
+    const valid = [_][]const u8{
+        "anthropics/skills",
+        "owner/repo.git",
+        "https://github.com/anthropics/skills",
+        "https://gitlab.example.com/team/repo.git",
+        "git@github.com:anthropics/skills.git",
+        "ssh://git@github.com/anthropics/skills.git",
+    };
+    for (valid) |repo| try validateSkillRepo(repo);
+
+    const invalid = [_][]const u8{
+        "",
+        "-owner/repo",
+        "--force",
+        "anthropics/skills --force",
+        "anthropics/skills\tx",
+        "http://github.com/anthropics/skills",
+        "git://github.com/anthropics/skills",
+        "file:///tmp/skills",
+        "https:///missing-host",
+        "https://github.com",
+        "anthropics",
+        "anthropics/a/b",
+        "anthropics/",
+        "/repo",
+        "owner/..",
+        "https://github.com/anthropics/skills\x00",
+        "anthropics/skills\x1b",
+        "anthropics/skills\xC2\x80",
+        "ssh://",
+        "git@:repo",
+    };
+    for (invalid) |repo| {
+        const ok = if (validateSkillRepo(repo)) |_| true else |_| false;
+        if (ok) std.debug.print("expected invalid skill repo: {s}\n", .{repo});
+        try std.testing.expect(!ok);
+    }
 }
 
 test "SEC-INP-001.E1 rejects invalid values with a validation error" {

@@ -168,6 +168,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const skills_mod = b.createModule(.{
+        .root_source_file = b.path("src/skills/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "security", .module = security_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "tui", .module = tui_mod },
+            .{ .name = "vaxis", .module = vaxis_mod },
+        },
+    });
+
     // -------------------------------------------------------------------------
     // Main executable (default optimize from -Doptimize)
     // -------------------------------------------------------------------------
@@ -180,6 +192,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "folders", .module = folders_mod },
         .{ .name = "network", .module = network_mod },
         .{ .name = "secrets", .module = secrets_mod },
+        .{ .name = "skills", .module = skills_mod },
     };
 
     const main_mod = b.createModule(.{
@@ -235,6 +248,7 @@ pub fn build(b: *std.Build) void {
         attachLibyaml(rel_folders, libyaml_dep, rel_libyaml, rel_yaml_c_mod);
         const rel_network = b.createModule(.{ .root_source_file = b.path("src/network/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "config", .module = rel_config }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_secrets = b.createModule(.{ .root_source_file = b.path("src/secrets/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "folders", .module = rel_folders }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
+        const rel_skills = b.createModule(.{ .root_source_file = b.path("src/skills/mod.zig"), .target = target, .optimize = .safe, .imports = &.{ .{ .name = "security", .module = rel_security }, .{ .name = "sandbox", .module = rel_sandbox }, .{ .name = "tui", .module = rel_tui }, .{ .name = "vaxis", .module = rel_vaxis } } });
         const rel_main_mod = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -248,6 +262,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "folders", .module = rel_folders },
                 .{ .name = "network", .module = rel_network },
                 .{ .name = "secrets", .module = rel_secrets },
+                .{ .name = "skills", .module = rel_skills },
             },
         });
         rel_main_mod.addOptions("build_options", build_options);
@@ -330,6 +345,16 @@ pub fn build(b: *std.Build) void {
                 "testdata/sbx/help/secret-ls.txt",
                 "testdata/sbx/help/secret-set.txt",
                 "testdata/sbx/help/secret-rm.txt",
+                "testdata/sbx/json/skills_ls.json",
+                "testdata/sbx/proc_stats.txt",
+                "testdata/sbx/help/skills.txt",
+                "testdata/sbx/help/skills-ls.txt",
+                "testdata/sbx/help/skills-add.txt",
+                "testdata/sbx/help/skills-import.txt",
+                "testdata/sbx/help/skills-update.txt",
+                "testdata/sbx/help/skills-rm.txt",
+                "testdata/sbx/help/policy-profile.txt",
+                "testdata/sbx/help/policy-profile-ls.txt",
             },
         },
         .{
@@ -410,6 +435,30 @@ pub fn build(b: *std.Build) void {
             .fixture_inputs = &.{
                 "testdata/sbx/json/real_v054_secret_ls.json",
                 "testdata/sbx/json/secret_ls.json",
+            },
+        },
+        .{
+            .name = "skills",
+            .description = "Run skills store, dialog and async loader tests",
+            .root_source = "src/skills/mod.zig",
+            .imports = &.{
+                .{ .name = "security", .module = security_mod },
+                .{ .name = "sandbox", .module = sandbox_mod },
+                .{ .name = "tui", .module = tui_mod },
+                .{ .name = "vaxis", .module = vaxis_mod },
+                .{ .name = "testutil", .module = testutil_mod },
+            },
+            .fixture_inputs = &.{
+                "testdata/sbx/json/skills_ls.json",
+                "testdata/sbx/proc_stats.txt",
+                "testdata/sbx/help/skills.txt",
+                "testdata/sbx/help/skills-ls.txt",
+                "testdata/sbx/help/skills-add.txt",
+                "testdata/sbx/help/skills-import.txt",
+                "testdata/sbx/help/skills-update.txt",
+                "testdata/sbx/help/skills-rm.txt",
+                "testdata/sbx/help/policy-profile.txt",
+                "testdata/sbx/help/policy-profile-ls.txt",
             },
         },
         .{
