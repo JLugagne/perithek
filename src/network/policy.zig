@@ -14,6 +14,11 @@ pub const Error = security.input.ValidationError || security.authz.Authorization
     InvalidRuleId,
 };
 
+fn scopeTokenMatches(value: []const u8, token: []const u8) bool {
+    if (std.mem.eql(u8, value, token)) return true;
+    return value.len > token.len and std.mem.startsWith(u8, value, token) and value[token.len] == ':';
+}
+
 /// Classify a policy rule's effective scope.
 pub fn classifyScope(rule: *const sandbox.backend.PolicyRule) RuleScope {
     if (rule.provenance) |prov| {
@@ -22,7 +27,10 @@ pub fn classifyScope(rule: *const sandbox.backend.PolicyRule) RuleScope {
         }
     }
     if (rule.scope) |scope| {
-        if (std.mem.eql(u8, scope, "kit")) return .kit;
+        if (scopeTokenMatches(scope, "kit")) return .kit;
+    }
+    if (rule.layer) |layer| {
+        if (scopeTokenMatches(layer, "kit")) return .kit;
     }
     if (rule.policy_name) |name| {
         if (std.mem.startsWith(u8, name, "kit:")) return .kit;
@@ -31,16 +39,25 @@ pub fn classifyScope(rule: *const sandbox.backend.PolicyRule) RuleScope {
         if (std.mem.startsWith(u8, id, "kit:")) return .kit;
     }
     if (rule.scope) |scope| {
-        if (std.mem.eql(u8, scope, "org")) return .org;
+        if (scopeTokenMatches(scope, "org")) return .org;
     }
     if (rule.layer) |layer| {
-        if (std.mem.eql(u8, layer, "org")) return .org;
+        if (scopeTokenMatches(layer, "org")) return .org;
+    }
+    if (rule.policy_name) |name| {
+        if (std.mem.startsWith(u8, name, "org:")) return .org;
+    }
+    if (rule.id) |id| {
+        if (std.mem.startsWith(u8, id, "org:")) return .org;
     }
     if (rule.scope) |scope| {
-        if (std.mem.eql(u8, scope, "global")) return .global;
+        if (scopeTokenMatches(scope, "global")) return .global;
+    }
+    if (rule.layer) |layer| {
+        if (scopeTokenMatches(layer, "global")) return .global;
     }
     if (rule.scope) |scope| {
-        if (std.mem.eql(u8, scope, "sandbox") or std.mem.startsWith(u8, scope, "sandbox:")) return .sandbox;
+        if (scopeTokenMatches(scope, "sandbox")) return .sandbox;
     }
     return .global;
 }
@@ -83,47 +100,42 @@ pub fn isRemovableSandboxNetworkRule(rule: *const sandbox.backend.PolicyRule, ac
 const HostParts = struct {
     host: []const u8,
     port: ?u16,
+    valid: bool = true,
 };
+
+fn allAsciiDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
 
 fn parseHostPort(raw: []const u8) HostParts {
     if (raw.len == 0) return .{ .host = raw, .port = null };
     if (raw[0] == '[') {
-        if (std.mem.indexOfScalar(u8, raw, ']')) |close| {
-            if (close + 1 < raw.len and raw[close + 1] == ':') {
-                const port_text = raw[close + 2 ..];
-                if (port_text.len > 0) {
-                    var digits = true;
-                    for (port_text) |c| {
-                        if (!std.ascii.isDigit(c)) {
-                            digits = false;
-                            break;
-                        }
-                    }
-                    if (digits) {
-                        const port = std.fmt.parseInt(u16, port_text, 10) catch null;
-                        return .{ .host = raw[0 .. close + 1], .port = port };
-                    }
-                }
-            }
-            return .{ .host = raw, .port = null };
-        }
-        return .{ .host = raw, .port = null };
+        const close = std.mem.indexOfScalar(u8, raw, ']') orelse return .{ .host = raw, .port = null };
+        const inside = raw[1..close];
+        _ = std.Io.net.IpAddress.parseIp6(inside, 0) catch return .{ .host = raw, .port = null, .valid = false };
+        const rest = raw[close + 1 ..];
+        if (rest.len == 0) return .{ .host = inside, .port = null };
+        if (rest[0] != ':') return .{ .host = raw, .port = null, .valid = false };
+        const port_text = rest[1..];
+        if (!allAsciiDigits(port_text)) return .{ .host = raw, .port = null, .valid = false };
+        const port = std.fmt.parseInt(u16, port_text, 10) catch return .{ .host = raw, .port = null, .valid = false };
+        if (port == 0) return .{ .host = raw, .port = null, .valid = false };
+        return .{ .host = inside, .port = port };
     }
     const colon_index = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return .{ .host = raw, .port = null };
     if (std.mem.indexOfScalar(u8, raw[0..colon_index], ':') != null) {
+        // Bare IPv6 literal without brackets: keep intact.
         return .{ .host = raw, .port = null };
     }
     const suffix = raw[colon_index + 1 ..];
     if (suffix.len == 0) return .{ .host = raw, .port = null };
-    var all_digits = true;
-    for (suffix) |c| {
-        if (!std.ascii.isDigit(c)) {
-            all_digits = false;
-            break;
-        }
-    }
-    if (!all_digits) return .{ .host = raw, .port = null };
-    const port = std.fmt.parseInt(u16, suffix, 10) catch return .{ .host = raw[0..colon_index], .port = null };
+    if (!allAsciiDigits(suffix)) return .{ .host = raw, .port = null };
+    const port = std.fmt.parseInt(u16, suffix, 10) catch return .{ .host = raw, .port = null, .valid = false };
+    if (port == 0) return .{ .host = raw, .port = null, .valid = false };
     return .{ .host = raw[0..colon_index], .port = port };
 }
 
@@ -158,32 +170,40 @@ fn globMatchesHost(pattern: []const u8, host: []const u8) bool {
     return p == pattern.len;
 }
 
+fn stripTrailingDot(text: []const u8) []const u8 {
+    if (text.len > 1 and text[text.len - 1] == '.') return text[0 .. text.len - 1];
+    return text;
+}
+
 fn hostPatternMatches(pattern_in: []const u8, host_in: []const u8) bool {
-    if (pattern_in.len == 0 or host_in.len == 0) return false;
-    if (std.mem.eql(u8, pattern_in, "**") or std.mem.eql(u8, pattern_in, "*")) return true;
-    if (std.mem.startsWith(u8, pattern_in, "**.")) {
-        const suffix = pattern_in[3..];
-        if (std.ascii.eqlIgnoreCase(host_in, suffix)) return true;
-        if (host_in.len > suffix.len + 1 and host_in[host_in.len - suffix.len - 1] == '.') {
-            return asciiEndsWithIgnoreCase(host_in, suffix);
+    const pattern = stripTrailingDot(pattern_in);
+    const host = stripTrailingDot(host_in);
+    if (pattern.len == 0 or host.len == 0) return false;
+    if (std.mem.eql(u8, pattern, "**") or std.mem.eql(u8, pattern, "*")) return true;
+    if (std.mem.startsWith(u8, pattern, "**.")) {
+        const suffix = pattern[3..];
+        if (std.ascii.eqlIgnoreCase(host, suffix)) return true;
+        if (host.len > suffix.len + 1 and host[host.len - suffix.len - 1] == '.') {
+            return asciiEndsWithIgnoreCase(host, suffix);
         }
         return false;
     }
-    if (std.mem.startsWith(u8, pattern_in, "*.")) {
-        const suffix = pattern_in[2..];
-        if (host_in.len <= suffix.len + 1) return false;
-        return host_in[host_in.len - suffix.len - 1] == '.' and asciiEndsWithIgnoreCase(host_in, suffix);
+    if (std.mem.startsWith(u8, pattern, "*.")) {
+        const suffix = pattern[2..];
+        if (host.len <= suffix.len + 1) return false;
+        return host[host.len - suffix.len - 1] == '.' and asciiEndsWithIgnoreCase(host, suffix);
     }
-    if (std.mem.indexOfAny(u8, pattern_in, "*?") != null) {
-        return globMatchesHost(pattern_in, host_in);
+    if (std.mem.indexOfAny(u8, pattern, "*?") != null) {
+        return globMatchesHost(pattern, host);
     }
-    return std.ascii.eqlIgnoreCase(pattern_in, host_in);
+    return std.ascii.eqlIgnoreCase(pattern, host);
 }
 
 fn resourceMatchesHost(resource: []const u8, host: []const u8) bool {
     if (resource.len == 0 or host.len == 0) return false;
     const pattern = parseHostPort(resource);
     const target = parseHostPort(host);
+    if (!pattern.valid or !target.valid) return false;
     if (pattern.port != null and target.port != null and pattern.port.? != target.port.?) return false;
     return hostPatternMatches(pattern.host, target.host);
 }
@@ -195,13 +215,31 @@ fn ruleMatchesHost(rule: *const sandbox.backend.PolicyRule, host: []const u8) bo
     return false;
 }
 
-/// True when an outer (global/org/kit) deny network rule matches `host`.
+fn isImplicitFallbackDeny(rule: *const sandbox.backend.PolicyRule) bool {
+    if (rule.id) |id| {
+        if (std.mem.eql(u8, id, "default-deny-all")) return true;
+    }
+    if (rule.policy_name) |name| {
+        if (std.mem.eql(u8, name, "default-deny-all")) return true;
+    }
+    if (rule.provenance) |prov| {
+        if (prov.created_via) |via| {
+            if (std.mem.eql(u8, via, "default")) return true;
+        }
+    }
+    return false;
+}
+
+/// True when an explicit outer (global/org/kit) deny network rule matches `host`.
+/// sbx's implicit `default-deny-all` fallback is excluded because it only
+/// applies when no policy decides a request and never shadows sandbox allows.
 /// @implements(NET-POL-001.I4#a3e5e0fb)
 pub fn isShadowedByOuterDeny(rules: []const sandbox.backend.PolicyRule, host: []const u8) bool {
     for (rules) |*rule| {
         if (classifyScope(rule) == .sandbox) continue;
         if (!std.ascii.eqlIgnoreCase(rule.decision, "deny")) continue;
         if (!std.mem.eql(u8, rule.resource_type, "network")) continue;
+        if (isImplicitFallbackDeny(rule)) continue;
         if (rule.status) |status| {
             if (!std.ascii.eqlIgnoreCase(status, "active")) continue;
         }
@@ -242,10 +280,6 @@ fn handleBackendError(allocator: std.mem.Allocator, be_val: sandbox.backend.Back
         }
     }
     return mapBackendError(&be);
-}
-
-fn freeOwnedBackendError(allocator: std.mem.Allocator, be_val: sandbox.backend.BackendError) Error!void {
-    return handleBackendError(allocator, be_val, null);
 }
 
 /// Allow `host` for the active sandbox only (requires explicit host-user key origin).
@@ -326,10 +360,12 @@ pub fn findOppositeSandboxRules(
     errdefer found.deinit(allocator);
     for (rules) |*rule| {
         if (!isRemovableSandboxNetworkRule(rule, active_sandbox)) continue;
-        const rule_is_deny = std.ascii.eqlIgnoreCase(rule.decision, "deny");
+        if (rule.status) |status| {
+            if (!std.ascii.eqlIgnoreCase(status, "active")) continue;
+        }
         const opposite = switch (target_decision) {
-            .allow => rule_is_deny,
-            .deny => !rule_is_deny,
+            .allow => std.ascii.eqlIgnoreCase(rule.decision, "deny"),
+            .deny => std.ascii.eqlIgnoreCase(rule.decision, "allow"),
         };
         if (!opposite) continue;
         if (!ruleMatchesHost(rule, host)) continue;
@@ -350,6 +386,7 @@ fn resolveConflictAndRetryImpl(
     opposite_rules: []const *const sandbox.backend.PolicyRule,
     origin: security.authz.Origin,
     refresh: bool,
+    message_out: ?*?[]u8,
 ) Error!void {
     const action: security.authz.UserAction = switch (target_decision) {
         .allow => .network_allow,
@@ -359,7 +396,10 @@ fn resolveConflictAndRetryImpl(
     try security.input.validateSandboxName(sandbox_name);
     try security.input.validateHostname(host);
 
+    // Validate every rule before removing any: non-removable rules and invalid IDs
+    // leave the system untouched.
     for (opposite_rules) |rule| {
+        if (!isRemovableSandboxNetworkRule(rule, sandbox_name)) return error.NonRemovableRule;
         if (rule.id) |id| try security.input.validatePolicyRuleId(id);
     }
     for (opposite_rules) |rule| {
@@ -369,19 +409,19 @@ fn resolveConflictAndRetryImpl(
             .{ .resource = host };
         switch (backend.removeNetworkRule(allocator, sandbox_name, selector)) {
             .ok => {},
-            .err => |be_val| return freeOwnedBackendError(allocator, be_val),
+            .err => |be_val| return handleBackendError(allocator, be_val, message_out),
         }
     }
 
     switch (target_decision) {
-        .allow => try allowHost(allocator, backend, sandbox_name, host, origin),
-        .deny => try denyHost(allocator, backend, sandbox_name, host, origin),
+        .allow => try allowHostWithMessage(allocator, backend, sandbox_name, host, origin, message_out),
+        .deny => try denyHostWithMessage(allocator, backend, sandbox_name, host, origin, message_out),
     }
 
     if (refresh) {
         switch (backend.listPolicies(allocator, sandbox_name)) {
             .ok => |rules| sandbox.backend.freeItems(sandbox.backend.PolicyRule, allocator, rules),
-            .err => |be_val| return freeOwnedBackendError(allocator, be_val),
+            .err => |be_val| return handleBackendError(allocator, be_val, message_out),
         }
     }
 }
@@ -398,7 +438,21 @@ pub fn resolveConflictAndRetry(
     opposite_rules: []const *const sandbox.backend.PolicyRule,
     origin: security.authz.Origin,
 ) Error!void {
-    return resolveConflictAndRetryImpl(allocator, backend, sandbox_name, host, target_decision, opposite_rules, origin, true);
+    return resolveConflictAndRetryImpl(allocator, backend, sandbox_name, host, target_decision, opposite_rules, origin, true, null);
+}
+
+/// Variant of `resolveConflictAndRetry` capturing sanitized backend stderr.
+pub fn resolveConflictAndRetryWithMessage(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    opposite_rules: []const *const sandbox.backend.PolicyRule,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
+    return resolveConflictAndRetryImpl(allocator, backend, sandbox_name, host, target_decision, opposite_rules, origin, true, message_out);
 }
 
 /// Internal dialog helper: resolve conflict and retry without its own policy ls
@@ -412,7 +466,95 @@ pub fn resolveConflictAndRetryNoRefresh(
     opposite_rules: []const *const sandbox.backend.PolicyRule,
     origin: security.authz.Origin,
 ) Error!void {
-    return resolveConflictAndRetryImpl(allocator, backend, sandbox_name, host, target_decision, opposite_rules, origin, false);
+    return resolveConflictAndRetryImpl(allocator, backend, sandbox_name, host, target_decision, opposite_rules, origin, false, null);
+}
+
+/// Dialog variant capturing sanitized backend stderr without a trailing refresh.
+pub fn resolveConflictAndRetryNoRefreshWithMessage(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    opposite_rules: []const *const sandbox.backend.PolicyRule,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
+    return resolveConflictAndRetryImpl(allocator, backend, sandbox_name, host, target_decision, opposite_rules, origin, false, message_out);
+}
+
+fn resolveConflictByResourceImpl(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    origin: security.authz.Origin,
+    refresh: bool,
+    message_out: ?*?[]u8,
+) Error!void {
+    const action: security.authz.UserAction = switch (target_decision) {
+        .allow => .network_allow,
+        .deny => .network_deny,
+    };
+    _ = try security.authz.authorize(origin, action);
+    try security.input.validateSandboxName(sandbox_name);
+    try security.input.validateHostname(host);
+
+    switch (backend.removeNetworkRule(allocator, sandbox_name, .{ .resource = host })) {
+        .ok => {},
+        .err => |be_val| return handleBackendError(allocator, be_val, message_out),
+    }
+    switch (target_decision) {
+        .allow => try allowHostWithMessage(allocator, backend, sandbox_name, host, origin, message_out),
+        .deny => try denyHostWithMessage(allocator, backend, sandbox_name, host, origin, message_out),
+    }
+    if (refresh) {
+        switch (backend.listPolicies(allocator, sandbox_name)) {
+            .ok => |rules| sandbox.backend.freeItems(sandbox.backend.PolicyRule, allocator, rules),
+            .err => |be_val| return handleBackendError(allocator, be_val, message_out),
+        }
+    }
+}
+
+/// Fallback `--resource <host>` conflict resolution, fully authorized and validated.
+/// @implements(NET-POL-001.I5#5f8c6eb9)
+/// @implements(NET-POL-001.I6#0650faca)
+pub fn resolveConflictByResourceAndRetry(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    origin: security.authz.Origin,
+) Error!void {
+    return resolveConflictByResourceImpl(allocator, backend, sandbox_name, host, target_decision, origin, true, null);
+}
+
+/// Fallback conflict resolution capturing sanitized backend stderr.
+pub fn resolveConflictByResourceAndRetryWithMessage(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
+    return resolveConflictByResourceImpl(allocator, backend, sandbox_name, host, target_decision, origin, true, message_out);
+}
+
+/// Fallback conflict resolution without the trailing refresh, capturing backend stderr.
+pub fn resolveConflictByResourceAndRetryNoRefreshWithMessage(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    host: []const u8,
+    target_decision: sandbox.backend.Decision,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
+    return resolveConflictByResourceImpl(allocator, backend, sandbox_name, host, target_decision, origin, false, message_out);
 }
 
 /// Remove a confirmed removable sandbox network rule inline.
@@ -425,6 +567,29 @@ pub fn removeRule(
     rule: *const sandbox.backend.PolicyRule,
     origin: security.authz.Origin,
 ) Error!void {
+    return removeRuleImpl(allocator, backend, sandbox_name, rule, origin, null);
+}
+
+/// Inline rule removal capturing sanitized backend stderr.
+pub fn removeRuleWithMessage(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    rule: *const sandbox.backend.PolicyRule,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
+    return removeRuleImpl(allocator, backend, sandbox_name, rule, origin, message_out);
+}
+
+fn removeRuleImpl(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    sandbox_name: []const u8,
+    rule: *const sandbox.backend.PolicyRule,
+    origin: security.authz.Origin,
+    message_out: ?*?[]u8,
+) Error!void {
     _ = try security.authz.authorize(origin, .network_deny);
     try security.input.validateSandboxName(sandbox_name);
     if (!isRemovableSandboxNetworkRule(rule, sandbox_name)) return error.NonRemovableRule;
@@ -432,7 +597,7 @@ pub fn removeRule(
     try security.input.validatePolicyRuleId(id);
     switch (backend.removeNetworkRule(allocator, sandbox_name, .{ .id = id })) {
         .ok => return,
-        .err => |be_val| return freeOwnedBackendError(allocator, be_val),
+        .err => |be_val| return handleBackendError(allocator, be_val, message_out),
     }
 }
 
@@ -476,8 +641,10 @@ test "NET-POL-001.I4 ground-truth policy ls classifies scopes and removable sand
     try std.testing.expectEqual(RuleScope.global, classifyScope(fs_rule.?));
     try std.testing.expect(!isRemovableSandboxNetworkRule(fs_rule.?, "opencode-perithek"));
     try std.testing.expectEqual(RuleScope.global, classifyScope(deny_all.?));
-    try std.testing.expect(isShadowedByOuterDeny(rules, "api.example.com:443"));
-    try std.testing.expect(isShadowedByOuterDeny(rules, "registry.npmjs.org"));
+    // The live v0.54.1 fixture only has sbx's implicit `default-deny-all` fallback,
+    // which never shadows sandbox allow rules.
+    try std.testing.expect(!isShadowedByOuterDeny(rules, "api.example.com:443"));
+    try std.testing.expect(!isShadowedByOuterDeny(rules, "registry.npmjs.org"));
     try std.testing.expect(!isShadowedByOuterDeny(rules[0..2], "api.example.com"));
 }
 
@@ -1004,4 +1171,256 @@ test "NET-POL-001.I5 findOppositeSandboxRules OOM safe" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "NET-POL-001.I4 anti-Goodhart host normalization, scopes and fallback shadowing" {
+    // @test(NET-POL-001.I4#a3e5e0fb)
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    const std_test = std.testing;
+    // Wildcards never over-match sibling or bare apex hosts.
+    try std_test.expect(!hostPatternMatches("*.example.com", "evil-example.com"));
+    try std_test.expect(!hostPatternMatches("*.example.com", "example.com"));
+    try std_test.expect(hostPatternMatches("*.example.com", "sub.example.com"));
+    try std_test.expect(hostPatternMatches("**.example.com", "example.com"));
+    try std_test.expect(hostPatternMatches("**.example.com", "sub.example.com"));
+    try std_test.expect(!hostPatternMatches("**.example.com", "evil-example.com"));
+
+    // Bracketed IPv6 + port normalization matches bare IPv6 and enforces ports.
+    try std_test.expect(resourceMatchesHost("[::1]:443", "::1"));
+    try std_test.expect(resourceMatchesHost("::1", "[::1]:443"));
+    try std_test.expect(resourceMatchesHost("[::1]:443", "[::1]"));
+    try std_test.expect(!resourceMatchesHost("[::1]:443", "[::1]:80"));
+    try std_test.expect(resourceMatchesHost("[::1]", "[::1]:443"));
+
+    // Invalid/out-of-range ports must never be stripped into a match-all host.
+    try std_test.expect(!parseHostPort("api.example.com:99999").valid);
+    try std_test.expect(!parseHostPort("api.example.com:0").valid);
+    try std_test.expect(!parseHostPort("[::1]:99999").valid);
+    try std_test.expect(!resourceMatchesHost("api.example.com:99999", "api.example.com"));
+    try std_test.expect(!resourceMatchesHost("api.example.com:0", "api.example.com"));
+    try std_test.expect(!resourceMatchesHost("api.example.com:99999", "api.example.com:443"));
+
+    // Trailing FQDN dot is stripped on both pattern and host.
+    try std_test.expect(hostPatternMatches("api.example.com", "api.example.com."));
+    try std_test.expect(hostPatternMatches("api.example.com.", "api.example.com"));
+    try std_test.expect(hostPatternMatches("*.example.com", "api.example.com."));
+    try std_test.expect(hostPatternMatches("api.example.com", "api.example.com..") == false);
+
+    // Colon-prefixed kit/org scopes remain classified after normalization.
+    var kit_scope_rule = sandbox.backend.PolicyRule{
+        .scope = @constCast("kit:foo"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .resources = &.{},
+    };
+    try std_test.expectEqual(RuleScope.kit, classifyScope(&kit_scope_rule));
+    var org_scope_rule = sandbox.backend.PolicyRule{
+        .scope = @constCast("org:acme"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .resources = &.{},
+    };
+    try std_test.expectEqual(RuleScope.org, classifyScope(&org_scope_rule));
+    var org_name_rule = sandbox.backend.PolicyRule{
+        .scope = @constCast("sandbox:s"),
+        .policy_name = @constCast("org:acme"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .resources = &.{},
+    };
+    try std_test.expectEqual(RuleScope.org, classifyScope(&org_name_rule));
+    try std_test.expect(!isRemovableSandboxNetworkRule(&org_name_rule, "s"));
+
+    // Implicit fallback deny-all never shadows sandbox allows.
+    var fallback_res = [1][]u8{@constCast("**")};
+    const fallback_rule = sandbox.backend.PolicyRule{
+        .id = @constCast("default-deny-all"),
+        .policy_name = @constCast("default-deny-all"),
+        .scope = @constCast("global"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .status = @constCast("active"),
+        .provenance = .{ .created_via = @constCast("default") },
+        .resources = fallback_res[0..],
+    };
+    const fallback_rules = [_]sandbox.backend.PolicyRule{fallback_rule};
+    try std_test.expect(!isShadowedByOuterDeny(&fallback_rules, "api.example.com"));
+
+    // Explicit global/org deny rules still shadow, including explicit "**".
+    var explicit_res = [1][]u8{@constCast("**")};
+    const explicit_global = sandbox.backend.PolicyRule{
+        .id = @constCast("global-deny"),
+        .scope = @constCast("global"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .status = @constCast("active"),
+        .provenance = .{ .created_via = @constCast("added") },
+        .resources = explicit_res[0..],
+    };
+    const explicit_rules = [_]sandbox.backend.PolicyRule{explicit_global};
+    try std_test.expect(isShadowedByOuterDeny(&explicit_rules, "api.example.com"));
+
+    // Disabled outer deny rules do not shadow.
+    const disabled_global = sandbox.backend.PolicyRule{
+        .id = @constCast("global-deny-disabled"),
+        .scope = @constCast("global"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .status = @constCast("disabled"),
+        .resources = explicit_res[0..],
+    };
+    const disabled_rules = [_]sandbox.backend.PolicyRule{disabled_global};
+    try std_test.expect(!isShadowedByOuterDeny(&disabled_rules, "api.example.com"));
+}
+
+test "NET-POL-001.I5 findOppositeSandboxRules skips disabled and non-exact decisions" {
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    const allocator = std.testing.allocator;
+    var allow_res = [1][]u8{@constCast("api.example.com")};
+    const disabled_deny = sandbox.backend.PolicyRule{
+        .id = @constCast("rule-disabled"),
+        .scope = @constCast("sandbox:claude-demo"),
+        .applies_to = @constCast("sandbox:claude-demo"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .status = @constCast("disabled"),
+        .editable = true,
+        .resources = allow_res[0..],
+    };
+    const non_exact = sandbox.backend.PolicyRule{
+        .id = @constCast("rule-ask"),
+        .scope = @constCast("sandbox:claude-demo"),
+        .applies_to = @constCast("sandbox:claude-demo"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("ask"),
+        .status = @constCast("active"),
+        .editable = true,
+        .resources = allow_res[0..],
+    };
+    const same_decision = sandbox.backend.PolicyRule{
+        .id = @constCast("rule-allow"),
+        .scope = @constCast("sandbox:claude-demo"),
+        .applies_to = @constCast("sandbox:claude-demo"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("allow"),
+        .status = @constCast("active"),
+        .editable = true,
+        .resources = allow_res[0..],
+    };
+    const rules = [_]sandbox.backend.PolicyRule{ disabled_deny, non_exact, same_decision };
+    const found_allow = try findOppositeSandboxRules(allocator, &rules, "claude-demo", "api.example.com", .allow);
+    defer allocator.free(found_allow);
+    try std.testing.expectEqual(@as(usize, 0), found_allow.len);
+    const found_deny = try findOppositeSandboxRules(allocator, &rules, "claude-demo", "api.example.com", .deny);
+    defer allocator.free(found_deny);
+    try std.testing.expectEqual(@as(usize, 1), found_deny.len);
+    try std.testing.expectEqualStrings("rule-allow", found_deny[0].id.?);
+}
+
+test "NET-POL-001.I5 resolveConflictAndRetry refuses non-removable rules with zero removals" {
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    // @test(NET-POL-001.I8#b340ad02)
+    const allocator = std.testing.allocator;
+    var res = [1][]u8{@constCast("api.example.com")};
+
+    var fixtures = [_]sandbox.backend.PolicyRule{
+        .{
+            .id = @constCast("rule-global"),
+            .scope = @constCast("global"),
+            .resource_type = @constCast("network"),
+            .decision = @constCast("deny"),
+            .status = @constCast("active"),
+            .editable = true,
+            .resources = res[0..],
+        },
+        .{
+            .id = @constCast("rule-org"),
+            .scope = @constCast("org"),
+            .layer = @constCast("org"),
+            .resource_type = @constCast("network"),
+            .decision = @constCast("deny"),
+            .status = @constCast("active"),
+            .editable = true,
+            .resources = res[0..],
+        },
+        .{
+            .id = @constCast("rule-kit"),
+            .scope = @constCast("sandbox:claude-demo"),
+            .policy_name = @constCast("kit:foo"),
+            .resource_type = @constCast("network"),
+            .decision = @constCast("deny"),
+            .status = @constCast("active"),
+            .editable = true,
+            .resources = res[0..],
+        },
+        .{
+            .id = @constCast("rule-fs"),
+            .scope = @constCast("sandbox:claude-demo"),
+            .applies_to = @constCast("sandbox:claude-demo"),
+            .resource_type = @constCast("filesystem:read"),
+            .decision = @constCast("deny"),
+            .status = @constCast("active"),
+            .editable = true,
+            .resources = res[0..],
+        },
+        .{
+            .id = @constCast("rule-other-sandbox"),
+            .scope = @constCast("sandbox:other-sandbox"),
+            .applies_to = @constCast("sandbox:other-sandbox"),
+            .resource_type = @constCast("network"),
+            .decision = @constCast("deny"),
+            .status = @constCast("active"),
+            .editable = true,
+            .resources = res[0..],
+        },
+    };
+    for (fixtures[0..], 0..) |_, index| {
+        const rule = &fixtures[index];
+        var backend = SelectorBackend{};
+        const ptrs = [_]*const sandbox.backend.PolicyRule{rule};
+        try std.testing.expectError(
+            error.NonRemovableRule,
+            resolveConflictAndRetry(allocator, backend.asBackend(), "claude-demo", "api.example.com", .allow, &ptrs, .host_user_key),
+        );
+        try std.testing.expectEqual(@as(usize, 0), backend.removed_count);
+        try std.testing.expectEqual(@as(usize, 0), backend.allow_calls);
+        try std.testing.expectEqual(@as(usize, 0), backend.deny_calls);
+        try std.testing.expectEqual(@as(usize, 0), backend.policy_list_calls);
+    }
+}
+
+test "NET-POL-001.I5 resolveConflictByResourceAndRetry validates origin, sandbox and host first" {
+    // @test(NET-POL-001.I5#5f8c6eb9)
+    // @test(NET-POL-001.I3#6b8b9d92)
+    // @test(NET-POL-001.I6#0650faca)
+    const allocator = std.testing.allocator;
+    var backend = SelectorBackend{};
+    const sx = backend.asBackend();
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        resolveConflictByResourceAndRetry(allocator, sx, "claude-demo", "api.example.com", .allow, .daemon_event),
+    );
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        resolveConflictByResourceAndRetry(allocator, sx, "claude-demo", "api.example.com", .deny, .automatic_timer),
+    );
+    try std.testing.expectError(
+        error.InvalidSandboxName,
+        resolveConflictByResourceAndRetry(allocator, sx, "bad@sbx", "api.example.com", .allow, .host_user_key),
+    );
+    try std.testing.expectError(
+        error.InitialHyphen,
+        resolveConflictByResourceAndRetry(allocator, sx, "claude-demo", "--all", .allow, .host_user_key),
+    );
+    try std.testing.expectEqual(@as(usize, 0), backend.removed_count);
+    try std.testing.expectEqual(@as(usize, 0), backend.allow_calls + backend.deny_calls);
+
+    try resolveConflictByResourceAndRetry(allocator, sx, "claude-demo", "api.example.com", .deny, .host_user_key);
+    try std.testing.expectEqual(@as(usize, 1), backend.removed_count);
+    try std.testing.expect(!backend.removed[0].is_id);
+    try std.testing.expectEqualStrings("api.example.com", backend.removed[0].buf[0..backend.removed[0].len]);
+    try std.testing.expectEqual(@as(usize, 0), backend.allow_calls);
+    try std.testing.expectEqual(@as(usize, 1), backend.deny_calls);
+    try std.testing.expectEqual(@as(usize, 1), backend.policy_list_calls);
 }

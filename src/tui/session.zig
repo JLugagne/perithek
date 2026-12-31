@@ -215,6 +215,66 @@ pub const DialogHost = struct {
     osc2: *osc2.Osc2Controller,
     menu_model: *menu.MenuModel,
     router: *router_mod.Router,
+    approval_override: ?u32 = null,
+    approval_override_generation: u64 = 0,
+    approval_override_epoch: u64 = 0,
+
+    /// Record a successful host-user approval response so stale worker
+    /// summaries cannot restore the pre-response count before resync finishes.
+    pub fn recordApprovalResponse(self: *DialogHost, open_approvals: usize) void {
+        const clamped = clampU32(open_approvals);
+        const sum = self.worker.summary();
+        self.approval_override = clamped;
+        self.approval_override_generation = sum.resync_generation;
+        self.approval_override_epoch = sum.approval_epoch;
+        self.status_bar.open_approvals = clamped;
+        var counts = self.menu_model.counts;
+        counts.open_approvals = clamped;
+        self.menu_model.setCounts(counts);
+        self.worker.requestResync(.reconnect);
+    }
+
+    /// Effective open-approval count for the live loop; holds the local
+    /// response override until the worker's resync generation/epoch advances.
+    pub fn effectiveOpenApprovals(self: *DialogHost, sum: sandbox.resync.Summary) u32 {
+        if (self.approval_override) |override| {
+            if (sum.resync_generation != self.approval_override_generation or
+                sum.approval_epoch != self.approval_override_epoch)
+            {
+                self.approval_override = null;
+                return clampU32(sum.open_approvals);
+            }
+            return override;
+        }
+        return clampU32(sum.open_approvals);
+    }
+
+    /// Apply one loop turn's worker counters to status bar, OSC 2 and menu badges.
+    pub fn applyLiveCounters(self: *DialogHost, sum: sandbox.resync.Summary) void {
+        const open = self.effectiveOpenApprovals(sum);
+        const unread = clampU32(sum.unread_count);
+        self.osc2.setCounters(open, sum.unread_count);
+        self.status_bar.open_approvals = open;
+        self.status_bar.unread_count = unread;
+        var counts = self.menu_model.counts;
+        counts.open_approvals = open;
+        counts.unread_count = unread;
+        self.menu_model.setCounts(counts);
+    }
+
+    /// Pull the worker's blocked network log snapshot into the `[n]` badge.
+    pub fn refreshBlockedHosts(self: *DialogHost) bool {
+        const items = self.worker.cloneNetworkLog(self.allocator) catch return false;
+        defer sandbox.backend.freeItems(sandbox.backend.NetworkLogEntry, self.allocator, items);
+        var blocked: u32 = 0;
+        for (items) |entry| {
+            if (entry.decision == .deny) blocked +|= 1;
+        }
+        var counts = self.menu_model.counts;
+        counts.blocked_hosts = blocked;
+        self.menu_model.setCounts(counts);
+        return true;
+    }
 };
 
 /// Optional vtable seam allowing the composition root to inject modal dialog
@@ -338,14 +398,16 @@ const OscWriter = struct {
     }
 };
 
-const OverlayState = struct {
+/// Session overlay controller bridging router dialog events to a `DialogProvider`.
+pub const OverlayState = struct {
     worker: *sandbox.events.EventWorker,
     osc2_ctl: *osc2.Osc2Controller,
     provider: ?*const DialogProvider = null,
     dialog_host: ?*DialogHost = null,
     menu_open: bool = false,
 
-    fn sink(self: *OverlayState) router_mod.OverlaySink {
+    /// Build the `Router` overlay sink backed by this state.
+    pub fn sink(self: *OverlayState) router_mod.OverlaySink {
         return .{ .ctx = self, .vtable = &overlay_vtable };
     }
 
@@ -713,6 +775,7 @@ fn runSessionLoop(
     overlay_state.dialog_host = &dialog_host;
 
     var last_approval_epoch: u64 = 0;
+    var last_network_log_generation: u64 = 0;
     var iterations: usize = 0;
 
     while (true) {
@@ -799,27 +862,15 @@ fn runSessionLoop(
                 last_approval_epoch = sum.approval_epoch;
             } else |_| {}
         }
-        osc2_ctl.setCounters(@intCast(sum.open_approvals), sum.unread_count);
-
-        var counts = router.menu_model.counts;
-        counts.open_approvals = clampU32(sum.open_approvals);
-        counts.unread_count = clampU32(sum.unread_count);
-        router.menu_model.setCounts(counts);
-
-        var ev_buf: [32]sandbox.backend.Event = undefined;
-        const ev_count = worker.drainEvents(&ev_buf);
-        for (ev_buf[0..ev_count]) |*ev| {
-            if (dialog_provider) |provider| {
-                if (provider.vtable.event) |event_fn| event_fn(provider.ctx, &dialog_host, ev);
-            }
-            worker.freeEvent(ev);
+        if (sum.initialized and sum.resync_generation != last_network_log_generation) {
+            if (dialog_host.refreshBlockedHosts()) last_network_log_generation = sum.resync_generation;
         }
+        _ = drainLiveEvents(worker, dialog_provider, &dialog_host);
 
         const mode = router.currentFocus();
         bar_state.focus = mode;
         bar_state.offline = sum.offline;
-        bar_state.open_approvals = clampU32(sum.open_approvals);
-        bar_state.unread_count = clampU32(sum.unread_count);
+        dialog_host.applyLiveCounters(sum);
 
         const root_win = vx.window();
         if (displayVt(&mgr, &router)) |vt_state| {
@@ -875,6 +926,32 @@ fn runSessionLoop(
             error.WouldBlock, error.WriteFailed => {},
         };
     }
+}
+
+const max_event_drain_batches: usize = 8;
+
+/// Drain queued worker events in bounded batches (up to 8 * 32 = 256 events).
+fn drainLiveEvents(
+    worker: *sandbox.events.EventWorker,
+    dialog_provider: ?*const DialogProvider,
+    dialog_host: *DialogHost,
+) usize {
+    var ev_buf: [32]sandbox.backend.Event = undefined;
+    var drained: usize = 0;
+    var batches: usize = 0;
+    while (batches < max_event_drain_batches) : (batches += 1) {
+        const ev_count = worker.drainEvents(&ev_buf);
+        if (ev_count == 0) break;
+        for (ev_buf[0..ev_count]) |*ev| {
+            if (dialog_provider) |provider| {
+                if (provider.vtable.event) |event_fn| event_fn(provider.ctx, dialog_host, ev);
+            }
+            worker.freeEvent(ev);
+        }
+        drained += ev_count;
+        if (ev_count < ev_buf.len) break;
+    }
+    return drained;
 }
 
 /// Run the live interactive TUI session for `request`, returning the process exit code.
@@ -1716,4 +1793,125 @@ test "NET-IN-001 DialogProvider hook opens dialogs, forwards keys and syncs Focu
     _ = try router.handleKey(.{ .codepoint = vaxis.Key.escape });
     try expectEqual(@as(usize, 1), harness.closed);
     try expectEqual(focus.Focus.agent, router.currentFocus());
+}
+
+test "session DialogHost refreshBlockedHosts and approval override keep live counters stable" {
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"blocked-one.example.com\",\"count\":2},{\"host\":\"blocked-two.example.com\",\"count\":1}]}",
+        .approvals_json = "[]",
+    });
+    var backend = NoticeTestBackend{ .inner = fake.asBackend(), .events = &.{} };
+    const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+        .sandbox_name = "my-box",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        backend.shutdown.store(true, .release);
+        worker.deinit();
+    }
+    var waited: usize = 0;
+    while (waited < 3000 and !(worker.summary().initialized and worker.summary().resync_generation > 0)) : (waited += 5) {
+        sleepMs(5);
+    }
+    try expect(worker.summary().initialized and worker.summary().resync_generation > 0);
+
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &ProviderTestPort.vtable },
+        .overlay = router_mod.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = status_bar.StatusBarState{};
+    var osc_writer = RecordingOscWriter{};
+    var osc = try osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "my-box",
+        .writer = osc_writer.port(),
+    });
+    defer osc.deinit();
+    var host = DialogHost{
+        .allocator = allocator,
+        .backend = backend.backend(),
+        .worker = worker,
+        .sandbox_name = "my-box",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+
+    try expect(host.refreshBlockedHosts());
+    try expectEqual(@as(u32, 2), router.menu_model.counts.blocked_hosts);
+
+    // A stale summary must not stomp the locally decremented approval counters.
+    host.recordApprovalResponse(1);
+    var stale = worker.summary();
+    stale.open_approvals = 5;
+    stale.unread_count = 3;
+    stale.resync_generation = host.approval_override_generation;
+    stale.approval_epoch = host.approval_override_epoch;
+    for (0..3) |_| {
+        host.applyLiveCounters(stale);
+        try expectEqual(@as(u32, 1), bar.open_approvals);
+        try expectEqual(@as(u64, 1), osc.open_approvals);
+        try expectEqual(@as(u32, 1), router.menu_model.counts.open_approvals);
+        try expectEqual(@as(u32, 2), router.menu_model.counts.blocked_hosts);
+    }
+    // Once the worker resync generation/approval epoch advances, the override clears.
+    var fresh = stale;
+    fresh.resync_generation += 1;
+    fresh.approval_epoch += 1;
+    fresh.open_approvals = 1;
+    host.applyLiveCounters(fresh);
+    try expect(host.approval_override == null);
+    try expectEqual(@as(u32, 1), bar.open_approvals);
+    try expectEqual(@as(u64, 1), osc.open_approvals);
+    try expectEqual(@as(u32, 2), router.menu_model.counts.blocked_hosts);
+}
+
+test "session drainLiveEvents drains more than one 32-event batch in a bounded loop" {
+    const allocator = std.testing.allocator;
+    var lines_buf: [40][160]u8 = undefined;
+    var lines: [40][]const u8 = undefined;
+    for (0..40) |i| {
+        lines[i] = try std.fmt.bufPrint(&lines_buf[i], "{{\"id\":\"e{d}\",\"type\":\"network.blocked\",\"sandbox_name\":\"my-box\",\"data\":{{\"host\":\"batch-{d}.example.com\"}}}}", .{ i, i });
+    }
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = "[]" });
+    var backend = NoticeTestBackend{ .inner = fake.asBackend(), .events = lines[0..] };
+    backend.released.store(40, .release);
+    const worker = try sandbox.events.EventWorker.start(allocator, backend.backend(), .{
+        .sandbox_name = "my-box",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+    });
+    defer {
+        backend.shutdown.store(true, .release);
+        worker.deinit();
+    }
+    var waited: usize = 0;
+    while (waited < 3000 and worker.summary().queue_len < 40) : (waited += 5) {
+        sleepMs(5);
+    }
+    try expect(worker.summary().queue_len >= 40);
+
+    const CountingProvider = struct {
+        count: usize = 0,
+        fn event(ctx: ?*anyopaque, _: *DialogHost, _: *const sandbox.backend.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+        }
+        const vtable = DialogProvider.VTable{ .event = event };
+    };
+    var counting = CountingProvider{};
+    const provider = DialogProvider{ .ctx = &counting, .vtable = &CountingProvider.vtable };
+    var dummy_host: DialogHost = undefined;
+    const drained = drainLiveEvents(worker, &provider, &dummy_host);
+    try expect(drained >= 40);
+    try expectEqual(drained, counting.count);
+    try expectEqual(@as(usize, 0), worker.summary().queue_len);
 }
