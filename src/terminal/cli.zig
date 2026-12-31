@@ -1853,7 +1853,7 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                             const opened: ?std.Io.Dir = if (std.fs.path.isAbsolute(dir))
                                 std.Io.Dir.openDirAbsolute(ctx.io, dir, .{}) catch null
                             else
-                                std.Io.Dir.cwd().openDir(ctx.io, dir, .{}) catch null;
+                                ctx.base_dir.openDir(ctx.io, dir, .{}) catch null;
                             if (opened) |d| {
                                 target_dir = d;
                                 run_ctx.base_dir = d;

@@ -930,10 +930,14 @@ pub const EditorDialog = struct {
 
     fn handleUnsavedGuard(self: *EditorDialog, key: Key, host: ?*tui.session.DialogHost) Error!void {
         switch (key) {
-            .escape => self.layer = .editor,
+            .escape => {
+                self.layer = .editor;
+                self.close_after_save = false;
+            },
             .char => |ch| switch (ch) {
                 's', 'S' => {
                     if (self.session_mode) {
+                        self.close_after_save = true;
                         try self.handleSave();
                     } else {
                         self.model.saveAll() catch {};
@@ -1202,12 +1206,22 @@ pub const EditorDialog = struct {
             if (mounts.len > 0) self.allocator.free(mounts);
         }
         const out = self.allocator.alloc(terminal.cli.WorkspaceMount, mounts.len) catch return error.OutOfMemory;
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |m| {
+                self.allocator.free(m.path);
+                if (m.target) |t| self.allocator.free(t);
+            }
+            self.allocator.free(out);
+        }
         for (mounts, 0..) |m, i| {
-            out[i] = .{
-                .path = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory,
-                .target = if (m.target) |t| (self.allocator.dupe(u8, t) catch return error.OutOfMemory) else null,
-                .read_only = m.read_only,
-            };
+            const path_copy = self.allocator.dupe(u8, m.path) catch return error.OutOfMemory;
+            const target_copy: ?[]u8 = if (m.target) |t| (self.allocator.dupe(u8, t) catch {
+                self.allocator.free(path_copy);
+                return error.OutOfMemory;
+            }) else null;
+            out[i] = .{ .path = path_copy, .target = target_copy, .read_only = m.read_only };
+            filled = i + 1;
         }
         return out;
     }
@@ -3667,6 +3681,16 @@ test "FLD-EDT-001.I3 I4 port form exposes protocol tcp/udp and rejects invalid p
     }
     try expectEqual(@as(usize, 1), ports.len);
     try expectEqualStrings("udp", ports[0].protocol.?);
+    // Reject invalid protocol inline and keep existing port list intact.
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, null);
+    for ("9090") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, null);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    for ("icmp") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, null);
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.input_form, dialog.layer);
+    try expect(dialog.model.inlineError() != null);
 }
 
 test "FLD-EDT-001.E2 session editor displays sanitized load error banner for malformed files" {
