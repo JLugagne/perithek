@@ -27,7 +27,7 @@ jobs:
         run: echo "version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
 
       - name: Restore shared Zig cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ env.PERITHEK_CACHE_DIR }}/zig-global
