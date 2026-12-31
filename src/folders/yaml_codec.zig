@@ -85,6 +85,21 @@ pub const Value = union(enum) {
     }
 };
 
+/// Owned command secret declaration parsed from `secrets.<service>`.
+pub const CommandSecret = struct {
+    service: []u8,
+    command: []u8,
+    refresh: ?[]u8 = null,
+
+    /// Frees the command secret's owned strings.
+    pub fn deinit(self: *CommandSecret, allocator: std.mem.Allocator) void {
+        allocator.free(self.service);
+        allocator.free(self.command);
+        if (self.refresh) |value| allocator.free(value);
+        self.* = undefined;
+    }
+};
+
 /// Owned workspace mount parsed from `additionalWorkspaces`.
 pub const Mount = struct {
     path: []u8,
@@ -404,6 +419,69 @@ pub const Document = struct {
                 try mappingSetOwned(allocator, service_map, "refresh", try newStringScalar(allocator, r));
             }
         }
+    }
+
+    /// Returns whether local `secrets.<service>` is declared in this document.
+    pub fn hasSecret(self: *const Document, service: []const u8) bool {
+        const secrets_value = self.rootGet("secrets") orelse return false;
+        const secrets_map = asMappingConst(secrets_value) orelse return false;
+        return mappingGetConst(secrets_map, service) != null;
+    }
+
+    /// Removes local `secrets.<service>` and drops an empty `secrets` mapping.
+    pub fn removeSecret(self: *Document, allocator: std.mem.Allocator, service: []const u8) Error!bool {
+        const root_map = asMappingMut(&self.root) orelse return error.MalformedYaml;
+        const secrets_value = mappingGetMut(root_map, "secrets") orelse return false;
+        const secrets_map = asMappingMut(secrets_value) orelse return false;
+        const removed = mappingRemove(allocator, secrets_map, service);
+        if (removed and secrets_map.pairs.items.len == 0) {
+            _ = mappingRemove(allocator, root_map, "secrets");
+        }
+        return removed;
+    }
+
+    /// Lists command secret declarations from `secrets.<service>` in order.
+    pub fn listCommandSecrets(self: *const Document, allocator: std.mem.Allocator) Error![]CommandSecret {
+        const secrets_value = self.rootGet("secrets") orelse return allocator.alloc(CommandSecret, 0) catch return error.OutOfMemory;
+        const secrets_map = asMappingConst(secrets_value) orelse return allocator.alloc(CommandSecret, 0) catch return error.OutOfMemory;
+        var result: std.ArrayList(CommandSecret) = .empty;
+        errdefer {
+            for (result.items) |*item| item.deinit(allocator);
+            result.deinit(allocator);
+        }
+        for (secrets_map.pairs.items) |*pair| {
+            const service = switch (pair.key) {
+                .scalar => |s| s.text,
+                else => continue,
+            };
+            const service_map = asMappingConst(&pair.value) orelse continue;
+            const command_value = mappingGetConst(service_map, "command") orelse continue;
+            const command = switch (command_value.*) {
+                .scalar => |s| s.text,
+                else => continue,
+            };
+            if (command.len == 0) continue;
+            var refresh: ?[]u8 = null;
+            if (mappingGetConst(service_map, "refresh")) |refresh_value| {
+                switch (refresh_value.*) {
+                    .scalar => |s| {
+                        if (s.text.len > 0) refresh = allocator.dupe(u8, s.text) catch return error.OutOfMemory;
+                    },
+                    else => {},
+                }
+            }
+            errdefer if (refresh) |r| allocator.free(r);
+            const service_copy = allocator.dupe(u8, service) catch return error.OutOfMemory;
+            errdefer allocator.free(service_copy);
+            const command_copy = allocator.dupe(u8, command) catch return error.OutOfMemory;
+            errdefer allocator.free(command_copy);
+            result.append(allocator, .{
+                .service = service_copy,
+                .command = command_copy,
+                .refresh = refresh,
+            }) catch return error.OutOfMemory;
+        }
+        return result.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 
     /// Enforces `sandboxOptions.writableEnvFiles: false`, preserving sibling keys.
@@ -1257,6 +1335,61 @@ test "FLD-STR-001.I3 command secrets clear mutually exclusive sources and never 
     try std.testing.expect(std.mem.indexOf(u8, out, "command: op read op://api") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "refresh: 2h") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "command: op read op://db") != null);
+}
+
+test "FLD-STR-001.I3 hasSecret, removeSecret and listCommandSecrets helpers manage local secrets" {
+    // @test(FLD-STR-001.I3#4a010857)
+    const allocator = std.testing.allocator;
+    const text =
+        \\schemaVersion: 1
+        \\name: demo
+        \\secrets:
+        \\  api:
+        \\    command: /usr/bin/true token
+        \\    refresh: 2h
+        \\  db:
+        \\    ref: vault://db
+        \\
+    ;
+    var doc = try Document.parse(allocator, text);
+    defer doc.deinit(allocator);
+    try std.testing.expect(doc.hasSecret("api"));
+    try std.testing.expect(doc.hasSecret("db"));
+    try std.testing.expect(!doc.hasSecret("missing"));
+
+    const commands = try doc.listCommandSecrets(allocator);
+    defer {
+        for (commands) |*item| item.deinit(allocator);
+        allocator.free(commands);
+    }
+    try std.testing.expectEqual(@as(usize, 1), commands.len);
+    try std.testing.expectEqualStrings("api", commands[0].service);
+    try std.testing.expectEqualStrings("/usr/bin/true token", commands[0].command);
+    try std.testing.expectEqualStrings("2h", commands[0].refresh.?);
+
+    try std.testing.expect(try doc.removeSecret(allocator, "api"));
+    try std.testing.expect(!doc.hasSecret("api"));
+    try std.testing.expect(!try doc.removeSecret(allocator, "api"));
+    try std.testing.expect(try doc.removeSecret(allocator, "db"));
+    try std.testing.expect(!doc.hasSecret("db"));
+    const out = try doc.serialize(allocator);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "secrets:") == null);
+
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var parsed = try Document.parse(alloc, text);
+            defer parsed.deinit(alloc);
+            const list = try parsed.listCommandSecrets(alloc);
+            defer {
+                for (list) |*item| item.deinit(alloc);
+                alloc.free(list);
+            }
+            _ = try parsed.removeSecret(alloc, "api");
+            _ = try parsed.removeSecret(alloc, "db");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{});
 }
 
 test "FLD-STR-001.I5 fixture round-trip preserves all sections, workspace clone, header and name" {
