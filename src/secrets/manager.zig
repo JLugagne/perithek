@@ -193,6 +193,7 @@ pub const Manager = struct {
 
     pub fn scopeMatches(scope: ?[]const u8, sandbox_name: []const u8) bool {
         const value = scope orelse return false;
+        if (std.mem.eql(u8, value, "global")) return false;
         if (std.mem.eql(u8, value, sandbox_name)) return true;
         if (std.mem.eql(u8, value, "sandbox")) return true;
         if (std.mem.startsWith(u8, value, "sandbox:")) {
@@ -256,6 +257,9 @@ pub const Manager = struct {
         if (token[0] != '/') return error.CommandNotAbsolute;
         security.input.validateExecutable(token) catch return error.InvalidCommand;
 
+        const declared_norm = std.fs.path.resolveAlloc(self.allocator, &.{token}) catch return error.OutOfMemory;
+        defer self.allocator.free(declared_norm);
+
         var real_buf: [std.fs.max_path_bytes]u8 = undefined;
         const real_len = std.Io.Dir.realPathFileAbsolute(self.io, token, &real_buf) catch return error.CommandNotExecutable;
         const real_path = real_buf[0..real_len];
@@ -263,7 +267,15 @@ pub const Manager = struct {
         if (stat.kind != .file) return error.CommandNotExecutable;
         if ((stat.permissions.toMode() & 0o111) == 0) return error.CommandNotExecutable;
 
-        try self.checkOutsideWritableMounts(token, real_path);
+        var real_z_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (real_len >= real_z_buf.len) return error.CommandNotExecutable;
+        @memcpy(real_z_buf[0..real_len], real_path);
+        real_z_buf[real_len] = 0;
+        if (std.c.access(real_z_buf[0..real_len :0].ptr, std.posix.X_OK) != 0) {
+            return error.CommandNotExecutable;
+        }
+
+        try self.checkOutsideWritableMounts(token, declared_norm, real_path);
     }
 
     fn stripTrailingSlash(path: []const u8) []const u8 {
@@ -283,32 +295,39 @@ pub const Manager = struct {
     fn checkMountPath(
         self: *const Manager,
         mount_path: []const u8,
-        declared_exec: []const u8,
-        real_exec: []const u8,
-        cwd_real: []const u8,
+        local_base: []const u8,
+        candidates: []const []const u8,
     ) Error!void {
         const mount_abs = if (std.fs.path.isAbsolute(mount_path))
-            self.allocator.dupe(u8, mount_path) catch return error.OutOfMemory
+            std.fs.path.resolveAlloc(self.allocator, &.{mount_path}) catch return error.OutOfMemory
         else
-            std.fs.path.resolveAlloc(self.allocator, &.{ cwd_real, mount_path }) catch return error.OutOfMemory;
+            std.fs.path.resolveAlloc(self.allocator, &.{ local_base, mount_path }) catch return error.OutOfMemory;
         defer self.allocator.free(mount_abs);
-        if (pathWithin(declared_exec, mount_abs) or pathWithin(real_exec, mount_abs)) {
-            return error.CommandInsideWritableMount;
+
+        for (candidates) |candidate| {
+            if (pathWithin(candidate, mount_abs)) return error.CommandInsideWritableMount;
         }
         var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const real_len = if (std.fs.path.isAbsolute(mount_path))
-            std.Io.Dir.realPathFileAbsolute(self.io, mount_path, &real_buf) catch 0
-        else
-            std.Io.Dir.cwd().realPathFile(self.io, mount_path, &real_buf) catch 0;
+        const real_len = std.Io.Dir.realPathFileAbsolute(self.io, mount_abs, &real_buf) catch 0;
         if (real_len > 0) {
             const mount_real = real_buf[0..real_len];
-            if (pathWithin(declared_exec, mount_real) or pathWithin(real_exec, mount_real)) {
-                return error.CommandInsideWritableMount;
+            for (candidates) |candidate| {
+                if (pathWithin(candidate, mount_real)) return error.CommandInsideWritableMount;
             }
         }
     }
 
-    fn checkOutsideWritableMounts(self: *const Manager, declared_exec: []const u8, real_exec: []const u8) Error!void {
+    fn resolveDirReal(self: *const Manager, dir: []const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+        if (dir.len == 0) return null;
+        const len = if (std.fs.path.isAbsolute(dir))
+            std.Io.Dir.realPathFileAbsolute(self.io, dir, buf) catch return null
+        else
+            std.Io.Dir.cwd().realPathFile(self.io, dir, buf) catch return null;
+        if (len == 0) return null;
+        return buf[0..len];
+    }
+
+    fn checkOutsideWritableMounts(self: *const Manager, declared_exec: []const u8, declared_exec_norm: []const u8, real_exec: []const u8) Error!void {
         var snapshot = (folders.store.Store{}).readMerged(
             self.io,
             self.allocator,
@@ -325,14 +344,45 @@ pub const Manager = struct {
         const cwd_len = std.Io.Dir.cwd().realPath(self.io, &cwd_buf) catch 0;
         const cwd_real = if (cwd_len > 0) cwd_buf[0..cwd_len] else "/";
 
+        const local_dir = std.fs.path.dirname(self.local_path) orelse ".";
+        const local_base = if (std.fs.path.isAbsolute(local_dir))
+            std.fs.path.resolveAlloc(self.allocator, &.{local_dir}) catch return error.OutOfMemory
+        else
+            std.fs.path.resolveAlloc(self.allocator, &.{ cwd_real, local_dir }) catch return error.OutOfMemory;
+        defer self.allocator.free(local_base);
+
+        var parent_raw_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var parent_norm_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const parent_raw: ?[]const u8 = if (std.fs.path.dirname(declared_exec)) |dir|
+            self.resolveDirReal(dir, &parent_raw_buf)
+        else
+            null;
+        const parent_norm: ?[]const u8 = self.resolveDirReal(std.fs.path.dirname(declared_exec_norm) orelse "", &parent_norm_buf);
+
+        var candidates_buf: [4][]const u8 = undefined;
+        var candidate_count: usize = 0;
+        candidates_buf[candidate_count] = declared_exec_norm;
+        candidate_count += 1;
+        candidates_buf[candidate_count] = real_exec;
+        candidate_count += 1;
+        if (parent_raw) |path| {
+            candidates_buf[candidate_count] = path;
+            candidate_count += 1;
+        }
+        if (parent_norm) |path| {
+            candidates_buf[candidate_count] = path;
+            candidate_count += 1;
+        }
+        const candidates = candidates_buf[0..candidate_count];
+
         if (snapshot.primary_workspace) |workspace| {
-            try self.checkMountPath(workspace, declared_exec, real_exec, cwd_real);
-        } else if (snapshot.local_exists) {
-            try self.checkMountPath(".", declared_exec, real_exec, cwd_real);
+            try self.checkMountPath(workspace, local_base, candidates);
+        } else {
+            try self.checkMountPath(".", local_base, candidates);
         }
         for (snapshot.additional_workspaces) |mount| {
             if (mount.read_only) continue;
-            try self.checkMountPath(mount.path, declared_exec, real_exec, cwd_real);
+            try self.checkMountPath(mount.path, local_base, candidates);
         }
     }
 
@@ -798,6 +848,7 @@ test "CRT-MGT-001.S1 lists sandbox-scoped secrets from both real v0.54.1 and leg
     try std.testing.expect(Manager.scopeMatches("sandbox", "claude-demo"));
     try std.testing.expect(Manager.scopeMatches("sandbox:claude-demo", "claude-demo"));
     try std.testing.expect(!Manager.scopeMatches("global", "claude-demo"));
+    try std.testing.expect(!Manager.scopeMatches("global", "global"));
     try std.testing.expect(!Manager.scopeMatches("sandbox:other", "claude-demo"));
     try std.testing.expect(!Manager.scopeMatches(null, "claude-demo"));
 
@@ -1033,11 +1084,15 @@ test "CRT-MGT-001.I7 static overwrite removes stale local entry and warns for in
 test "CRT-MGT-001.I10 overwrite confirmation gates --force with zero backend calls before confirm" {
     // @test(CRT-MGT-001.I10#7d935282)
     const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
     var backend = RecordingBackend.init(allocator);
     backend.secrets_json =
         \\{"secrets":[{"scope":"sandbox","type":"service","name":"openai","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
     ;
-    var mgr = try Manager.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    var mgr = try Manager.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
     defer mgr.deinit();
     try mgr.refreshFromBackend(backend.asBackend());
 
@@ -1205,6 +1260,109 @@ test "CRT-MGT-001.I6 rejects executables under realpath-resolved mount and allow
     defer mgr.deinit();
     try std.testing.expectError(error.CommandInsideWritableMount, mgr.validateCommand(helper_inside));
     try mgr.validateCommand(helper_sibling);
+}
+
+test "CRT-MGT-001.I6 rejects lexical, dot-dot, and symlinked-parent executable bypasses" {
+    // @test(CRT-MGT-001.I6#619c4b9b)
+    // @test(CRT-MGT-001.E1#c123f216)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws");
+    try tmp.dir.createDirPath(std.testing.io, "other");
+    try tmp.dir.symLink(std.testing.io, "/usr/bin/true", "ws/evil", .{});
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    const ws = try testAbsPath(&tmp, allocator, "ws");
+    defer allocator.free(ws);
+    try tmp.dir.symLink(std.testing.io, ws, "link_to_ws", .{});
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const yaml = try std.fmt.allocPrint(allocator, "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: {s}\n", .{ws});
+    defer allocator.free(yaml);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = yaml });
+
+    var mgr = try Manager.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer mgr.deinit();
+
+    const double_slash = try std.fmt.allocPrint(allocator, "{s}//ws/evil", .{root});
+    defer allocator.free(double_slash);
+    const dot_segment = try std.fmt.allocPrint(allocator, "{s}/ws/./evil", .{root});
+    defer allocator.free(dot_segment);
+    const dot_dot = try std.fmt.allocPrint(allocator, "{s}/other/../ws/evil", .{root});
+    defer allocator.free(dot_dot);
+    const symlinked_parent = try std.fmt.allocPrint(allocator, "{s}/link_to_ws/evil", .{root});
+    defer allocator.free(symlinked_parent);
+
+    const variants = [_][]const u8{ double_slash, dot_segment, dot_dot, symlinked_parent };
+    for (variants) |variant| {
+        try std.testing.expectError(error.CommandInsideWritableMount, mgr.validateCommand(variant));
+    }
+}
+
+test "CRT-MGT-001.I6 resolves relative workspace and additional mounts from local_path directory" {
+    // @test(CRT-MGT-001.I6#619c4b9b)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "evil", .data = "#!/bin/true\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "evil", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
+    try tmp.dir.createDirPath(std.testing.io, "extra");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "extra/tool", .data = "#!/bin/true\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "extra/tool", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const evil = try testAbsPath(&tmp, allocator, "evil");
+    defer allocator.free(evil);
+    const extra_tool = try testAbsPath(&tmp, allocator, "extra/tool");
+    defer allocator.free(extra_tool);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: demo
+        \\agent: claude
+        \\workspace: .
+        \\
+        ,
+    });
+    var mgr = try Manager.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer mgr.deinit();
+    try std.testing.expectError(error.CommandInsideWritableMount, mgr.validateCommand(evil));
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: demo
+        \\agent: claude
+        \\workspace: /tmp
+        \\additionalWorkspaces:
+        \\  - path: extra
+        \\
+        ,
+    });
+    try std.testing.expectError(error.CommandInsideWritableMount, mgr.validateCommand(extra_tool));
+    try mgr.validateCommand("/usr/bin/true");
+}
+
+test "CRT-MGT-001.I6 missing local_path still checks default workspace relative to CWD" {
+    // @test(CRT-MGT-001.I6#619c4b9b)
+    // @test(CRT-MGT-001.E1#c123f216)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "inside", .data = "#!/bin/true\n" });
+    try tmp.dir.setFilePermissions(std.testing.io, "inside", std.Io.File.Permissions.fromMode(0o755), .{ .follow_symlinks = true });
+    const inside = try testAbsPath(&tmp, allocator, "inside");
+    defer allocator.free(inside);
+
+    // No directory component means the fallback base directory is CWD, and the
+    // temporary test directory lives under CWD (.zig-cache/tmp).
+    var mgr = try Manager.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "nonexistent-s06-sbxenv.yaml" });
+    defer mgr.deinit();
+    try std.testing.expectError(error.CommandInsideWritableMount, mgr.validateCommand(inside));
 }
 
 test "CRT-MGT-001.E3 malformed local sbxenv leaves file intact and reports persistence warning" {
@@ -1405,27 +1563,6 @@ test "CRT-MGT-001.I4 property: refresh policy accepts only on-demand or positive
             } else {
                 try std.testing.expectError(error.InvalidRefresh, result);
             }
-        }
-    };
-    try testutil.forAll(testutil.default_seed, Runner.check);
-}
-
-test "CRT-MGT-001.I3 property: typed secret bytes are always wiped to zero" {
-    // @property(CRT-MGT-001.I3#ba4d87bd)
-    // @test(CRT-MGT-001.I3#ba4d87bd)
-    const testutil = @import("testutil");
-    const Runner = struct {
-        fn check(allocator: std.mem.Allocator, rng: std.Random, _: u32) !void {
-            var buf = security.secret_buf.DefaultSecretBuffer.init();
-            const len = rng.intRangeAtMost(usize, 1, 128);
-            var bytes: [128]u8 = undefined;
-            for (bytes[0..len]) |*b| b.* = rng.intRangeAtMost(u8, 0x21, 0x7e);
-            try buf.set(bytes[0..len]);
-            try std.testing.expectEqualSlices(u8, bytes[0..len], buf.slice());
-            buf.wipe();
-            for (buf.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
-            try std.testing.expectEqual(@as(usize, 0), buf.len);
-            _ = allocator;
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);

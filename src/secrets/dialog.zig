@@ -71,7 +71,7 @@ pub const AddForm = struct {
         self.refresh_len = 0;
     }
 
-    pub fn appendChar(self: *AddForm, ch: u8) void {
+    pub fn appendChar(self: *AddForm, ch: u8) error{SecretTooLong}!void {
         if (ch < 0x20 or ch > 0x7e) return;
         switch (self.field) {
             .service => {
@@ -93,10 +93,12 @@ pub const AddForm = struct {
                 }
             },
             .secret => {
-                if (self.secret.len < self.secret.bytes.len) {
-                    self.secret.bytes[self.secret.len] = ch;
-                    self.secret.len += 1;
+                if (self.secret.len >= self.secret.bytes.len) {
+                    self.wipeSecret();
+                    return error.SecretTooLong;
                 }
+                self.secret.bytes[self.secret.len] = ch;
+                self.secret.len += 1;
             },
             .mode => {},
         }
@@ -341,7 +343,11 @@ pub const SecretsDialog = struct {
                         else => {},
                     }
                 } else {
-                    self.form.appendChar(ch);
+                    self.form.appendChar(ch) catch |err| switch (err) {
+                        error.SecretTooLong => {
+                            try self.setError("secret value exceeds maximum capacity");
+                        },
+                    };
                 }
             },
             .up, .down, .left, .right => {},
@@ -353,6 +359,7 @@ pub const SecretsDialog = struct {
         self.clearNotice();
         const service = self.form.service();
         const mode = self.form.mode;
+        errdefer self.form.wipeSecret();
         const service_copy = self.allocator.dupe(u8, service) catch return error.OutOfMemory;
         defer self.allocator.free(service_copy);
 
@@ -375,8 +382,12 @@ pub const SecretsDialog = struct {
             if (result) |outcome| {
                 try self.finishAddSuccess(backend, service_copy, outcome);
             } else |err| {
-                self.form.wipeSecret();
-                if (self.layer == .confirm_overwrite) self.layer = .add_form;
+                if (self.layer == .confirm_overwrite) {
+                    self.form.reset();
+                    self.layer = .root;
+                } else {
+                    self.form.wipeSecret();
+                }
                 try self.setManagerError(err);
             }
             return;
@@ -406,8 +417,12 @@ pub const SecretsDialog = struct {
         if (result) |outcome| {
             try self.finishAddSuccess(backend, service_copy, outcome);
         } else |err| {
-            self.form.wipeSecret();
-            if (self.layer == .confirm_overwrite) self.layer = .add_form;
+            if (self.layer == .confirm_overwrite) {
+                self.form.reset();
+                self.layer = .root;
+            } else {
+                self.form.wipeSecret();
+            }
             try self.setManagerError(err);
         }
     }
@@ -516,6 +531,36 @@ pub const SecretsDialog = struct {
             .add_form => try self.handleAddFormKey(key, backend),
             .confirm_delete => try self.handleDeleteConfirmKey(key, backend),
             .confirm_overwrite => try self.handleOverwriteConfirmKey(key, backend),
+        }
+    }
+
+    /// Paste printable text into the active Add form after host-user authorization.
+    /// @implements(SEC-AUT-001.I1#84559aa1)
+    /// @implements(SEC-MEM-001.I1#40491d84)
+    pub fn handlePaste(self: *SecretsDialog, text: []const u8, origin: security.authz.Origin) Error!void {
+        if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
+        if (self.layer != .add_form) return;
+        if (self.form.field == .mode) return;
+        if (self.form.field == .secret) {
+            var incoming: usize = 0;
+            for (text) |ch| {
+                if (ch >= 0x20 and ch <= 0x7e) incoming += 1;
+            }
+            if (incoming > self.form.secret.bytes.len - self.form.secret.len) {
+                std.crypto.secureZero(u8, &self.form.secret.bytes);
+                self.form.secret.len = 0;
+                try self.setError("secret value exceeds maximum capacity");
+                return;
+            }
+        }
+        for (text) |ch| {
+            if (ch < 0x20 or ch > 0x7e) continue;
+            self.form.appendChar(ch) catch |err| switch (err) {
+                error.SecretTooLong => {
+                    try self.setError("secret value exceeds maximum capacity");
+                    return;
+                },
+            };
         }
     }
 
@@ -983,10 +1028,8 @@ pub const SessionSecretsDialog = struct {
     fn paste(self: *SessionSecretsDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, text: []const u8) void {
         if (kind != .secrets) return;
         self.ensureDialog(host) catch return;
-        const dialog = if (self.dialog) |*d| d else return;
-        if (dialog.layer != .add_form) return;
-        for (text) |ch| {
-            if (ch >= 0x20 and ch <= 0x7e) dialog.form.appendChar(ch);
+        if (self.dialog) |*dialog| {
+            dialog.handlePaste(text, .host_user_key) catch {};
         }
     }
 
@@ -1070,11 +1113,13 @@ fn plainChar(vkey: vaxis.Key) ?u8 {
     if (vkey.text) |text| {
         if (text.len == 1 and text[0] >= 0x20 and text[0] < 0x7f) return text[0];
     }
-    if (vkey.shifted_codepoint) |shifted| {
-        if (shifted >= 0x20 and shifted < 0x7f) return @intCast(shifted);
-    }
-    if (vkey.mods.shift and vkey.codepoint >= 'a' and vkey.codepoint <= 'z') {
-        return std.ascii.toUpper(@intCast(vkey.codepoint));
+    if (vkey.mods.shift) {
+        if (vkey.shifted_codepoint) |shifted| {
+            if (shifted >= 0x20 and shifted < 0x7f) return @intCast(shifted);
+        }
+        if (vkey.codepoint >= 'a' and vkey.codepoint <= 'z') {
+            return std.ascii.toUpper(@intCast(vkey.codepoint));
+        }
     }
     if (vkey.codepoint >= 0x20 and vkey.codepoint < 0x7f) return @intCast(vkey.codepoint);
     return null;
@@ -1715,6 +1760,298 @@ test "CRT-MGT-001 SEC-AUT-001 dialog rejects non-host origins before any state m
     try std.testing.expectEqual(@as(usize, 0), backend.remove_calls);
 }
 
+test "CRT-MGT-001.I3 typing and pasting over 4096 bytes wipes buffer with sanitized inline error" {
+    // @test(CRT-MGT-001.I3#ba4d87bd)
+    // @test(SEC-MEM-001.I1#40491d84)
+    const allocator = std.testing.allocator;
+    var backend = DialogBackend.init(allocator);
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "github");
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.secret, dialog.form.field);
+    for (0..4096) |_| {
+        try dialog.handleKey(.{ .char = 'T' }, .host_user_key, backend.asBackend());
+    }
+    try std.testing.expectEqual(@as(usize, 4096), dialog.form.secret.len);
+    try dialog.handleKey(.{ .char = 'T' }, .host_user_key, backend.asBackend());
+    try std.testing.expect(dialog.form.secret.isWiped());
+    for (dialog.form.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqualStrings("secret value exceeds maximum capacity", dialog.inlineError().?);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "TTTT") == null);
+
+    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "github");
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    var over_capacity: [4097]u8 = undefined;
+    for (&over_capacity, 0..) |*b, i| b.* = if (i % 2 == 0) 'P' else 'q';
+    try dialog.handlePaste(&over_capacity, .host_user_key);
+    try std.testing.expect(dialog.form.secret.isWiped());
+    for (dialog.form.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqualStrings("secret value exceeds maximum capacity", dialog.inlineError().?);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "PqPq") == null);
+
+    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "github");
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    var exact_capacity: [4096]u8 = undefined;
+    @memset(&exact_capacity, 'x');
+    try dialog.handlePaste(&exact_capacity, .host_user_key);
+    try std.testing.expectEqual(@as(usize, 4096), dialog.form.secret.len);
+    try std.testing.expect(!dialog.form.secret.isWiped());
+    try dialog.handlePaste("y", .host_user_key);
+    try std.testing.expect(dialog.form.secret.isWiped());
+    for (dialog.form.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqualStrings("secret value exceeds maximum capacity", dialog.inlineError().?);
+}
+
+test "CRT-MGT-001 SEC-AUT-001 handlePaste rejects non-host origins with zero mutation" {
+    // @test(SEC-AUT-001.I1#84559aa1)
+    // @test(CRT-MGT-001.I11#d08576d5)
+    const allocator = std.testing.allocator;
+    var backend = DialogBackend.init(allocator);
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "github");
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "keep");
+    const before_len = dialog.form.secret.len;
+    const before_service_len = dialog.form.service_len;
+    const origins = [_]security.authz.Origin{ .daemon_event, .agent_pty_output, .automatic_timer };
+    for (origins) |origin| {
+        try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handlePaste("injected", origin));
+        try std.testing.expectEqual(Layer.add_form, dialog.layer);
+        try std.testing.expectEqual(AddField.secret, dialog.form.field);
+        try std.testing.expectEqualStrings("github", dialog.form.service());
+        try std.testing.expectEqualStrings("keep", dialog.form.secret.slice());
+        try std.testing.expectEqual(before_len, dialog.form.secret.len);
+        try std.testing.expectEqual(before_service_len, dialog.form.service_len);
+        try std.testing.expect(dialog.inlineError() == null);
+    }
+    dialog.close();
+    try std.testing.expectError(error.ExplicitHostUserActionRequired, dialog.handlePaste("x", .daemon_event));
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+}
+
+test "CRT-MGT-001.E2 confirm-overwrite backend failure resets form and returns to root" {
+    // @test(CRT-MGT-001.E2#1d64364d)
+    // @test(CRT-MGT-001.I10#7d935282)
+    const allocator = std.testing.allocator;
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json =
+        \\{"secrets":[{"scope":"sandbox","type":"service","name":"github","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
+    ;
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "github");
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "overwrite-secret");
+    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(Layer.confirm_overwrite, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), backend.set_calls);
+
+    backend.fail = true;
+    backend.error_stderr = "boom \x1b[31mred\x07";
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), backend.set_calls);
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), dialog.form.service_len);
+    try std.testing.expect(dialog.form.secret.isWiped());
+    for (dialog.form.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    const err_text = dialog.inlineError().?;
+    try std.testing.expect(std.mem.indexOf(u8, err_text, "overwrite-secret") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, err_text, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, err_text, 0x07) == null);
+}
+
+test "SEC-DSP-001 unterminated OSC entry name keeps static and command row suffixes intact" {
+    // @test(SEC-DSP-001.I1#537d2660)
+    // @test(CRT-MGT-001.I1#1148288b)
+    const allocator = std.testing.allocator;
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json =
+        \\{"secrets":[{"scope":"sandbox","type":"service","name":"svc\u001b]2;spoof","secret":"(stored)"},{"scope":"sandbox","type":"service","name":"command-svc\u001b]2;spoof2","kind":"command","source":"/usr/bin/true","refresh":"30m","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
+    ;
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+    var renderer = SecretsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const text = try screenText(allocator, &screen);
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "svc  static (stdin)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "command-svc  cmd \u{00B7} refresh 30m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "spoof") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);
+}
+
+test "CRT-MGT-001.I3 property: dialog secret buffer wipes across randomized add-form lifecycle" {
+    // @property(CRT-MGT-001.I3#ba4d87bd)
+    // @test(CRT-MGT-001.I3#ba4d87bd)
+    const testutil = @import("testutil");
+    const Runner = struct {
+        fn assertAllZero(dialog: *const SecretsDialog) !void {
+            for (dialog.form.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+            try std.testing.expect(dialog.form.secret.isWiped());
+        }
+
+        fn openSecretField(dialog: *SecretsDialog, backend: sandbox.backend.SbxBackend, rng: std.Random) !void {
+            try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend);
+            const services = [_][]const u8{ "github", "openai", "anthropic" };
+            try typeText(dialog, backend, services[rng.uintLessThan(usize, services.len)]);
+            try dialog.handleKey(.tab, .host_user_key, backend);
+        }
+
+        fn check(allocator: std.mem.Allocator, rng: std.Random, iter: u32) !void {
+            var backend = DialogBackend.init(allocator);
+            var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+            defer dialog.deinit();
+            try dialog.loadFromBackend(backend.asBackend());
+
+            try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+            const services = [_][]const u8{ "github", "openai", "anthropic" };
+            try typeText(&dialog, backend.asBackend(), services[rng.uintLessThan(usize, services.len)]);
+            try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+            const type_count = rng.intRangeAtMost(usize, 1, 48);
+            for (0..type_count) |_| {
+                const ch = rng.intRangeAtMost(u8, 0x21, 0x7e);
+                try dialog.handleKey(.{ .char = ch }, .host_user_key, backend.asBackend());
+            }
+            const back_count = rng.intRangeAtMost(usize, 0, dialog.form.secret.len);
+            for (0..back_count) |_| {
+                const before = dialog.form.secret.len;
+                try dialog.handleKey(.backspace, .host_user_key, backend.asBackend());
+                try std.testing.expectEqual(before - 1, dialog.form.secret.len);
+                try std.testing.expectEqual(@as(u8, 0), dialog.form.secret.bytes[before - 1]);
+                for (dialog.form.secret.bytes[before - 1 ..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+            }
+            if (rng.boolean()) {
+                if (dialog.form.secret.len == 0) {
+                    try dialog.handleKey(.{ .char = 'q' }, .host_user_key, backend.asBackend());
+                }
+                const before_calls = backend.set_calls;
+                try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+                try std.testing.expectEqual(before_calls + 1, backend.set_calls);
+                try std.testing.expectEqual(Layer.root, dialog.layer);
+                try assertAllZero(&dialog);
+            } else {
+                try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                try std.testing.expectEqual(Layer.root, dialog.layer);
+                try assertAllZero(&dialog);
+            }
+
+            switch (iter % 8) {
+                0 => {
+                    try openSecretField(&dialog, backend.asBackend(), rng);
+                    try typeText(&dialog, backend.asBackend(), "mode-secret");
+                    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+                    try dialog.handleKey(.{ .char = 'c' }, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+                    try assertAllZero(&dialog);
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                },
+                1 => {
+                    try openSecretField(&dialog, backend.asBackend(), rng);
+                    try typeText(&dialog, backend.asBackend(), "esc-secret");
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(Layer.root, dialog.layer);
+                    try assertAllZero(&dialog);
+                },
+                2 => {
+                    const before_calls = backend.set_calls;
+                    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+                    try typeText(&dialog, backend.asBackend(), "Bad");
+                    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+                    try typeText(&dialog, backend.asBackend(), "invalid-svc-secret");
+                    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(before_calls, backend.set_calls);
+                    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+                    try std.testing.expect(dialog.inlineError() != null);
+                    try assertAllZero(&dialog);
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                },
+                3 => {
+                    try openSecretField(&dialog, backend.asBackend(), rng);
+                    const secret_len = rng.intRangeAtMost(usize, 1, 16);
+                    for (0..secret_len) |_| {
+                        const ch = rng.intRangeAtMost(u8, 0x21, 0x7e);
+                        try dialog.handleKey(.{ .char = ch }, .host_user_key, backend.asBackend());
+                    }
+                    backend.fail = true;
+                    backend.error_stderr = "backend exploded";
+                    const before_calls = backend.set_calls;
+                    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(before_calls + 1, backend.set_calls);
+                    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+                    try std.testing.expect(dialog.inlineError() != null);
+                    try assertAllZero(&dialog);
+                    backend.fail = false;
+                    backend.error_stderr = "";
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                },
+                4 => {
+                    backend.secrets_json =
+                        \\{"secrets":[{"scope":"sandbox","type":"service","name":"github","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
+                    ;
+                    try dialog.refreshFromBackend(backend.asBackend());
+                    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+                    try typeText(&dialog, backend.asBackend(), "github");
+                    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+                    try typeText(&dialog, backend.asBackend(), "overwrite-secret");
+                    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(Layer.confirm_overwrite, dialog.layer);
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                    try std.testing.expectEqual(Layer.root, dialog.layer);
+                    try assertAllZero(&dialog);
+                },
+                5 => {
+                    try openSecretField(&dialog, backend.asBackend(), rng);
+                    try typeText(&dialog, backend.asBackend(), "pre-paste");
+                    var big: [4097]u8 = undefined;
+                    for (&big, 0..) |*b, i| b.* = if ((i + iter) % 2 == 0) 'A' else 'b';
+                    try dialog.handlePaste(&big, .host_user_key);
+                    try assertAllZero(&dialog);
+                    try std.testing.expectEqualStrings("secret value exceeds maximum capacity", dialog.inlineError().?);
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                },
+                6 => {
+                    try openSecretField(&dialog, backend.asBackend(), rng);
+                    for (0..4097) |_| {
+                        try dialog.handleKey(.{ .char = 'Z' }, .host_user_key, backend.asBackend());
+                    }
+                    try assertAllZero(&dialog);
+                    try std.testing.expectEqualStrings("secret value exceeds maximum capacity", dialog.inlineError().?);
+                    try dialog.handleKey(.escape, .host_user_key, backend.asBackend());
+                },
+                7 => {
+                    try openSecretField(&dialog, backend.asBackend(), rng);
+                    try typeText(&dialog, backend.asBackend(), "close-secret");
+                    dialog.close();
+                    try std.testing.expectEqual(Layer.root, dialog.layer);
+                    try assertAllZero(&dialog);
+                },
+                else => unreachable,
+            }
+            dialog.close();
+            try assertAllZero(&dialog);
+        }
+    };
+    try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
 const TestPort = struct {
     fn writeInput(_: ?*anyopaque, _: []const u8) tui.router.PortError!void {}
     fn writePaste(_: ?*anyopaque, _: []const u8) tui.router.PortError!void {}
@@ -1846,7 +2183,9 @@ test "CRT-MGT-001 mapKey resolves shifted vaxis keys" {
     try std.testing.expectEqual(Key.enter, mapKey(.{ .codepoint = vaxis.Key.enter }).?);
     try std.testing.expectEqual(Key.escape, mapKey(.{ .codepoint = vaxis.Key.escape }).?);
     try std.testing.expectEqual(Key{ .char = 'a' }, mapKey(.{ .codepoint = 'a' }).?);
-    try std.testing.expectEqual(Key{ .char = 'A' }, mapKey(.{ .codepoint = 'a', .shifted_codepoint = 'A' }).?);
+    try std.testing.expectEqual(Key{ .char = 'a' }, mapKey(.{ .codepoint = 'a', .shifted_codepoint = 'A' }).?);
+    try std.testing.expect(mapKey(.{ .codepoint = 0, .shifted_codepoint = 'A' }) == null);
+    try std.testing.expectEqual(Key{ .char = 'A' }, mapKey(.{ .codepoint = 'a', .shifted_codepoint = 'A', .mods = .{ .shift = true } }).?);
     try std.testing.expectEqual(Key{ .char = 'S' }, mapKey(.{ .codepoint = 's', .mods = .{ .shift = true } }).?);
     try std.testing.expectEqual(Key{ .char = 'j' }, mapKey(.{ .codepoint = 0, .text = "j" }).?);
 }
