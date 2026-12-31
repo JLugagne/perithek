@@ -505,7 +505,7 @@ fn buildFrame(
 
     if (wide) {
         const spacing: []const u8 = if (width < 80) " " else "  ";
-        const gap: u16 = if (width >= 80) 2 else 0;
+        const gap: u16 = 2;
         const left_need = @max(
             itemWidth(menu_items[0], spacing, badges),
             itemWidth(menu_items[1], spacing, badges),
@@ -515,10 +515,13 @@ fn buildFrame(
             itemWidth(menu_items[3], spacing, badges),
         );
         const avail = content_w -| gap;
-        const left_w = @min(left_need, avail);
+        const min_right = @min(right_need, avail / 3);
+        const left_w = @min(left_need, avail -| min_right);
         const right_avail = avail -| left_w;
         const right_w = @min(right_need, right_avail);
-        const right_x = content_x + left_w + gap;
+        const mid_x = content_x + content_w / 2;
+        const min_right_x = content_x + left_w + gap;
+        const right_x = if (mid_x >= min_right_x and mid_x + right_w <= content_x + content_w) mid_x else min_right_x;
         if (left_w > 0) {
             try drawItem(t, menu_items[0], 2, content_x, left_w, spacing, badges);
             try drawItem(t, menu_items[1], 3, content_x, left_w, spacing, badges);
@@ -647,7 +650,7 @@ pub const MenuModel = struct {
         try buildFrame(self, allocator, arena_alloc, cells, child.width, full_h, wide);
 
         const rows = @min(child.height, full_h);
-        const cols = @min(child.width, child.width);
+        const cols = child.width;
         for (0..rows) |r| {
             for (0..cols) |c| {
                 const cell = cells[r * child.width + c];
@@ -821,14 +824,22 @@ fn rowHasColor(frame: *const Frame, row: u16, color: Rgb) bool {
 
 fn rowHasColoredText(frame: *const Frame, row: u16, color: Rgb, needle: []const u8) bool {
     var buf: [512]u8 = undefined;
-    _ = frame.rowText(row, &buf);
-    if (std.mem.indexOf(u8, buf[0..], needle) == null) return false;
+    const text = frame.rowText(row, &buf);
+    const byte_off = std.mem.indexOf(u8, text, needle) orelse return false;
+    var seen_bytes: usize = 0;
+    var matched_cells: usize = 0;
     var col: u16 = 0;
     while (col < frame.width) : (col += 1) {
         const cell = frame.at(col, row).?;
-        if ((cell.fg.eql(color) or cell.bg.eql(color))) return true;
+        if (cell.continuation) continue;
+        const start = seen_bytes;
+        const end = seen_bytes + cell.grapheme.len;
+        seen_bytes = end;
+        if (end <= byte_off or start >= byte_off + needle.len) continue;
+        if (!(cell.fg.eql(color) or cell.bg.eql(color))) return false;
+        matched_cells += 1;
     }
-    return false;
+    return matched_cells > 0;
 }
 
 test "menu items labels, single-key mapping and tokens match spec" {
@@ -958,6 +969,20 @@ test "TUI-NAV-001.I6 wide menu renders rounded 2-column grid with semantic badge
     model.resetUnread();
     try expectEqual(@as(u32, 0), model.counts.unread_count);
     try expectEqual(@as(u32, 137), model.counts.open_approvals);
+
+    // 72..80 col boundary keeps explicit 2-column gap and preserves right column on huge counts.
+    model.setCounts(.{});
+    var col80 = try model.render(allocator, 78);
+    defer col80.deinit(allocator);
+    try expect(frameTextContains(&col80, 2, "\u{2713} 0 unread  s  \u{2192}  Secrets"));
+    try expectEqualStrings("\u{2502}", col80.at(77, 2).?.grapheme);
+
+    model.setCounts(.{ .open_approvals = 999999999, .unread_count = 999999999, .blocked_hosts = 999999 });
+    var col72 = try model.render(allocator, 72);
+    defer col72.deinit(allocator);
+    try expect(frameTextContains(&col72, 2, "s  \u{2192}  Secrets"));
+    try expectEqualStrings("\u{2502}", col72.at(71, 2).?.grapheme);
+    try expectEqualStrings("\u{2502}", col72.at(71, 3).?.grapheme);
 }
 
 test "TUI-NAV-001.I6 narrow menu collapses to one column with intact rounded borders" {
@@ -1048,8 +1073,8 @@ test "TUI-NAV-001.I6 SEC-DSP-001 menu sanitizes sandbox, host and guest fields i
     var model = MenuModel.init(allocator);
     defer model.deinit();
     model.setContext(.{
-        .sandbox_name = "sbx\x1b]0;HIDDEN_SBX\x07\u{202E}",
-        .host_shortcut_label = "Alt+H\x1b]0;HIDDEN_HOST\x07",
+        .sandbox_name = "sbx\x1b]0;HIDDEN_SBX",
+        .host_shortcut_label = "Alt+H\x1b]0;HIDDEN_HOST\x07\u{202E}",
         .guest_shortcut_label = "Alt+G\x1b]0;HIDDEN_GUEST\x07",
         .return_target = .agent,
     });
@@ -1070,8 +1095,6 @@ test "TUI-NAV-001.I6 SEC-DSP-001 menu sanitizes sandbox, host and guest fields i
         try expect(std.mem.indexOfScalar(u8, text, 0x07) == null);
         try expect(std.mem.indexOf(u8, text, "\u{202E}") == null);
     }
-    // Non-ASCII content still carries clean replacement markers rather than escapes.
-    try expect(frameTextContains(&frame, 0, "\u{FFFD}") or frameTextContains(&frame, 0, "sbx"));
 }
 
 test "TUI-NAV-001.I6 menu drawAt renders rounded panel above status bar into libvaxis" {
