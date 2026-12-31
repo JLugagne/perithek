@@ -494,7 +494,7 @@ pub fn detectFromColorFgBg(env_val: []const u8) ColorScheme {
     if (bg_text.len == 0) return .dark;
     const bg = std.fmt.parseUnsigned(u8, bg_text, 10) catch return .dark;
     if (bg > 15) return .dark;
-    return if (bg >= 7) .light else .dark;
+    return if (bg == 7 or bg >= 9) .light else .dark;
 }
 
 var active_theme: Theme = dark_theme;
@@ -727,6 +727,7 @@ test "TUI-THM-001.I2 scheme detection from OSC 11 luminance and COLORFGBG fallba
     try expectEqual(ColorScheme.dark, detectFromColorFgBg("15;0"));
     try expectEqual(ColorScheme.light, detectFromColorFgBg("0;15"));
     try expectEqual(ColorScheme.dark, detectFromColorFgBg("7;0"));
+    try expectEqual(ColorScheme.dark, detectFromColorFgBg("15;8"));
     try expectEqual(ColorScheme.light, detectFromColorFgBg("0;7"));
     try expectEqual(ColorScheme.dark, detectFromColorFgBg(""));
     try expectEqual(ColorScheme.dark, detectFromColorFgBg("garbage"));

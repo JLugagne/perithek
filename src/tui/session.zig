@@ -481,7 +481,10 @@ pub const OverlayState = struct {
 
     fn applyDetectedScheme(self: *OverlayState, scheme: tokens.ColorScheme) void {
         self.detected_scheme = scheme;
-        if (self.configured_theme == .auto and self.theme_dialog == null) {
+        if (self.theme_dialog) |*dialog| {
+            dialog.detected_scheme = scheme;
+            if (dialog.selectedId() == .auto) tokens.setActiveThemeId(.auto, scheme);
+        } else if (self.configured_theme == .auto) {
             tokens.setActiveThemeId(.auto, scheme);
         }
     }
@@ -634,6 +637,9 @@ pub const OverlayState = struct {
                                 self.configured_theme = dialog.selectedId();
                             } else {
                                 dialog.cancel();
+                                if (self.configured_theme == .auto) {
+                                    tokens.setActiveThemeId(.auto, self.detected_scheme);
+                                }
                             }
                             dialog.deinit();
                             self.theme_dialog = null;
@@ -1045,17 +1051,15 @@ fn runSessionLoop(
         .y_pixel = 0,
     }) catch return .{ .exit_code = 1 };
     // Subscribe to Mode 2031 color-scheme updates and ask OSC 11 for the
-    // terminal background as the initial auto light/dark fallback.
-    {
-        var query_buf: [128]u8 = undefined;
-        var query_file = std.Io.File{
-            .handle = request.streams.stdout_fd,
-            .flags = .{ .nonblocking = false },
-        };
-        var query_writer = query_file.writerStreaming(request.io, &query_buf);
-        vx.subscribeToColorSchemeUpdates(&query_writer.interface) catch {};
-        vx.queryColor(&query_writer.interface, .bg) catch {};
-    }
+    // terminal background as the initial auto light/dark fallback. Write via
+    // `frame_aw` so `writeFrameAll` handles EAGAIN/EINTR, and unsubscribe Mode
+    // 2031 on teardown so the host terminal never leaks reports after exit.
+    vx.subscribeToColorSchemeUpdates(&frame_aw.writer) catch {};
+    vx.queryColor(&frame_aw.writer, .bg) catch {};
+    defer if (vx.state.color_scheme_updates) {
+        writeFdBestEffort(request.streams.stdout_fd, vaxis.ctlseqs.color_scheme_reset);
+        vx.state.color_scheme_updates = false;
+    };
     if (vp.layout.paused) {
         drawPausedNotice(vx.window());
     } else if (!mgr.agentHasOutput()) {

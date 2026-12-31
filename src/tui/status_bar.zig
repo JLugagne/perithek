@@ -21,7 +21,8 @@ pub const VmStats = struct {
 
     /// Format `CPU <N>% · MEM <used>/<total>` into `buf`.
     pub fn format(self: VmStats, buf: []u8) []const u8 {
-        const cpu_clamped = std.math.clamp(self.cpu_percent, 0, 9999);
+        const cpu_safe: f32 = if (std.math.isFinite(self.cpu_percent)) self.cpu_percent else 0;
+        const cpu_clamped = std.math.clamp(cpu_safe, 0, 9999);
         const cpu_i: u32 = @intFromFloat(@round(cpu_clamped));
         const gib: u64 = 1024 * 1024 * 1024;
         const mib: u64 = 1024 * 1024;
@@ -50,7 +51,8 @@ pub const VmStats = struct {
 
     /// Maximum of CPU and memory utilization percentages.
     pub fn peakPercent(self: VmStats) f64 {
-        var peak: f64 = @max(0, @as(f64, self.cpu_percent));
+        const cpu_safe: f64 = if (std.math.isFinite(self.cpu_percent)) @as(f64, self.cpu_percent) else 0;
+        var peak: f64 = @max(0, cpu_safe);
         if (self.mem_total_bytes > 0) {
             const mem_pct = @as(f64, @floatFromInt(self.mem_used_bytes)) * 100.0 /
                 @as(f64, @floatFromInt(self.mem_total_bytes));
@@ -529,7 +531,7 @@ fn renderStandard(
 
         const with_hints = rc + 1;
         right_buf[rc] = hints_seg;
-        if (width >= min_standard_width and
+        if ((include_stats or state.offline) and width >= min_standard_width and
             segsWidth(right_buf[0..with_hints]) + min_left <= width)
         {
             rc = with_hints;
@@ -1544,13 +1546,11 @@ test "TUI-BAR-001.TUI-THM-001 status bar follows active light theme surfaces and
     const text_theme = tokens.light_theme;
     try expect(!text_theme.surface_bar.eql(tokens.dark_theme.surface_bar));
     try expect(!text_theme.surface_bar.eql(text_theme.surface_panel));
-    for (row.cells) |cell| {
-        if (cell.bold and cell.fg.eql(tokens.light_theme.text_primary)) break;
-    }
     try expect(row.at(15).?.fg.eql(tokens.light_theme.text_primary));
+    try expect(row.at(15).?.bold);
 }
 
-test "TUI-BAR-001.VmStats format handles MiB and clamps CPU values" {
+test "TUI-BAR-001.VmStats format handles MiB, non-finite floats, and clamps CPU values" {
     var buf: [96]u8 = undefined;
     const mib_stats = VmStats{
         .cpu_percent = 0.4,
@@ -1561,6 +1561,9 @@ test "TUI-BAR-001.VmStats format handles MiB and clamps CPU values" {
     const clamped = VmStats{ .cpu_percent = 12345, .mem_used_bytes = 0, .mem_total_bytes = 1024 * 1024 * 1024 };
     try expect(std.mem.indexOf(u8, clamped.format(&buf), "CPU 9999%") != null);
     try expectEqual(@as(f64, 12345), clamped.peakPercent());
+    const nan_stats = VmStats{ .cpu_percent = std.math.nan(f32), .mem_used_bytes = 0, .mem_total_bytes = 1024 * 1024 * 1024 };
+    try expect(std.mem.indexOf(u8, nan_stats.format(&buf), "CPU 0%") != null);
+    try expectEqual(@as(f64, 0), nan_stats.peakPercent());
     try expectEqual(tokens.light_theme.warning, (VmStats{ .cpu_percent = 80 }).severityColor(tokens.light_theme));
     try expectEqual(tokens.light_theme.danger, (VmStats{ .cpu_percent = 95 }).severityColor(tokens.light_theme));
     try expectEqual(tokens.light_theme.text_secondary, (VmStats{ .cpu_percent = 79.9 }).severityColor(tokens.light_theme));
