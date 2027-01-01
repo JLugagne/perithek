@@ -122,6 +122,6 @@ printf 'Installed perithek %s to %s/perithek\n' "$TAG" "$INSTALL_DIR"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    printf 'Note: add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR"
+    printf 'Note: add %s to your PATH:\n  export PATH="%s:%s"\n' "$INSTALL_DIR" "$INSTALL_DIR" "\$PATH"
     ;;
 esac

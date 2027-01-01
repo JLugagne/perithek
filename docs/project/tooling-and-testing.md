@@ -10,7 +10,7 @@ watches:
   - ".githooks/**"
   - ".github/workflows/**"
 hash_mode: raw
-code_hash: sha256:23964ba208dcafcb4e1009517bf5c2c8b35bf05582fb923213fc3c6da8ebba91
+code_hash: sha256:d957640a9b481d4b826a77d93dfa9dcfad4ea534ba276f76b65a39f5c5acc3b5
 ---
 
 # Perithek — Tooling, Docker, Shared Cache, CI & Hooks
