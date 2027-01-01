@@ -317,6 +317,13 @@ pub const Manager = struct {
         const handle = try self.spawnPty(.vm, argv.slice());
         self.vm = handle;
         self.vm_has_output = false;
+        self.resizeAll() catch |err| {
+            _ = handle.terminate();
+            handle.deinit();
+            self.vm = null;
+            self.vm_has_output = false;
+            return err;
+        };
     }
 
     /// Lazily spawn and focus the independent docked split console PTY.
@@ -2358,6 +2365,30 @@ test "TRM-RND-001.I7 agentHasOutput tracks first agent byte and resets on replac
     manager.agentHandle().?.pushOutput("z");
     _ = manager.tick();
     try std.testing.expect(manager.agentHasOutput());
+}
+
+test "TRM-RND-002 lazy VM and split spawns apply exact initial geometry resize" {
+    const allocator = std.testing.allocator;
+    const MismatchedSpawner = struct {
+        fn spawn(_: ?*anyopaque, a: std.mem.Allocator, _: SpawnRequest) Error!*pty.PtyHandle {
+            return pty.PtyHandle.initFakeWithSize(a, null, 3, 5);
+        }
+    };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = null, .spawnFn = MismatchedSpawner.spawn },
+        .split_position = .bottom,
+        .split_size_percent = 35,
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    try std.testing.expectEqual(pty.Size{ .rows = 31, .cols = 98 }, manager.vmHandle().?.size());
+    try manager.toggleSplitVm();
+    const layout = viewport.computeSplitLayout(120, 40, .bottom, 35);
+    try std.testing.expectEqual(pty.Size{ .rows = layout.split.height, .cols = layout.split.width }, manager.splitHandle().?.size());
 }
 
 test "TRM-RND-001.I7 vmHasOutput tracks first VM byte, fallback reset and close/exit/relaunch resets" {

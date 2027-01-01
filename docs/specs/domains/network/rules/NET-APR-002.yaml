@@ -1,0 +1,30 @@
+id: NET-APR-002
+domain: network
+title: Live network dialog synchronization
+status: validated
+rev: 2
+validated_hash: 9553f18d
+glossary_hash: 6753aa53
+statement: |
+  While the Notifications and Approvals dialog or the Network dialog stays open, live events and EventWorker snapshots must update visible approval requests and connection entries without a close and reopen.
+  Live updates must preserve the active dialog selection and feedback state.
+terms:
+  - notification feed
+  - approval request
+  - connection log
+invariants:
+  - id: NET-APR-002.I1
+    text: While the Notifications and Approvals dialog is open, the pinned approval request list must update from the EventWorker approval snapshot on every approval-epoch change.
+  - id: NET-APR-002.I2
+    text: While the Network dialog is open, a live blocked-connection event must append a new connection-log entry or update the matching host entry immediately.
+  - id: NET-APR-002.I3
+    text: While the Network dialog is open, approval-epoch changes must update the Approvals section and EventWorker resync-generation changes must replace the connection log and approvals.
+  - id: NET-APR-002.I4
+    text: While the Notifications and Approvals dialog is open, live blocked-connection events must continue to update the notification feed without a close and reopen.
+links:
+  - type: relates_to
+    target: NET-APR-001
+  - type: relates_to
+    target: NET-POL-001
+  - type: relates_to
+    target: SBX-EVT-001

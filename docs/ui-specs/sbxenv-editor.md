@@ -12,10 +12,10 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
    - If target file is absent: opens **Template Initialization View** first (`Override`/`Copy` from templates dir, `~/.sbxenv.yaml`, or `Minimal blank`), then enters **Editor View** pre-populated from the chosen source.
    - Supports `Ctrl+S` (atomic save) and `Ctrl+R` (save & launch `perithek run`).
 2. **Startup via `perithek run` (no `./sbxenv.yaml`)**: the startup template picker (`FLD-TPL-001`) offers `Enter` (quick write & launch) or `e` (open the highlighted template in the full **WYSIWYG Editor** before launching).
-3. **In-session modal (`Alt+H -> [e]`)**: full viewport (`W x (H - 1)` above the 1-row bottom status bar), matching standalone `perithek edit` display (`56/44` side-by-side split on `W >= 80`, narrow `[Ctrl+P: YAML Preview]` toggle on `W < 80`).
+3. **In-session modal (`Alt+M -> [e]`)**: full viewport (`W x (H - 1)` above the 1-row bottom status bar), matching standalone `perithek edit` display (`56/44` side-by-side split on `W >= 80`, narrow `[Ctrl+P: YAML Preview]` toggle on `W < 80`).
    - Loads `./sbxenv.yaml` and `./.perithek.yaml` (plus any linked template parent read-only for inheritance badges, with legacy `# perithek-template:` read compatibility).
    - On `Ctrl+S`:
-     - If any sandbox-creation field changed (`name`, `agent`, template link, `workspace`, `additionalWorkspaces`, `sandboxOptions`, `env`, `ports`, `kits`, `secrets`, `mcp`): opens the destructive **Recreation Confirmation Modal** (`FLD-REC-001`) and executes 6-step hot recreation + declarative policy sync.
+     - If any sandbox-creation field changed (`name`, `agent`, template link, `workspace`, `additionalWorkspaces`, `sandboxOptions`, `env`, `ports`, `kits`, `secrets`, `mcp`): opens the destructive **Recreation Confirmation Modal** (`FLD-REC-001`). `y`/`Enter` executes 6-step hot recreation + declarative policy sync; `s` saves `./sbxenv.yaml` and `./.perithek.yaml` atomically without recreating the sandbox so the changes apply on the next launch; `Esc`/`n` cancels and stays in the editor.
      - If **only** `./.perithek.yaml` policies changed: saves `./.perithek.yaml` atomically (leaving `./sbxenv.yaml` untouched) and opens a lightweight **Apply Policies Live?** confirmation modal (`y` applies via `sbx policy allow/deny --sandbox <name>`, `n` keeps saved file without daemon calls — zero sandbox recreation).
 
 ### Split Geometry (`W >= 80`)
@@ -52,7 +52,7 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
 - `Ctrl+P` toggles between the WYSIWYG Form and the Live YAML File Preview.
 
 ### Right Pane — Live YAML File Preview Styling
-- **Header**: `<basename>` + amber `●` (`#fbbf24`) when dirty + muted template badge (`[tpl: <name>]` or `[standalone]`).
+- **Header**: `<basename>` + amber `●` (`#fbbf24`) when dirty + muted template badge (`[tpl: <name>]` or `[standalone]`). After a save-only recreation prompt, the status line confirms the files were saved and will apply on the next launch.
 - **Line gutter**: dim line numbers (`#64748b`) + subtle vertical separator `│`.
 - **Syntax tinting** (reusing active `Theme` tokens):
   - File divider (`── .perithek.yaml ──`): accent/cyan
@@ -99,9 +99,14 @@ Sub-tabbed compact list view (`Left`/`Right` arrows, `h`/`l`, or `[`/`]` to cycl
 
 ### Unsaved Changes Guard
 Pressing `Esc` when `dirty == true` opens a compact confirmation modal:
-- `[s] Save & Close` (or triggers Hot Recreation / Policy Sync in live session)
+- `[s] Save & Close` (shows the Recreation Confirmation Modal for creation changes, where `[s]` saves for next launch without recreation, or the Policy Sync prompt for policy-only changes)
 - `[d] Discard changes`
 - `[Esc] Stay in editor`
+
+### Recreation Confirmation Modal
+- Border `#f87171`, title `Confirm Sandbox Recreation`.
+- Warns that recreation loses ephemeral container state, the current agent session, any open VM console PTY, and static sandbox-scoped secrets.
+- Keys: `y`/`Enter` recreate now, `s` save only without recreating (writes `./sbxenv.yaml` and `./.perithek.yaml` atomically; applies on next launch), `Esc`/`n` cancel.
 
 ---
 
@@ -115,14 +120,14 @@ Updated rounded 2-column `which-key` dock (7 actions in 4×2 grid on `W >= 72`, 
 │  [s] → Secrets             (1)      [f] → Folders               (2)     │
 │  [e] → Edit sbxenv.yaml             [k] → Skills Store          (3)     │
 │  [t] → Theme               auto                                         │
-╰───────────────────────── esc close · Alt+G vm ───────────────────────────╯
+╰───────────────────────── esc close · Alt+I vm ───────────────────────────╯
 ```
 
 ---
 
 ## 3. Skills Store Modal Dialog (`[k]`, `SKL-MGT-001`)
 
-Centered rounded-border modal accessible from `Alt+H -> [k]` AND from the WYSIWYG editor (`Options -> skills -> k`):
+Centered rounded-border modal accessible from `Alt+M -> [k]` AND from the WYSIWYG editor (`Options -> skills -> k`):
 
 ```text
 ╭─ Skills Store ───────────────────────────────────────────────────────────╮

@@ -111,23 +111,26 @@ sandboxOptions:
 Perithek runs inside your terminal's alternate screen with four focus states:
 
 - **`AGENT`** — Your coding agent (`sbx env run`).
-- **`VM`** — An interactive shell inside the sandbox (`sbx env exec -it`), spawned lazily the first time you press `Alt+G`.
-- **`MENU`** — Compact host action dock docked above the status bar (`Alt+H`).
+- **`VM`** — An interactive shell inside the sandbox (`sbx env exec -it`), spawned lazily the first time you press `Alt+I` (floating window) or `Alt+H` (docked split pane). Both lazy console PTYs receive their exact initial resize immediately on spawn so the first shell prompt clears the startup splash as soon as it arrives.
+- **`MENU`** — Compact host action dock docked above the status bar (`Alt+M`).
 - **`DIALOG`** — Centered modal dialog (`a`, `n`, `s`, or `f`).
 
 In **`AGENT`** and **`VM`** modes, all keys, mouse events (when the guest app enables mouse mode), and bracketed pastes pass straight through to the active PTY. Perithek intercepts only:
-- Your configured **host shortcut** (default `Alt+H`)
-- Your configured **guest shortcut** (default `Alt+G`)
+- Your configured **host shortcut** (default `Alt+M`)
+- Your configured **guest shortcut** (default `Alt+I`)
+- Your configured **split shortcut** (default `Alt+H`)
 - Local VT scrollback (`Shift+PageUp` / `Shift+PageDown`, plus mouse wheel when guest mouse mode is off)
 
 Background `sbx events --json` updates **never** steal focus or open popups.
+
+**Text selection & clipboard:** drag with the left mouse button over any rendered text (agent, VM, or split panes, and modal dialogs or overlays). Selected cells render with reverse video and releasing copies the selected text to the system clipboard through OSC 52. A plain left click without dragging keeps its normal PTY or status-bar/toast click behavior, and keyboard or paste input clears the selection.
 
 ### Status Bar & Window Title (`OSC 2`)
 
 The single bottom row displays live session state:
 
 ```text
-[ AGENT ] claude-myrepo │ claude │ tpl:zig.yaml        ▲ 2 apr │ ✕ 5 unread │ Alt+H menu · Alt+G vm
+[ AGENT ] claude-myrepo │ claude │ tpl:zig.yaml        ▲ 2 apr │ ✕ 5 unread │ Alt+M menu · Alt+I vm
 ```
 
 - **Focus badge:** `[ AGENT ]` (blue), `[ VM ]` (purple), `[ MENU ]` (yellow), `[ DIALOG ]` (cyan).
@@ -136,15 +139,15 @@ The single bottom row displays live session state:
 - **Narrow terminals (`< 80` columns):** Automatically hides agent name, template label, and shortcut hints while keeping the focus badge, `OFFLINE` indicator, and approval/unread counters visible.
 - **Terminal window title (`OSC 2`):** Updates lazily to `[!<total>] perithek · <agent> (<sandbox>)` when `open_approvals + unread_count > 0` (and omits `[!<total>]` when `0`), then clears/restores the title on exit. If `bell_alert` is `true` in `config.json`, Perithek emits an ASCII `BEL` (`0x07`) when a new approval request arrives after startup sync.
 
-### Instant VM Console (`Alt+G`)
+### Instant VM Console (`Alt+I` / `Alt+H`)
 
-Press **`Alt+G`** at any time while in `AGENT` mode to open an interactive shell inside the running sandbox (using `vm_shell`, default `bash`, falling back to `/bin/sh`). Press **`Alt+G`** again — or exit the shell — to return seamlessly to your agent without interrupting it.
+Press **`Alt+I`** at any time while in `AGENT` mode to open a floating interactive shell inside the running sandbox (using `vm_shell`, default `bash`, falling back to `/bin/sh`), or press **`Alt+H`** for an independent docked split console. Both lazy console PTYs request their exact initial resize immediately on spawn so the first shell prompt clears the startup splash as soon as it arrives. Press **`Alt+I`** again — or exit the shell — to return seamlessly to your agent without interrupting it; **`Alt+H`** toggles the docked split pane, with **`Alt+Up/Down/Left/Right`** switching focus.
 
 ---
 
-## Host Action Menu (`Alt+H`) & Modal Dialogs
+## Host Action Menu (`Alt+M`) & Modal Dialogs
 
-Press **`Alt+H`** from `AGENT` or `VM` mode to open the host action menu:
+Press **`Alt+M`** from `AGENT` or `VM` mode to open the host action menu:
 
 | Key | Dialog |
 | --- | --- |
@@ -152,13 +155,22 @@ Press **`Alt+H`** from `AGENT` or `VM` mode to open the host action menu:
 | `n` | **Network Policy** |
 | `s` | **Secrets** |
 | `f` | **Folders (`sbxenv.yaml`)** |
-| `Esc` or `Alt+H` | Close menu and return to the previous PTY |
+| `e` | **Edit `sbxenv.yaml`** (in-session WYSIWYG editor) |
+| `Esc` or `Alt+M` | Close menu and return to the previous PTY |
+
+### `[e]` Edit `sbxenv.yaml`
+
+Edit `./sbxenv.yaml` and `./.perithek.yaml` in the side-by-side WYSIWYG editor. On `Ctrl+S`, policy-only changes save and offer live policy sync without restarting the sandbox. Creation-field changes open the **Confirm Sandbox Recreation** modal:
+
+- `y` or `Enter` runs hot recreation now.
+- `s` saves `./sbxenv.yaml` and `./.perithek.yaml` atomically **without recreating the sandbox**; the changes apply on the next launch.
+- `Esc` or `n` cancels and keeps the editor open.
 
 ---
 
 ### `[a]` Approvals & Notifications
 
-Combines pinned pending network approval requests (top) with a deduplicated 256-entry notification feed of blocked requests (bottom). Opening this dialog immediately resets `unread_count` to `0` and updates your window title.
+Combines pinned pending network approval requests (top) with a deduplicated 256-entry notification feed of blocked requests (bottom). Opening this dialog immediately resets `unread_count` to `0` and updates your window title. While open, pinned approvals stay live-updated from the background event worker on every approval-epoch change, and blocked-host notifications continue to update the feed.
 
 | Key | Action |
 | --- | --- |
@@ -178,6 +190,7 @@ Combines pinned pending network approval requests (top) with a deduplicated 256-
 
 Inspect live connection logs (`sbx policy log`), active network rules (`sbx policy ls`) tagged by scope (`sandbox`, `global`, `org`, `kit`), and pending approvals.
 
+- While the dialog stays open, **Connections** updates immediately from live blocked events and whole-snapshot resyncs, and **Approvals** updates whenever the event worker approval epoch changes. **Active Rules** refreshes on entry and after every policy mutation.
 - All allow/deny/remove actions are strictly scoped to **`--sandbox <sandbox>`**.
 - If a `global`, `org`, or `kit` deny rule shadows a sandbox allow rule, Perithek displays a warning.
 - If an opposite sandbox-scoped local network rule already exists for a host, Perithek asks for explicit confirmation before removing the conflicting rule and retrying.
@@ -267,8 +280,9 @@ When the file is absent, Perithek uses built-in defaults. **Unknown keys are rej
 
 ```json
 {
-  "host_shortcut": "Alt+H",
-  "guest_shortcut": "Alt+G",
+  "host_shortcut": "Alt+M",
+  "guest_shortcut": "Alt+I",
+  "split_shortcut": "Alt+H",
   "bell_alert": true,
   "vm_shell": "bash",
   "templates_dir": "/home/alice/.config/perithek/templates",
@@ -280,8 +294,9 @@ When the file is absent, Perithek uses built-in defaults. **Unknown keys are rej
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `host_shortcut` | `string` | `"Alt+H"` | Chord to open/close the Host Action Menu. Must differ from `guest_shortcut`. |
-| `guest_shortcut` | `string` | `"Alt+G"` | Chord to toggle between the Agent PTY and VM Console. Must differ from `host_shortcut`. |
+| `host_shortcut` | `string` | `"Alt+M"` | Chord to open/close the Host Action Menu. Must differ from `guest_shortcut` and `split_shortcut`. |
+| `guest_shortcut` | `string` | `"Alt+I"` | Chord to toggle the floating VM Console. Must differ from `host_shortcut` and `split_shortcut`. |
+| `split_shortcut` | `string` | `"Alt+H"` | Chord to toggle the docked split VM Console. Must differ from `host_shortcut` and `guest_shortcut`. |
 | `bell_alert` | `boolean` | `false` | Emit terminal `BEL` (`0x07`) when a new approval request arrives after startup sync. |
 | `vm_shell` | `string` | `"bash"` | Shell executable invoked inside the sandbox for the VM console (single path/name, no whitespace; falls back to `/bin/sh`). |
 | `templates_dir` | `string` | `~/.config/perithek/templates/` | Host directory scanned for reusable `*.yaml`/`*.yml` templates. |
@@ -289,7 +304,7 @@ When the file is absent, Perithek uses built-in defaults. **Unknown keys are rej
 
 ### Valid Shortcut Chords
 
-Shortcut parsing is case-insensitive (`Alt+H`, `alt+h`, `CTRL+space`, etc.):
+Shortcut parsing is case-insensitive (`Alt+M`, `alt+m`, `CTRL+space`, etc.):
 - **`Alt+<key>`** — Any printable non-space ASCII character, `Space`, `Tab`, `Enter`, or `F1`–`F12`.
 - **`Ctrl+<key>`** — ASCII letters `A`–`Z` **except `I` and `M`** (to avoid colliding with `Tab` and `Enter`), `Space`, or `F1`–`F12`.
 - **`Shift+<key>`** — `Tab` or `F1`–`F12` only (bare `Shift+<char>` is rejected so uppercase typing is never intercepted).
@@ -298,7 +313,7 @@ Shortcut parsing is case-insensitive (`Alt+H`, `alt+h`, `CTRL+space`, etc.):
 
 ## Troubleshooting
 
-### `Alt+H` or `Alt+G` types special characters on macOS
+### `Alt+M`, `Alt+I`, or `Alt+H` types special characters on macOS
 macOS terminals treat `Option` as an accent/dead key by default. Either:
 - Enable **"Option as Meta"** / **"Left Option as Esc+"** in your terminal emulator settings (Ghostty: `macos-option-as-alt = true`, iTerm2: *Profiles → Keys → Esc+*, Alacritty: `window.option_as_alt = "OnlyLeft"`), **or**
 - Rebind shortcuts in `~/.config/perithek/config.json` to `Ctrl` chords, for example `"host_shortcut": "Ctrl+Space"` and `"guest_shortcut": "Ctrl+G"`.
@@ -307,7 +322,7 @@ macOS terminals treat `Option` as an accent/dead key by default. Either:
 Interactive sessions require both `stdin` and `stdout` to be connected to a TTY. Non-interactive commands (`perithek --help`, `perithek --version`, `perithek init`, `perithek completion`) work without a TTY.
 
 ### `folder arguments differ from present sandbox`
-Docker Sandboxes bind workspace mounts at creation time. Launch without the new folder argument and add it via **`Alt+H` → `[f]` Folders**, which confirms and performs an in-place hot recreation.
+Docker Sandboxes bind workspace mounts at creation time. Launch without the new folder argument and add it via **`Alt+M` → `[f]` Folders**, which confirms and performs an in-place hot recreation.
 
 ### Status bar shows `OFFLINE`
 `sandboxd` (the Docker Sandboxes daemon) is currently unreachable. Perithek keeps your terminal session alive and retries connection with backoff; once `sandboxd` returns, Perithek automatically resynchronizes approvals and network logs.

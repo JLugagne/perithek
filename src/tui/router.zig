@@ -5,6 +5,7 @@ const config = @import("config");
 const terminal = @import("terminal");
 const focus = @import("focus.zig");
 const menu = @import("menu.zig");
+const selection_mod = @import("selection.zig");
 
 /// Configured shortcut chord type (`CFG-HST-001`).
 pub const Chord = config.shortcut.Chord;
@@ -676,6 +677,7 @@ pub const Router = struct {
     focus_right_chord: Chord,
     split_position: config.SplitPosition = config.config.default_split_position,
     parser: vaxis.Parser = .{},
+    selection: selection_mod.TextSelection = .{},
     pending: std.ArrayList(u8) = .empty,
     discard_mode: DiscardMode = .none,
     discard_pos: usize = 0,
@@ -896,6 +898,7 @@ pub const Router = struct {
     /// @implements(TUI-NAV-002.I2#cd081616)
     /// @implements(TUI-NAV-002.I3#e3286364)
     pub fn handleKey(self: *Router, key: vaxis.Key) Error!Outcome {
+        self.selection.cancel();
         const prev_focus = self.focus;
         var settings_recording = false;
 
@@ -1081,6 +1084,7 @@ pub const Router = struct {
     /// @implements(TUI-NAV-002.I4#2a2a8183)
     /// @implements(TUI-NAV-002.I5#9bac963a)
     pub fn handlePaste(self: *Router, text: []const u8) Error!Outcome {
+        self.selection.cancel();
         switch (self.focus.mode) {
             .agent, .vm, .split => {
                 if (try self.writePasteActive(text)) return .paste_forwarded;
@@ -1105,6 +1109,18 @@ pub const Router = struct {
     /// @implements(TUI-BAR-001.I5#7c76be02)
     /// @implements(TUI-NTF-001.I5#4c0ef8a2)
     pub fn handleMouse(self: *Router, event: PtyMouseEvent) Error!Outcome {
+        // Mouse-drag text selection takes precedence only once the pointer
+        // moves with the left button held; plain clicks keep their normal
+        // hitbox/PTY behavior.
+        if (event.button == .left and event.action == .motion and self.selection.isDown()) {
+            _ = self.selection.update(event.col, event.row);
+            return .mouse_ignored;
+        }
+        if (event.action == .release and self.selection.isDown()) {
+            if (self.selection.finish(event.col, event.row) != null) {
+                return .mouse_ignored;
+            }
+        }
         switch (self.focus.mode) {
             .agent, .vm, .split => {
                 const host_hit = if (self.overlay.vtable.hostHitTest) |hit_test|
@@ -1112,11 +1128,17 @@ pub const Router = struct {
                 else
                     false;
                 if (host_hit) {
+                    self.selection.cancel();
                     if (event.button == .left and event.action == .press) {
                         try self.openDialogForHost(.approvals);
                         return .dialog_opened;
                     }
                     return .mouse_ignored;
+                }
+                if (event.button == .left and event.action == .press) {
+                    self.selection.begin(event.col, event.row);
+                } else if (event.action == .press) {
+                    self.selection.cancel();
                 }
                 const target = focus.PtyTarget.fromFocus(self.focus.mode).?;
                 if (self.isTargetBlocked(target)) {
@@ -1141,15 +1163,43 @@ pub const Router = struct {
                 };
             },
             .menu => {
-                if (try self.maybeOpenApprovalsFromHitbox(event)) return .dialog_opened;
+                if (try self.maybeOpenApprovalsFromHitbox(event)) {
+                    self.selection.cancel();
+                    return .dialog_opened;
+                }
+                if (event.button == .left and event.action == .press) {
+                    self.selection.begin(event.col, event.row);
+                } else if (event.action == .press) {
+                    self.selection.cancel();
+                }
                 self.overlay.vtable.overlayMouse(self.overlay.ctx, self.focus.mode, event);
                 return .mouse_overlay;
             },
             .dialog => {
+                if (event.button == .left and event.action == .press) {
+                    self.selection.begin(event.col, event.row);
+                } else if (event.action == .press) {
+                    self.selection.cancel();
+                }
                 self.overlay.vtable.overlayMouse(self.overlay.ctx, self.focus.mode, event);
                 return .mouse_overlay;
             },
         }
+    }
+
+    /// Current text-selection range on the rendered screen, if any.
+    pub fn selectionRange(self: *const Router) ?selection_mod.Range {
+        return self.selection.range();
+    }
+
+    /// Consume a completed drag selection range for clipboard copy.
+    pub fn takeSelectionCopyRange(self: *Router) ?selection_mod.Range {
+        return self.selection.takeCopyRange();
+    }
+
+    /// Clear any active text selection.
+    pub fn clearSelection(self: *Router) void {
+        self.selection.cancel();
     }
 
     fn maybeOpenApprovalsFromHitbox(self: *Router, event: PtyMouseEvent) Error!bool {
@@ -3645,6 +3695,60 @@ test "local scrollback and plain-key modifiers edge cases kill negation mutants"
     try expectEqualStrings("ab", ft.agent_buf[0..ft.agent_len]);
     try expectEqual(focus.Focus.dialog, r2.currentFocus());
     try expectEqual(focus.DialogKind.settings, r2.focus.dialog.?.kind);
+}
+
+test "TUI-NAV-002.I4 mouse drag selects screen text and queues one clipboard copy" {
+    const allocator = std.testing.allocator;
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try Router.init(allocator, .{
+        .terminal = ft.termPort(),
+        .overlay = fo.sink(),
+    });
+    defer r.deinit();
+
+    // Plain click keeps forwarding press and release to the active PTY.
+    try std.testing.expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 1, .row = 1, .button = .left, .action = .press }));
+    try std.testing.expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 1, .row = 1, .button = .left, .action = .release }));
+    try std.testing.expectEqual(@as(usize, 2), ft.mouse_calls);
+    try std.testing.expect(r.selectionRange() == null);
+    try std.testing.expect(r.takeSelectionCopyRange() == null);
+
+    // Press + drag + release produces one selection range; drag/release are consumed.
+    try std.testing.expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 2, .row = 1, .button = .left, .action = .press }));
+    try std.testing.expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 6, .row = 2, .button = .left, .action = .motion }));
+    try std.testing.expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 6, .row = 2, .button = .left, .action = .release }));
+    try std.testing.expectEqual(@as(usize, 3), ft.mouse_calls);
+    const range = r.takeSelectionCopyRange() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 2), range.start.col);
+    try std.testing.expectEqual(@as(u16, 1), range.start.row);
+    try std.testing.expectEqual(@as(u16, 6), range.end.col);
+    try std.testing.expectEqual(@as(u16, 2), range.end.row);
+    try std.testing.expect(r.takeSelectionCopyRange() == null);
+    try std.testing.expect(r.selectionRange() != null);
+
+    // Any key input clears the persistent selection.
+    _ = try r.handleKey(.{ .codepoint = 'x' });
+    try std.testing.expect(r.selectionRange() == null);
+}
+
+test "TUI-NAV-002.I4 raw SGR drag selection works through feedHostBytes and does not forward drag" {
+    const allocator = std.testing.allocator;
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try Router.init(allocator, .{
+        .terminal = ft.termPort(),
+        .overlay = fo.sink(),
+    });
+    defer r.deinit();
+
+    _ = try r.feedHostBytes("\x1b[<0;3;2M"); // press at 1-based (3,2) -> 0-based (2,1)
+    _ = try r.feedHostBytes("\x1b[<32;6;2M"); // drag with left held to (5,1)
+    _ = try r.feedHostBytes("\x1b[<0;6;2m"); // release at (5,1)
+    try std.testing.expectEqual(@as(usize, 1), ft.mouse_calls); // only initial press forwarded
+    const range = r.takeSelectionCopyRange() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 2), range.start.col);
+    try std.testing.expectEqual(@as(u16, 5), range.end.col);
 }
 
 test "encodeKey additional branches and convertMouse bounds" {

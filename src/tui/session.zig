@@ -8,6 +8,7 @@ const vaxis = @import("vaxis");
 const focus = @import("focus.zig");
 const menu = @import("menu.zig");
 const router_mod = @import("router.zig");
+const selection_mod = @import("selection.zig");
 const status_bar = @import("status_bar.zig");
 const toast = @import("toast.zig");
 const osc2 = @import("osc2.zig");
@@ -1557,6 +1558,7 @@ fn runSessionLoop(
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {},
                 }
+                flushSelectionClipboard(allocator, &vx, &router, &frame_aw, request.streams.stdout_fd);
             } else if (rc == 0) {
                 result.exit_code = 0;
                 return result;
@@ -1785,6 +1787,7 @@ fn runSessionLoop(
         bar_renderer.drawIntoWindow(root_win, &bar_state) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
         };
+        if (router.selectionRange()) |range| selection_mod.applyHighlight(root_win, range);
         vx.render(&frame_aw.writer) catch return error.Failed;
         writeFrameAll(request.streams.stdout_fd, frame_aw.written()) catch |err| switch (err) {
             error.WouldBlock => {},
@@ -1807,6 +1810,26 @@ fn runSessionLoop(
             overlay_state.syncDialogLayer();
         }
     }
+}
+
+fn flushSelectionClipboard(
+    allocator: std.mem.Allocator,
+    vx: *vaxis.Vaxis,
+    router: *router_mod.Router,
+    frame_aw: *std.Io.Writer.Allocating,
+    stdout_fd: c_int,
+) void {
+    const range = router.takeSelectionCopyRange() orelse return;
+    const text = selection_mod.extractText(allocator, &vx.screen, range) catch return;
+    defer allocator.free(text);
+    if (text.len == 0) return;
+    frame_aw.writer.end = 0;
+    vx.copyToSystemClipboard(&frame_aw.writer, .{ .text = text }, null) catch {
+        frame_aw.writer.end = 0;
+        return;
+    };
+    writeFrameAll(stdout_fd, frame_aw.written()) catch {};
+    frame_aw.writer.end = 0;
 }
 
 const max_event_drain_batches: usize = 8;

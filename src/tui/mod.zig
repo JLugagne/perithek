@@ -19,6 +19,8 @@ pub const focus = @import("focus.zig");
 pub const menu = @import("menu.zig");
 /// Host-terminal input ingress router.
 pub const router = @import("router.zig");
+/// Mouse-drag text selection state and rendered-screen clipboard extraction.
+pub const selection = @import("selection.zig");
 /// Bottom status bar renderer.
 pub const status_bar = @import("status_bar.zig");
 /// Bottom-right notification toast card overlay (`TUI-NTF-001`).
@@ -37,6 +39,7 @@ test {
     _ = focus;
     _ = menu;
     _ = router;
+    _ = selection;
     _ = status_bar;
     _ = toast;
     _ = osc2;

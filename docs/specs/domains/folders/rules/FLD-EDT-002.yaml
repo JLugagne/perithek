@@ -1,0 +1,30 @@
+id: FLD-EDT-002
+domain: folders
+title: Save creation edits without sandbox recreation
+status: validated
+rev: 2
+validated_hash: 809650dc
+glossary_hash: 9a73d7a6
+statement: |
+  When the live-session editor detects sandbox-creation field changes on save, the recreation confirmation modal must offer a save-only action.
+  The save-only action must write the local sbxenv file and perithek sidecar atomically without executing sandbox recreation or live policy sync, so the changes apply on the next launch.
+terms:
+  - local sbxenv file
+  - perithek sidecar file
+  - sandbox recreation
+  - recreation confirmation
+  - atomic write
+invariants:
+  - id: FLD-EDT-002.I1
+    text: The Recreation Confirmation Modal must accept key s to save changes without recreating the sandbox.
+  - id: FLD-EDT-002.I2
+    text: Save-only must perform an atomic write of the local sbxenv file and perithek sidecar file, clear the dirty state, and display a sanitized notice that changes apply on the next launch.
+  - id: FLD-EDT-002.I3
+    text: Save-only must not invoke any sandbox recreation step or live policy sync backend call.
+links:
+  - type: relates_to
+    target: FLD-EDT-001
+  - type: relates_to
+    target: FLD-REC-001
+  - type: relates_to
+    target: FLD-STR-001

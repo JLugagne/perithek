@@ -475,6 +475,70 @@ pub const NetworkDialog = struct {
         return targets;
     }
 
+    fn replaceConnectionsFromOwned(self: *NetworkDialog, owned: []sandbox.backend.NetworkLogEntry) void {
+        self.freeConnections();
+        self.connections = owned;
+        self.clampConnections();
+        self.pruneCheckedHosts();
+    }
+
+    /// Apply a live blocked-connection event to the connection list without
+    /// waiting for a full backend refresh.
+    fn applyLiveBlockedEvent(
+        self: *NetworkDialog,
+        raw_host: []const u8,
+        count: ?u64,
+        reason: ?[]const u8,
+    ) Error!void {
+        var cleaned_reason: ?[]u8 = null;
+        defer if (cleaned_reason) |value| self.allocator.free(value);
+
+        const raw_clean = security.display.sanitizeUiText(self.allocator, raw_host) catch return error.OutOfMemory;
+        defer self.allocator.free(raw_clean);
+        const host = if (raw_clean.len == 0) "<unknown>" else raw_clean;
+
+        if (reason) |raw_reason| {
+            cleaned_reason = security.display.sanitizeUiText(self.allocator, raw_reason) catch return error.OutOfMemory;
+        }
+
+        const next_count = if (count) |reported| @max(reported, 1) else 1;
+
+        for (self.connections) |*entry| {
+            if (!std.mem.eql(u8, entry.host, host)) continue;
+            entry.decision = .deny;
+            entry.count = @max(entry.count +| 1, next_count);
+            if (cleaned_reason) |text| {
+                const copy = self.allocator.dupe(u8, text) catch return error.OutOfMemory;
+                if (entry.reason) |old| self.allocator.free(old);
+                entry.reason = copy;
+            }
+            return;
+        }
+
+        const host_copy = self.allocator.dupe(u8, host) catch return error.OutOfMemory;
+        errdefer self.allocator.free(host_copy);
+        var reason_copy: ?[]u8 = null;
+        errdefer if (reason_copy) |value| self.allocator.free(value);
+        if (cleaned_reason) |text| {
+            reason_copy = self.allocator.dupe(u8, text) catch return error.OutOfMemory;
+        }
+
+        const old_len = self.connections.len;
+        const grown = self.allocator.alloc(sandbox.backend.NetworkLogEntry, old_len + 1) catch return error.OutOfMemory;
+        if (old_len > 0) {
+            @memcpy(grown[0..old_len], self.connections);
+        }
+        grown[old_len] = .{
+            .host = host_copy,
+            .decision = .deny,
+            .reason = reason_copy,
+            .count = next_count,
+        };
+        if (old_len > 0) self.allocator.free(self.connections);
+        self.connections = grown;
+        self.clampConnections();
+    }
+
     /// Refresh connection log, active rules and open approvals from `backend`.
     /// @implements(NET-POL-001.I7#f2e474de)
     pub fn refreshFromBackend(self: *NetworkDialog, backend: sandbox.backend.SbxBackend) Error!void {
@@ -2605,6 +2669,9 @@ pub const SessionDialogs = struct {
     quick_arena: ?std.heap.ArenaAllocator = null,
     network_job: ?*NetworkJob = null,
     approvals_job: ?*ApprovalsJob = null,
+    open_dialog: ?tui.focus.DialogKind = null,
+    last_approval_epoch: u64 = 0,
+    last_network_generation: u64 = 0,
 
     /// Construct a controller with no active dialogs.
     pub fn init() SessionDialogs {
@@ -2995,6 +3062,12 @@ pub const SessionDialogs = struct {
     }
 
     fn open(self: *SessionDialogs, host: *tui.session.DialogHost, kind: tui.focus.DialogKind) void {
+        if (kind == .approvals or kind == .network) {
+            const summary = host.worker.summary();
+            self.open_dialog = kind;
+            self.last_approval_epoch = summary.approval_epoch;
+            self.last_network_generation = summary.resync_generation;
+        }
         switch (kind) {
             .approvals => {
                 self.ensureNotifs(host) catch return;
@@ -3039,6 +3112,9 @@ pub const SessionDialogs = struct {
     }
 
     fn close(self: *SessionDialogs, kind: tui.focus.DialogKind) void {
+        if (self.open_dialog) |open_kind| {
+            if (open_kind == kind) self.open_dialog = null;
+        }
         switch (kind) {
             .approvals => {
                 if (self.approvals_job) |job| job.detached = true;
@@ -3614,6 +3690,10 @@ pub const SessionDialogs = struct {
                 if (ev.action) |action| std.mem.eql(u8, action, "blocked") else false);
         if (!is_blocked) return;
         const raw_host = ev.host orelse "<unknown>";
+        if (self.network) |*network_dialog| {
+            network_dialog.applyLiveBlockedEvent(raw_host, ev.count, ev.message) catch {};
+            if (self.open_dialog == .network) host.needs_redraw = true;
+        }
         self.ensureNotifs(host) catch return;
         if (self.notifs) |*dialog| {
             const had_len = dialog.feed.len;
@@ -3624,10 +3704,55 @@ pub const SessionDialogs = struct {
                 counts.blocked_hosts +|= 1;
                 host.menu_model.setCounts(counts);
             }
+            if (self.open_dialog == .approvals) host.needs_redraw = true;
+        }
+    }
+
+    fn syncLiveDialogs(self: *SessionDialogs, host: *tui.session.DialogHost, summary: sandbox.resync.Summary) void {
+        if (summary.approval_epoch != self.last_approval_epoch) {
+            var synced = true;
+            if (self.open_dialog) |kind| {
+                switch (kind) {
+                    .approvals => if (self.notifs) |*dialog| {
+                        dialog.syncFromEventWorker(host.worker) catch {
+                            synced = false;
+                        };
+                    },
+                    .network => if (self.network) |*dialog| {
+                        dialog.approvals.syncFromEventWorker(host.worker) catch {
+                            synced = false;
+                        };
+                    },
+                    else => {},
+                }
+            }
+            if (synced) {
+                self.last_approval_epoch = summary.approval_epoch;
+                if (self.open_dialog != null) {
+                    host.needs_redraw = true;
+                    host.applyLiveCounters(summary);
+                }
+            }
+        }
+        if (summary.resync_generation != self.last_network_generation) {
+            var synced = true;
+            if (self.open_dialog == .network) {
+                if (self.network) |*dialog| {
+                    if (host.worker.cloneNetworkLog(host.allocator)) |items| {
+                        dialog.replaceConnectionsFromOwned(items);
+                        self.syncBlockedHostsFromDialog(host);
+                        host.needs_redraw = true;
+                    } else |_| {
+                        synced = false;
+                    }
+                }
+            }
+            if (synced) self.last_network_generation = summary.resync_generation;
         }
     }
 
     fn tick(self: *SessionDialogs, host: *tui.session.DialogHost) void {
+        self.syncLiveDialogs(host, host.worker.summary());
         if (self.network_job) |job| {
             if (job.done.load(.acquire)) {
                 self.network_job = null;
@@ -7308,4 +7433,164 @@ test "NET-POL-001.I8 TUI-NAV-001.I8 NetworkDialog Shift+Tab reverse-cycles tabs 
         dialog.handleKey(.shift_tab, .daemon_event, sx),
     );
     try std.testing.expectEqual(sandbox.backend.Decision.deny, dialog.manual_mode);
+}
+
+test "SessionDialogs live-syncs open approvals and network dialogs from worker updates" {
+    const allocator = std.testing.allocator;
+    const one_approval =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"allow-1\",\"label\":\"Allow\"},{\"id\":\"dismiss-1\",\"label\":\"Dismiss\"}]}]";
+    const two_approvals =
+        "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"allow-1\",\"label\":\"Allow\"},{\"id\":\"dismiss-1\",\"label\":\"Dismiss\"}]}," ++
+        "{\"id\":\"apr-2\",\"title\":\"Second\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"allow-2\",\"label\":\"Allow\"},{\"id\":\"dismiss-2\",\"label\":\"Dismiss\"}]}]";
+    const initial_log =
+        "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"old.example.com\",\"count\":1,\"reason\":\"denied\"}]}";
+    const refreshed_log =
+        "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"old.example.com\",\"count\":1,\"reason\":\"denied\"},{\"host\":\"live.example.com:443\",\"count\":2,\"reason\":\"denied\"}]}";
+
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = initial_log,
+        .approvals_json = one_approval,
+        .events_json = "",
+    });
+    const sx = fake.asBackend();
+    const worker = try sandbox.events.EventWorker.start(allocator, sx, .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer worker.deinit();
+    var waited: usize = 0;
+    while (waited < 3000) : (waited += 5) {
+        const summary = worker.summary();
+        if (summary.initialized and summary.resync_generation > 0) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = sx,
+        .worker = worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+    var controller = SessionDialogs.init();
+    defer controller.deinit();
+    const provider = controller.provider();
+    const open_fn = provider.vtable.open.?;
+    const close_fn = provider.vtable.close.?;
+    const tick_fn = provider.vtable.tick.?;
+
+    // Open Approvals & Notifs, then change worker snapshot externally and tick.
+    open_fn(provider.ctx, &host, .approvals);
+    try std.testing.expectEqual(@as(usize, 1), controller.notifs.?.approvals.count());
+    fake.fixtures.approvals_json = two_approvals;
+    try worker.runFullResyncNow(.reconnect);
+    tick_fn(provider.ctx, &host);
+    try std.testing.expectEqual(@as(usize, 2), controller.notifs.?.approvals.count());
+    try std.testing.expectEqualStrings("apr-2", controller.notifs.?.approvals.itemAt(1).?.id());
+    close_fn(provider.ctx, .approvals);
+
+    // Open Network and verify live approval + connection log updates.
+    open_fn(provider.ctx, &host, .network);
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.approvals.count());
+    try std.testing.expectEqual(@as(usize, 1), controller.network.?.connectionCount());
+    fake.fixtures.policy_log_json = refreshed_log;
+    fake.fixtures.approvals_json = one_approval;
+    try worker.runFullResyncNow(.reconnect);
+    tick_fn(provider.ctx, &host);
+    try std.testing.expectEqual(@as(usize, 1), controller.network.?.approvals.count());
+    try std.testing.expectEqualStrings("apr-1", controller.network.?.approvals.itemAt(0).?.id());
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.connectionCount());
+}
+
+test "SessionDialogs live blocked events update an open Network dialog connection list" {
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"old.example.com\",\"count\":1,\"reason\":\"denied\"}]}",
+        .approvals_json = "[]",
+    });
+    const sx = fake.asBackend();
+    const worker = try sandbox.events.EventWorker.start(allocator, sx, .{
+        .sandbox_name = "claude-demo",
+        .io = std.testing.io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer worker.deinit();
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &TestPort.vtable },
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    var bar = tui.status_bar.StatusBarState{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "agent",
+        .sandbox = "claude-demo",
+        .writer = .{ .ctx = null, .writeFn = DummyOscWriter.write },
+    });
+    defer osc.deinit();
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = sx,
+        .worker = worker,
+        .sandbox_name = "claude-demo",
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+    };
+    var controller = SessionDialogs.init();
+    defer controller.deinit();
+    const provider = controller.provider();
+    provider.vtable.open.?(provider.ctx, &host, .network);
+    try std.testing.expectEqual(@as(usize, 1), controller.network.?.connectionCount());
+
+    var ev = sandbox.backend.Event{
+        .event_type = @constCast("policy.network"),
+        .sandbox_name = @constCast("claude-demo"),
+        .action = @constCast("blocked"),
+        .host = @constCast("fresh.example.com:443"),
+        .message = @constCast("No matching allow rule"),
+        .seq = 1,
+        .count = 2,
+    };
+    provider.vtable.event.?(provider.ctx, &host, &ev);
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.connectionCount());
+    var fresh: ?*const sandbox.backend.NetworkLogEntry = null;
+    for (controller.network.?.connections) |*entry| {
+        if (std.mem.eql(u8, entry.host, "fresh.example.com:443")) fresh = entry;
+    }
+    try std.testing.expect(fresh != null);
+    try std.testing.expectEqual(sandbox.backend.Decision.deny, fresh.?.decision);
+    try std.testing.expectEqual(@as(u64, 2), fresh.?.count);
+
+    ev.count = 2;
+    provider.vtable.event.?(provider.ctx, &host, &ev);
+    try std.testing.expectEqual(@as(usize, 2), controller.network.?.connectionCount());
+    for (controller.network.?.connections) |*entry| {
+        if (std.mem.eql(u8, entry.host, "fresh.example.com:443")) fresh = entry;
+    }
+    try std.testing.expectEqual(@as(u64, 3), fresh.?.count);
 }

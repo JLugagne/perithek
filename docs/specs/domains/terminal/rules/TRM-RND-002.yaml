@@ -1,0 +1,23 @@
+id: TRM-RND-002
+domain: terminal
+title: Lazy console initial geometry resize
+status: validated
+rev: 2
+validated_hash: 8d12918f
+glossary_hash: 059a8cc4
+statement: |
+  Perithek must apply the exact initial PTY geometry resize immediately after it spawns a lazy floating VM console PTY or a lazy docked split console PTY.
+  The initial resize must match the geometry of the target console window or split pane.
+terms:
+  - VM console PTY
+  - split console PTY
+invariants:
+  - id: TRM-RND-002.I1
+    text: A lazy floating VM console PTY must receive an immediate geometry resize to the floating VM interior dimensions after spawn.
+  - id: TRM-RND-002.I2
+    text: A lazy docked split console PTY must receive an immediate geometry resize to the docked split pane dimensions after spawn.
+links:
+  - type: relates_to
+    target: TRM-PTY-002
+  - type: relates_to
+    target: TRM-RND-001

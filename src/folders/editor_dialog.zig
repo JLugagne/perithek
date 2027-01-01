@@ -977,6 +977,7 @@ pub const EditorDialog = struct {
             .enter => try self.confirmRecreation(host),
             .char => |ch| switch (ch) {
                 'y', 'Y' => try self.confirmRecreation(host),
+                's', 'S' => try self.saveWithoutRecreation(),
                 'n', 'N' => {
                     self.layer = .editor;
                     self.close_after_save = false;
@@ -984,6 +985,23 @@ pub const EditorDialog = struct {
                 else => {},
             },
             else => {},
+        }
+    }
+
+    fn saveWithoutRecreation(self: *EditorDialog) Error!void {
+        self.model.saveAll() catch {
+            self.layer = .editor;
+            return;
+        };
+        if (self.model.inlineError() != null) {
+            self.layer = .editor;
+            return;
+        }
+        self.model.setNoticeOwned("Saved sbxenv.yaml and .perithek.yaml; changes apply on next launch") catch {};
+        self.layer = .editor;
+        if (self.close_after_save) {
+            self.close_requested = true;
+            self.close_after_save = false;
         }
     }
 
@@ -2041,13 +2059,13 @@ pub const EditorDialogRenderer = struct {
         const bg = theme.surface_panel;
         const box = drawModalBox(win, theme.border_danger, bg, "Confirm Sandbox Recreation") orelse return;
         const lines = [_][]const u8{
-            "Saving creation fields requires hot sandbox recreation (FLD-REC-001).",
+            "Creation fields can recreate now or save the files for the next launch.",
             "Lost: ephemeral container state, current agent session, open VM console PTY,",
             "      and static sandbox-scoped secrets (removed by sbx env rm).",
             "Preserved: host files, template header, other sbxenv.yaml sections,",
             "           and command secrets declared in sbxenv.yaml.",
             "",
-            "Enter/y confirm \u{00B7} Esc/n cancel",
+            "[y]/Enter recreate now \u{00B7} [s] Save only (next launch) \u{00B7} Esc/n cancel",
         };
         for (lines, 0..) |line, i| {
             if (2 + i >= box.height - 1) break;
@@ -3347,6 +3365,53 @@ test "FLD-EDT-001.I8 S3 in-session creation change opens recreation confirmation
     try expect(std.mem.indexOf(u8, saved, "FOO: bar") != null);
     try expectEqual(@as(usize, 1), fake.environment_removals);
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+}
+
+test "FLD-EDT-001.I8 save-only recreation prompt writes files without recreating and applies next launch" {
+    // @test(FLD-EDT-001.I8#a099d713)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const original = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local,
+        .session_mode = true,
+        .sandbox_name = "demo",
+    });
+    defer dialog.deinit();
+    try dialog.model.addEnvVar("FOO", "bar");
+    try dialog.handleKey(.ctrl_s, .host_user_key, null);
+    try expectEqual(Layer.recreation_confirm, dialog.layer);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 26, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(rootWindow(&screen));
+    try expect(try screenContains(allocator, &screen, "[s] Save only (next launch)"));
+
+    try dialog.handleKey(.{ .char = 's' }, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    try expect(!dialog.model.isDirty());
+    try expect(!dialog.close_requested);
+    const saved = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
+    defer allocator.free(saved);
+    try expect(std.mem.indexOf(u8, saved, "FOO: bar") != null);
+    try expect(dialog.model.notice() != null);
+    try expect(std.mem.indexOf(u8, dialog.model.notice().?, "next launch") != null);
+
+    // Save-only during Save & Close closes the editor without recreation.
+    try dialog.model.addEnvVar("BAZ", "qux");
+    dialog.close_after_save = true;
+    try dialog.handleKey(.ctrl_s, .host_user_key, null);
+    try expectEqual(Layer.recreation_confirm, dialog.layer);
+    try dialog.handleKey(.{ .char = 'S' }, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    try expect(dialog.close_requested);
+    try expect(!dialog.close_after_save);
 }
 
 test "FLD-EDT-001.I8 FLD-REC-001.E2 step-3 failure leaves sbxenv.yaml untouched and retry saves at step 4" {

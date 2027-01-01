@@ -58,8 +58,8 @@ Press `Alt+M` to open a `which-key`-style menu directly above the status bar wit
   <img src="docs/assets/screen2.png" alt="Perithek Host Action Menu triggered with Alt+M" width="820" />
 </p>
 
-- **`[a]` Approvals & Notifs** — Approve or dismiss pending network requests and inspect blocked hosts.
-- **`[n]` Network Policy** — Filter connections, allow/deny hosts in sandbox scope, remove rules, and spot outer (`global`/`org`/`kit`) deny shadowing.
+- **`[a]` Approvals & Notifs** — Approve or dismiss pending network requests and inspect blocked hosts; pinned approvals stay live-updated from the event worker while the dialog is open.
+- **`[n]` Network Policy** — Filter connections, allow/deny hosts in sandbox scope, remove rules, and spot outer (`global`/`org`/`kit`) deny shadowing; Connections and Approvals update live while open.
 - **`[s]` Secrets** — Manage sandbox-scoped static secrets (`stdin`-only, wiped in memory) and host command secrets in `./sbxenv.yaml`.
 - **`[f]` Folders** — Add, remove, or toggle `:ro`/`RW` mounts with guided in-place hot recreation.
 - **`[e]` Edit `sbxenv.yaml`** — Full-viewport side-by-side WYSIWYG editor (4-section form on the left, live YAML preview on the right) for `./sbxenv.yaml` and `./.perithek.yaml`.
@@ -67,9 +67,11 @@ Press `Alt+M` to open a `which-key`-style menu directly above the status bar wit
 - **`[t]` Theme** — Live-preview 10 dark/light themes or follow your terminal automatically (`auto`).
 - **`[c]` Settings** — Rebind all 7 shortcuts and change docked split position/size live, saved atomically to `config.json`.
 
+Drag with the left mouse button over rendered text in the agent, VM, split, or modal dialogs to select it; release copies the selection to the system clipboard through OSC 52. Plain clicks still use the normal PTY and status-bar/toast hitbox behavior.
+
 ### 3. Open a VM shell and catch blocked hosts without breaking flow
 
-Need to inspect the container or run tests inside the microVM alongside your agent? Press `Alt+H` for a docked split VM shell (switch panes with `Alt+Up/Down/Left/Right`) or `Alt+I` for a floating VM window.
+Need to inspect the container or run tests inside the microVM alongside your agent? Press `Alt+H` for a docked split VM shell (switch panes with `Alt+Up/Down/Left/Right`) or `Alt+I` for a floating VM window. Both lazy shells request their exact initial PTY resize immediately on spawn, so the first shell prompt clears the startup splash as soon as it arrives.
 
 When the sandbox hits a blocked host — like `gitlab.com:443` below — Perithek shows non-blocking toast cards, lights up the status bar (`▲ 1 apr | ✕ 1 unread`), and updates your window title (`[!2]`) **without stealing your keyboard focus**.
 
@@ -79,7 +81,7 @@ When the sandbox hits a blocked host — like `gitlab.com:443` below — Perithe
 
 ### 4. Approve in one click or keystroke
 
-Click the toast card or status bar counter (or press `Alt+M` then `a`) to open **Approvals & Notifications** over your session. Multi-select with `Space` / `Shift+A`, approve with `y`/`Enter` or dismiss with `x`, then press `Esc` to keep working.
+Click the toast card or status bar counter (or press `Alt+M` then `a`) to open **Approvals & Notifications** over your session. Multi-select with `Space` / `Shift+A`, approve with `y`/`Enter` or dismiss with `x`, then press `Esc` to keep working. New approvals, external resolutions, and blocked-host notifications keep updating the open dialog without reopening it.
 
 <p align="center">
   <img src="docs/assets/screen4.png" alt="Approvals and Notifications modal dialog showing pending approval and blocked host feed" width="820" />
@@ -87,7 +89,7 @@ Click the toast card or status bar counter (or press `Alt+M` then `a`) to open *
 
 ### 5. Secrets and sandbox config in place
 
-Add sandbox-scoped static secrets via `Alt+M` → `s` without touching shell history — values go straight to `sbx secret set` over `stdin` and are zeroed in memory immediately after. For mounts, resources, ports, MCP servers, or declarative allow/deny policies, open the WYSIWYG editor (`Alt+M` → `e` or `perithek edit`): policy-only edits apply live with zero restart, and creation-field edits run confirmed hot recreation in place.
+Add sandbox-scoped static secrets via `Alt+M` → `s` without touching shell history — values go straight to `sbx secret set` over `stdin` and are zeroed in memory immediately after. For mounts, resources, ports, MCP servers, or declarative allow/deny policies, open the WYSIWYG editor (`Alt+M` → `e` or `perithek edit`): policy-only edits apply live with zero restart, creation-field edits can run confirmed hot recreation in place, and pressing `s` on the recreation prompt saves the files atomically for the next launch without recreating the VM.
 
 <p align="center">
   <img src="docs/assets/screen5.png" alt="Secrets modal dialog managing sandbox-scoped secrets inside the live session" width="820" />

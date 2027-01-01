@@ -1120,8 +1120,8 @@ pub const TerminalSession = struct {
     termios_restored: bool = true,
     title_restored: bool = true,
 
-    pub const enter_sequence = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h";
-    pub const exit_sequence = "\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l";
+    pub const enter_sequence = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1002h";
+    pub const exit_sequence = "\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?25h\x1b[?1049l";
     pub const title_clear_sequence = "\x1b]2;\x07";
 
     pub fn init(streams: Streams) TerminalSession {
@@ -4088,8 +4088,8 @@ test "TRM-CLI-001.I2 TerminalSession enters alternate screen on PTY and restores
 
 test "TRM-RND-001.I4 TerminalSession enables SGR mouse mode on entry and disables it on teardown" {
     // @test(TRM-RND-001.I4#d56173be)
-    try std.testing.expect(std.mem.indexOf(u8, TerminalSession.enter_sequence, "\x1b[?1000h\x1b[?1006h") != null);
-    try std.testing.expect(std.mem.indexOf(u8, TerminalSession.exit_sequence, "\x1b[?1006l\x1b[?1000l") != null);
+    try std.testing.expect(std.mem.indexOf(u8, TerminalSession.enter_sequence, "\x1b[?1000h\x1b[?1006h\x1b[?1002h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, TerminalSession.exit_sequence, "\x1b[?1006l\x1b[?1000l\x1b[?1002l") != null);
 
     var host = try HostPty.open();
     defer host.deinit();

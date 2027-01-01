@@ -13,7 +13,7 @@ Displayed only when no `./sbxenv.yaml` exists in the project directory at launch
 - **Keys**: `Up`/`Down` or `j`/`k` navigate, `Tab` toggles override/copy (when applicable), `a` edits or cycles the agent name (any valid identifier such as `claude`, `opencode`, `vibe`, `pi`) when `perithek run` omitted `-a`/`--agent` and the highlighted source omits `agent:`, `e` opens the highlighted template in the WYSIWYG `sbxenv.yaml` editor (`sbxenv-editor.md`) before launch, `Enter` writes `./sbxenv.yaml` and launches, `Esc` exits cleanly with code `0` and zero disk writes.
 
 ## 1. Host Action Menu (`TUI-NAV-001`)
-Compact bottom dock above the status bar opened by the configured `host shortcut` (default `Alt+H`):
+Compact bottom dock above the status bar opened by the configured `host shortcut` (default `Alt+M`):
 - `[a] Approvals & Notifs` (open approvals + unread badge)
 - `[n] Network` (blocked host count badge)
 - `[s] Secrets` (sandbox secret count badge)
@@ -27,7 +27,7 @@ Compact bottom dock above the status bar opened by the configured `host shortcut
 
 ## 2. Notifications and Approvals Dialog (`a`, `NET-NTF-001`, `NET-APR-001`)
 - `Tab` switches focus between the pinned approvals list (top) and the notification feed (bottom).
-- **Pinned approvals section (top)**: open requests and offered options from `sbx policy approval ls --no-input --json`, outside ring-buffer eviction, with multi-select checklist markers (`[x]` / `[ ]`).
+- **Pinned approvals section (top)**: open requests and offered options from `sbx policy approval ls --no-input --json`, outside ring-buffer eviction, with multi-select checklist markers (`[x]` / `[ ]`). While the dialog stays open, pinned approvals update live from the background event worker snapshot whenever the worker approval epoch changes (new approvals, external resolutions, and blocked-event approval refreshes) without reopening the dialog.
   - Keys: `j`/`k` or `Up`/`Down` select, `Space` toggles `[x]`/`[ ]` on the selected approval, `Shift+A` (`A`) toggles all open approvals, `Left`/`Right` cycle offered grant options when multiple grant options exist, `y` or `Enter` approves all checked approvals (or the selected approval when none are checked) with their selected grant options, `x` dismisses all checked approvals (or the selected approval) via `sbx policy approval respond --no-input <id> --option <option_id>` and displays a batch summary (`✓ Approved N/M`).
 - **Deduplicated notification feed (bottom)**: fixed 256-entry ring buffer; repeat blocks for any host in the buffer increment `x<N>`, refresh the timestamp, and move the entry to the head; non-host diagnostic notifications render as sanitized single-line messages.
   - Keys: `j`/`k` or `Up`/`Down` select, `d` acknowledges selected entry, `D` clears all entries, `a` triggers sandbox allow for selected blocked host via `NET-POL-001` (including conflict confirmation; no-op on non-host entries).
@@ -35,6 +35,7 @@ Compact bottom dock above the status bar opened by the configured `host shortcut
 
 ## 3. Network Dialog (`n`, `NET-POL-001`)
 - Tabbed rounded-border modal displaying `Connections` (`sbx policy log <sandbox> --no-input --json` with live `[ALLOWED]`/`[DENIED]` badges and multi-select `[x]`/`[ ]` checklist markers), `Active Rules` (`sbx policy ls <sandbox> --no-input --json`, labeled by scope `sandbox` / `global` / `org` / `kit` with a warning if a `global`, `org`, or `kit` deny rule shadows a sandbox allow), and `Approvals` (open approval requests with multi-select `[x]`/`[ ]` checklist markers).
+- While the Network dialog stays open, `Connections` and `Approvals` update live: a `network.blocked` / `policy.network` blocked event appends or increments the matching host row in `Connections` immediately, EventWorker approval-epoch changes replace the `Approvals` list, and EventWorker whole-snapshot resyncs replace the connection log and approvals without closing the dialog. `Active Rules` refreshes on entry and after every policy mutation (`sbx policy ls`).
 - **Connections row coloring (`NET-POL-001.I9`)**:
   - When live policy **allows** a host: render the **host URL in green** and **`[ALLOWED]` in green**; if the host had historical blocked attempts, render **`(blocked x<N>)` in red parentheses** between the green host URL and green `[ALLOWED]` badge (e.g. `[ ] api.github.com:443 (blocked x2) [ALLOWED]`).
   - When live policy **denies/blocks** a host: render host URL, block count, and `[DENIED]` in red.

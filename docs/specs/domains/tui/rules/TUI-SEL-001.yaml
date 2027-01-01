@@ -1,0 +1,32 @@
+id: TUI-SEL-001
+domain: tui
+title: Mouse text selection and clipboard copy
+status: validated
+rev: 2
+validated_hash: 08e14f5f
+glossary_hash: d906ade7
+statement: |
+  The host-user must be able to select rendered text with a left-button drag across the agent, VM, and split viewports and across interface overlays.
+  Releasing a drag selection must copy the selected text to the system clipboard through OSC 52 with trailing spaces trimmed per row.
+terms:
+  - modal dialog
+  - status bar
+  - toast card
+invariants:
+  - id: TUI-SEL-001.I1
+    text: A left-button press starts a pending text selection, motion with the left button held extends it, and release finalizes a non-empty selection.
+  - id: TUI-SEL-001.I2
+    text: A release of a drag selection must copy the rendered text between the anchor and cursor to the system clipboard through OSC 52 and clear the pending copy flag.
+  - id: TUI-SEL-001.I3
+    text: Selected screen cells must render with reverse video across PTY viewports, modal dialog text, status bar text, and toast card text.
+  - id: TUI-SEL-001.I4
+    text: A plain left click without drag must keep its normal PTY forwarding or status bar and toast card hitbox behavior.
+  - id: TUI-SEL-001.I5
+    text: Keyboard or paste input must clear any active text selection.
+  - id: TUI-SEL-001.I6
+    text: The host terminal must enable button-event mouse tracking (1002) together with mouse modes 1000 and 1006 and disable mode 1002 on teardown.
+links:
+  - type: relates_to
+    target: TUI-NAV-002
+  - type: relates_to
+    target: TRM-RND-001
