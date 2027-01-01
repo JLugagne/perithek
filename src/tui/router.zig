@@ -1112,7 +1112,7 @@ pub const Router = struct {
         // Mouse-drag text selection takes precedence only once the pointer
         // moves with the left button held; plain clicks keep their normal
         // hitbox/PTY behavior.
-        if (event.button == .left and event.action == .motion and self.selection.isDown()) {
+        if (event.action == .motion and self.selection.isDown()) {
             _ = self.selection.update(event.col, event.row);
             return .mouse_ignored;
         }
@@ -3743,7 +3743,8 @@ test "TUI-NAV-002.I4 raw SGR drag selection works through feedHostBytes and does
     defer r.deinit();
 
     _ = try r.feedHostBytes("\x1b[<0;3;2M"); // press at 1-based (3,2) -> 0-based (2,1)
-    _ = try r.feedHostBytes("\x1b[<32;6;2M"); // drag with left held to (5,1)
+    _ = try r.feedHostBytes("\x1b[<32;5;2M"); // drag with left held to (4,1)
+    _ = try r.feedHostBytes("\x1b[<35;6;2M"); // motion with button none still extends while down
     _ = try r.feedHostBytes("\x1b[<0;6;2m"); // release at (5,1)
     try std.testing.expectEqual(@as(usize, 1), ft.mouse_calls); // only initial press forwarded
     const range = r.takeSelectionCopyRange() orelse return error.TestUnexpectedResult;

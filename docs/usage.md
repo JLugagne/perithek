@@ -123,7 +123,7 @@ In **`AGENT`** and **`VM`** modes, all keys, mouse events (when the guest app en
 
 Background `sbx events --json` updates **never** steal focus or open popups.
 
-**Text selection & clipboard:** drag with the left mouse button over any rendered text (agent, VM, or split panes, and modal dialogs or overlays). Selected cells render with reverse video and releasing copies the selected text to the system clipboard through OSC 52. A plain left click without dragging keeps its normal PTY or status-bar/toast click behavior, and keyboard or paste input clears the selection.
+**Text selection & clipboard:** drag with the left mouse button over any rendered text (agent, VM, or split panes, and modal dialogs or overlays). Selected cells render with reverse video and releasing copies the selected text to the system clipboard through OSC 52. A plain left click without dragging keeps its normal PTY or status-bar/toast click behavior, and keyboard or paste input clears the selection. Host mouse tracking also enables button-event drag (`1002`) and any-event hover (`1003`) motion reporting, so hover/motion reaches the active PTY when its mouse mode is enabled.
 
 ### Status Bar & Window Title (`OSC 2`)
 

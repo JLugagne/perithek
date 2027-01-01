@@ -67,7 +67,7 @@ Press `Alt+M` to open a `which-key`-style menu directly above the status bar wit
 - **`[t]` Theme** — Live-preview 10 dark/light themes or follow your terminal automatically (`auto`).
 - **`[c]` Settings** — Rebind all 7 shortcuts and change docked split position/size live, saved atomically to `config.json`.
 
-Drag with the left mouse button over rendered text in the agent, VM, split, or modal dialogs to select it; release copies the selection to the system clipboard through OSC 52. Plain clicks still use the normal PTY and status-bar/toast hitbox behavior.
+Drag with the left mouse button over rendered text in the agent, VM, split, or modal dialogs to select it; release copies the selection to the system clipboard through OSC 52. Plain clicks still use the normal PTY and status-bar/toast hitbox behavior, and hover/drag motion reaches the active PTY when its mouse mode is enabled (host mouse modes `1000`/`1002`/`1003`/`1006`).
 
 ### 3. Open a VM shell and catch blocked hosts without breaking flow
 
