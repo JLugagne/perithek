@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:c932a7043632ff726bd64e4f4793b26d2a71633d0a2cda4c3207dca2ed69074c
+code_hash: sha256:285ba9def4aee54632a9968b57d61d3f43036ed3f9d23df07293f25405db30f3
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -65,8 +65,8 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer` (`Key.space`), `RuleScope`, `ruleBelongsToSandbox`/`ruleMatchesHost`/`isImplicitFallbackDeny`, outer-deny shadowing, and rule actions (`NET-POL-001`).
   - `src/network/network_dialog.zig` — tabbed `NetworkDialog` (`connections`/`rules`/`approvals` with forward/reverse Tab cycling, `Key.space` multi-select host checklist, live blocked-event connection upsert, `success()` feedback, `loading` display), `NetworkDialogRenderer` (`BadgeMatch`), and `SessionDialogs` (`[a]`/`[n]` with async background jobs, live loader, and worker epoch/generation synchronization so open dialogs refresh approvals and connection logs without reopening).
 - `secrets` (`src/secrets/mod.zig`, imports `vaxis`):
-  - `src/secrets/manager.zig` — `Manager` sandbox-scoped static/command secret CRUD, refresh/command safety checks, and local `sbxenv.yaml` persistence (`CRT-MGT-001`).
-  - `src/secrets/dialog.zig` — `SecretsDialog` (`root`/`add_form`/`confirm_delete`/`confirm_overwrite`, zeroing `AddForm` with forward/reverse field and mode cycling, `success()`/`loading`), `SecretsDialogRenderer`, and `SessionSecretsDialog` (`[s]`, `CRT-IN-001`, async background jobs + live loader).
+  - `src/secrets/manager.zig` — `Manager` sandbox-scoped static/command secret CRUD, refresh/command safety checks, local `sbxenv.yaml` persistence, and cached local command-declaration lookup used to classify real `sbx secret ls` entries that omit command metadata (`CRT-MGT-001`).
+  - `src/secrets/dialog.zig` — `SecretsDialog` (`root`/`add_form`/`confirm_delete`/`confirm_overwrite`, zeroing `AddForm` with forward/reverse field and explicit mode cycling, prefilled `e`/`Enter` edit form with locked service name, `success()`/`loading`), `SecretsDialogRenderer`, and `SessionSecretsDialog` (`[s]`, `CRT-IN-001`, async background jobs + live loader).
 - `skills` (`src/skills/mod.zig`, imports `vaxis`):
   - `src/skills/manager.zig` — shared skills store mode, validation, and `SbxBackend` management facade (`SKL-MGT-001`).
   - `src/skills/dialog.zig` — `SkillsDialog` with forward/reverse Add-from-Git form cycling, `SkillsDialogRenderer`, and `SessionSkillsDialog` (`[k]`, `SKL-IN-001`, async loader).

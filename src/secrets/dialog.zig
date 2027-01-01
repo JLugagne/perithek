@@ -37,6 +37,7 @@ pub const Error = manager.Error || error{ExplicitHostUserActionRequired};
 /// Fixed-capacity Add form state with a zeroing masked secret buffer.
 pub const AddForm = struct {
     mode: AddMode = .static,
+    editing: bool = false,
     field: AddField = .service,
     service_buf: [128]u8 = @splat(0),
     service_len: usize = 0,
@@ -65,6 +66,7 @@ pub const AddForm = struct {
     pub fn reset(self: *AddForm) void {
         self.wipeSecret();
         self.mode = .static;
+        self.editing = false;
         self.field = .service;
         @memset(&self.service_buf, 0);
         self.service_len = 0;
@@ -72,6 +74,30 @@ pub const AddForm = struct {
         self.command_len = 0;
         @memset(&self.refresh_buf, 0);
         self.refresh_len = 0;
+    }
+
+    pub fn setService(self: *AddForm, value: []const u8) bool {
+        if (value.len > self.service_buf.len) return false;
+        @memset(&self.service_buf, 0);
+        @memcpy(self.service_buf[0..value.len], value);
+        self.service_len = value.len;
+        return true;
+    }
+
+    pub fn setCommand(self: *AddForm, value: []const u8) bool {
+        if (value.len > self.command_buf.len) return false;
+        @memset(&self.command_buf, 0);
+        @memcpy(self.command_buf[0..value.len], value);
+        self.command_len = value.len;
+        return true;
+    }
+
+    pub fn setRefresh(self: *AddForm, value: []const u8) bool {
+        if (value.len > self.refresh_buf.len) return false;
+        @memset(&self.refresh_buf, 0);
+        @memcpy(self.refresh_buf[0..value.len], value);
+        self.refresh_len = value.len;
+        return true;
     }
 
     pub fn appendChar(self: *AddForm, ch: u8) error{SecretTooLong}!void {
@@ -135,7 +161,10 @@ pub const AddForm = struct {
             .static => .command,
             .command => .static,
         };
-        self.field = .service;
+        self.field = if (self.editing)
+            (if (self.mode == .static) .secret else .command)
+        else
+            .service;
     }
 };
 
@@ -315,6 +344,44 @@ pub const SecretsDialog = struct {
         self.layer = .add_form;
     }
 
+    fn openEditForm(self: *SecretsDialog) Error!void {
+        self.clearFeedback();
+        const entry = self.selectedEntry() orelse return;
+        const class = self.manager.entryClass(entry);
+        if (class == .read_only) {
+            try self.setError("refused: read-only secret entry");
+            return;
+        }
+        self.clearPendingDelete();
+        self.form.reset();
+        self.form.editing = true;
+        if (!self.form.setService(entry.name)) {
+            self.form.reset();
+            try self.setError("secret service name exceeds maximum capacity");
+            return;
+        }
+        if (class == .command_service) {
+            self.form.mode = .command;
+            if (!self.form.setCommand(self.manager.entryCommand(entry) orelse "")) {
+                self.form.reset();
+                try self.setError("secret command exceeds maximum capacity");
+                return;
+            }
+            if (self.manager.entryRefresh(entry)) |refresh| {
+                if (!self.form.setRefresh(refresh)) {
+                    self.form.reset();
+                    try self.setError("refresh policy exceeds maximum capacity");
+                    return;
+                }
+            }
+            self.form.field = .command;
+        } else {
+            self.form.mode = .static;
+            self.form.field = .secret;
+        }
+        self.layer = .add_form;
+    }
+
     fn moveUp(self: *SecretsDialog) void {
         if (self.selected > 0) self.selected -= 1;
     }
@@ -345,7 +412,7 @@ pub const SecretsDialog = struct {
     fn openDeleteConfirm(self: *SecretsDialog) Error!void {
         self.clearError();
         const entry = self.selectedEntry() orelse return;
-        if (manager.Manager.classify(entry) == .read_only) {
+        if (self.manager.entryClass(entry) == .read_only) {
             try self.setError("refused: read-only secret entry");
             return;
         }
@@ -357,7 +424,10 @@ pub const SecretsDialog = struct {
 
     fn advanceAddField(self: *SecretsDialog) void {
         switch (self.form.field) {
-            .mode => self.form.field = .service,
+            .mode => self.form.field = if (self.form.editing)
+                (if (self.form.mode == .static) .secret else .command)
+            else
+                .service,
             .service => self.form.field = if (self.form.mode == .static) .secret else .command,
             .secret => self.form.field = .mode,
             .command => self.form.field = .refresh,
@@ -369,8 +439,8 @@ pub const SecretsDialog = struct {
         switch (self.form.field) {
             .mode => self.form.field = if (self.form.mode == .static) .secret else .refresh,
             .service => self.form.field = .mode,
-            .secret => self.form.field = .service,
-            .command => self.form.field = .service,
+            .secret => self.form.field = if (self.form.editing) .mode else .service,
+            .command => self.form.field = if (self.form.editing) .mode else .service,
             .refresh => self.form.field = .command,
         }
     }
@@ -390,18 +460,20 @@ pub const SecretsDialog = struct {
                             if (self.form.mode != .static) {
                                 self.form.wipeSecret();
                                 self.form.mode = .static;
-                                self.form.field = .service;
+                                self.form.field = if (self.form.editing) .secret else .service;
                             }
                         },
                         'c' => {
                             if (self.form.mode != .command) {
                                 self.form.wipeSecret();
                                 self.form.mode = .command;
-                                self.form.field = .service;
+                                self.form.field = if (self.form.editing) .command else .service;
                             }
                         },
                         else => {},
                     }
+                } else if (self.form.editing and self.form.field == .service) {
+                    // Service name is fixed while editing an existing secret.
                 } else {
                     self.form.appendChar(ch) catch |err| switch (err) {
                         error.SecretTooLong => {
@@ -593,10 +665,12 @@ pub const SecretsDialog = struct {
                         self.clearError();
                     },
                     'a' => self.openAddForm(),
+                    'e' => try self.openEditForm(),
                     'd' => try self.openDeleteConfirm(),
                     else => {},
                 },
-                .left, .right, .tab, .shift_tab, .escape, .enter, .backspace => {},
+                .enter => try self.openEditForm(),
+                .left, .right, .tab, .shift_tab, .escape, .backspace => {},
             },
             .add_form => try self.handleAddFormKey(key, backend),
             .confirm_delete => try self.handleDeleteConfirmKey(key, backend),
@@ -611,6 +685,7 @@ pub const SecretsDialog = struct {
         if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
         if (self.layer != .add_form) return;
         if (self.form.field == .mode) return;
+        if (self.form.editing and self.form.field == .service) return;
         if (self.form.field == .secret) {
             var incoming: usize = 0;
             for (text) |ch| {
@@ -806,16 +881,15 @@ pub const SecretsDialogRenderer = struct {
                 const entry = dialog.entryAt(index).?;
                 const selected = index == dialog.selected;
                 const clean_name = try cleanField(arena, entry.name);
-                const class = manager.Manager.classify(entry);
+                const class = dialog.manager.entryClass(entry);
                 const line = switch (class) {
                     .static_service => std.fmt.allocPrint(arena, "{s}{s}  static (stdin)", .{
                         if (selected) "> " else "  ",
                         clean_name,
                     }) catch return error.OutOfMemory,
                     .command_service => blk: {
-                        const refresh_raw = if (entry.refresh) |r| (if (r.len > 0) r else "55m") else "55m";
-                        const clean_refresh = try cleanField(arena, refresh_raw);
-                        const clean_source = if (entry.source) |src| try cleanField(arena, src) else "-";
+                        const clean_refresh = try cleanField(arena, dialog.manager.entryRefresh(entry) orelse "55m");
+                        const clean_source = if (dialog.manager.entryCommand(entry)) |src| try cleanField(arena, src) else "-";
                         break :blk std.fmt.allocPrint(arena, "{s}{s}  cmd \u{00B7} refresh {s} \u{00B7} sbxenv.yaml \u{00B7} {s}", .{
                             if (selected) "> " else "  ",
                             clean_name,
@@ -879,7 +953,7 @@ pub const SecretsDialogRenderer = struct {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
-                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc close" else "j/k PgUp/PgDn move  a add  d delete  Esc close";
+                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc close" else "j/k PgUp/PgDn move  a add  e edit  d delete  Esc close";
                 _ = drawCleanText(
                     win,
                     inner_x,
@@ -906,7 +980,7 @@ pub const SecretsDialogRenderer = struct {
         _ = self;
         const theme = tui.tokens.activeTheme();
         const fg = theme.text_primary;
-        _ = drawCleanText(win, inner_x, 1, "Add Secret", inner_w, fg, bg, true);
+        _ = drawCleanText(win, inner_x, 1, if (dialog.form.editing) "Edit Secret" else "Add Secret", inner_w, fg, bg, true);
         var row: u16 = 2;
         if (dialog.form.mode == .command) {
             _ = drawCleanText(
@@ -2028,6 +2102,10 @@ test "CRT-MGT-001.I11 root keys navigate, open add form, refuse read-only delete
     try std.testing.expectEqual(Layer.root, dialog.layer);
     try std.testing.expectEqual(@as(usize, 0), backend.remove_calls);
     try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "read-only") != null);
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(!dialog.form.editing);
+    try std.testing.expect(std.mem.indexOf(u8, dialog.inlineError().?, "read-only") != null);
 
     try dialog.handleKey(.up, .host_user_key, backend.asBackend());
     try std.testing.expectEqualStrings("anthropic", dialog.selectedEntry().?.name);
@@ -2244,6 +2322,181 @@ test "CRT-MGT-001.S3 I5 I6 command dialog flow warns, switches mode explicitly, 
     try std.testing.expect(std.mem.indexOf(u8, after, "command: /usr/bin/true auth token") != null);
     try std.testing.expect(std.mem.indexOf(u8, after, "refresh: 30m") != null);
     try std.testing.expect(std.mem.indexOf(u8, after, "ref:") == null);
+}
+
+test "CRT-MGT-001.I1 I7 local command declaration renders command mode for real sbx fixture" {
+    // @test(CRT-MGT-001.I1#1148288b)
+    // @test(CRT-MGT-001.I7#27649364)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: claude-test-longproject
+        \\agent: claude
+        \\workspace: .
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\secrets:
+        \\  anthropic:
+        \\    command: /usr/bin/true auth token
+        \\    refresh: 30m
+        \\
+        ,
+    });
+    const real_json = try readFixture(allocator, "testdata/sbx/json/real_v054_secret_ls.json");
+    defer allocator.free(real_json);
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json = real_json;
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-test-longproject", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), dialog.count());
+    try std.testing.expectEqual(manager.EntryClass.command_service, dialog.manager.entryClass(dialog.entryAt(0).?));
+    var renderer = SecretsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const text = try screenText(allocator, &screen);
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "anthropic  cmd \u{00B7} refresh 30m \u{00B7} sbxenv.yaml \u{00B7} /usr/bin/true auth token") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "anthropic  static (stdin)") == null);
+}
+
+test "CRT-MGT-001.I10 I11 e opens prefilled edit form and updates command secret" {
+    // @test(CRT-MGT-001.I10#7d935282)
+    // @test(CRT-MGT-001.I11#d08576d5)
+    // @test(CRT-MGT-001.S3#811d5913)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: /tmp
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\secrets:
+        \\  anthropic:
+        \\    command: /usr/bin/true token
+        \\    refresh: 30m
+        \\
+        ,
+    });
+    const real_json = try readFixture(allocator, "testdata/sbx/json/real_v054_secret_ls.json");
+    defer allocator.free(real_json);
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json = real_json;
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-test-longproject", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), dialog.count());
+
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+    try std.testing.expect(dialog.form.editing);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.command, dialog.form.field);
+    try std.testing.expectEqualStrings("anthropic", dialog.form.service());
+    try std.testing.expectEqualStrings("/usr/bin/true token", dialog.form.command());
+    try std.testing.expectEqualStrings("30m", dialog.form.refresh());
+    try std.testing.expect(dialog.form.secret.isWiped());
+
+    // Service is fixed while editing; typing does not alter it.
+    try dialog.handleKey(.shift_tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.{ .char = 'x' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqualStrings("anthropic", dialog.form.service());
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.command, dialog.form.field);
+    for (0..6) |_| try dialog.handleKey(.backspace, .host_user_key, backend.asBackend());
+    try std.testing.expectEqualStrings("/usr/bin/true", dialog.form.command());
+    try typeText(&dialog, backend.asBackend(), " updated");
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.refresh, dialog.form.field);
+    for (0..3) |_| try dialog.handleKey(.backspace, .host_user_key, backend.asBackend());
+    try typeText(&dialog, backend.asBackend(), "1h");
+    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(Layer.confirm_overwrite, dialog.layer);
+    try std.testing.expectEqual(@as(usize, 0), backend.set_calls);
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), backend.set_calls);
+    try std.testing.expect(backend.last_force);
+    try std.testing.expectEqualStrings("anthropic", backend.lastService());
+    try std.testing.expectEqualStrings("/usr/bin/true updated", backend.lastCommand());
+    try std.testing.expectEqualStrings("1h", backend.lastRefresh());
+    try std.testing.expectEqual(Layer.root, dialog.layer);
+    try std.testing.expect(!dialog.form.editing);
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(65536));
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "command: /usr/bin/true updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "refresh: 1h") != null);
+}
+
+test "CRT-MGT-001.I10 I11 edit mode can switch command secret to static and clears local declaration" {
+    // @test(CRT-MGT-001.I10#7d935282)
+    // @test(CRT-MGT-001.I11#d08576d5)
+    // @test(CRT-MGT-001.I2#abbee7bd)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: claude-demo
+        \\agent: claude
+        \\workspace: /tmp
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\secrets:
+        \\  anthropic:
+        \\    command: /usr/bin/true token
+        \\    refresh: 30m
+        \\
+        ,
+    });
+    var backend = DialogBackend.init(allocator);
+    backend.secrets_json =
+        \\{"secrets":[{"scope":"sandbox","type":"service","name":"anthropic","secret":"(stored)"}],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}
+    ;
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    try dialog.loadFromBackend(backend.asBackend());
+    try dialog.handleKey(.{ .char = 'e' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.command, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.{ .char = 's' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
+    try std.testing.expectEqual(AddField.secret, dialog.form.field);
+    try typeText(&dialog, backend.asBackend(), "rotated-token");
+    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(Layer.confirm_overwrite, dialog.layer);
+    try dialog.handleKey(.{ .char = 'y' }, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), backend.set_calls);
+    try std.testing.expect(backend.last_force);
+    try std.testing.expect(backend.had_secret_buffer);
+    try std.testing.expectEqualStrings("rotated-token", backend.lastSecret());
+    try std.testing.expectEqualStrings("", backend.lastCommand());
+    try std.testing.expect(dialog.form.secret.isWiped());
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(65536));
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "secrets:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "rotated-token") == null);
 }
 
 test "CRT-MGT-001.S4 delete dialog flow confirms and removes local entry" {

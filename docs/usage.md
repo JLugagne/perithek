@@ -217,6 +217,7 @@ Manage sandbox-scoped service secrets (`sbx secret ls --sandbox <sandbox>`). Raw
 | --- | --- |
 | `j` / `k` or `Up` / `Down` | Select secret |
 | `a` | Open the **Add Secret** form (`Tab`/`Shift+Tab` cycle fields, `Space`/`Left`/`Right` or `s`/`c` on the Mode field switch mode, `Enter` submits, `Esc` cancels & zeroes buffer) |
+| `e` / `Enter` | Edit the selected service secret (service fixed; mode and command/refresh or masked value prefilled; overwrite confirmation required) |
 | `d` | Delete selected service secret (requires confirmation; also cleans up local `./sbxenv.yaml`) |
 | `Esc` | Cancel sub-form or close dialog |
 

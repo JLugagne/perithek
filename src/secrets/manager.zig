@@ -63,6 +63,7 @@ pub const Manager = struct {
     local_path: []u8,
     templates_dir: ?[]u8 = null,
     entries: []sandbox.backend.SecretEntry = &.{},
+    local_commands: std.ArrayList(yaml_codec.CommandSecret) = .empty,
     last_error_text: ?[]u8 = null,
 
     const max_file_bytes: usize = 1024 * 1024;
@@ -97,6 +98,7 @@ pub const Manager = struct {
 
     pub fn deinit(self: *Manager) void {
         self.freeEntries();
+        self.freeLocalCommands();
         if (self.last_error_text) |text| self.allocator.free(text);
         self.allocator.free(self.sandbox_name);
         self.allocator.free(self.local_path);
@@ -108,6 +110,56 @@ pub const Manager = struct {
         const old = self.entries;
         self.entries = &.{};
         sandbox.backend.freeItems(sandbox.backend.SecretEntry, self.allocator, old);
+    }
+
+    fn freeLocalCommands(self: *Manager) void {
+        for (self.local_commands.items) |*item| item.deinit(self.allocator);
+        self.local_commands.deinit(self.allocator);
+        self.local_commands = .empty;
+    }
+
+    fn reloadLocalCommands(self: *Manager) Error!void {
+        self.freeLocalCommands();
+        var doc_opt = self.readLocalDoc() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer if (doc_opt) |*doc| doc.deinit(self.allocator);
+        if (doc_opt) |*doc| {
+            const loaded = doc.listCommandSecrets(self.allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            var moved: usize = 0;
+            defer {
+                for (loaded[moved..]) |*item| item.deinit(self.allocator);
+                if (loaded.len > 0) self.allocator.free(loaded);
+            }
+            try self.local_commands.ensureTotalCapacity(self.allocator, loaded.len);
+            for (loaded) |*item| {
+                self.local_commands.appendAssumeCapacity(item.*);
+                moved += 1;
+            }
+        }
+    }
+
+    fn localCommandIndex(self: *const Manager, service: []const u8) ?usize {
+        for (self.local_commands.items, 0..) |*item, idx| {
+            if (std.mem.eql(u8, item.service, service)) return idx;
+        }
+        return null;
+    }
+
+    fn removeLocalCommandCache(self: *Manager, service: []const u8) void {
+        var idx: usize = 0;
+        while (idx < self.local_commands.items.len) {
+            if (std.mem.eql(u8, self.local_commands.items[idx].service, service)) {
+                var removed = self.local_commands.orderedRemove(idx);
+                removed.deinit(self.allocator);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     fn clearError(self: *Manager) void {
@@ -137,6 +189,7 @@ pub const Manager = struct {
 
     pub fn refreshFromBackend(self: *Manager, backend: sandbox.backend.SbxBackend) Error!void {
         self.clearError();
+        try self.reloadLocalCommands();
         switch (backend.listSecrets(self.allocator, self.sandbox_name)) {
             .ok => |items| {
                 var matched: usize = 0;
@@ -218,6 +271,42 @@ pub const Manager = struct {
             if (source.len > 0) return .command_service;
         }
         return .static_service;
+    }
+
+    fn findLocalCommand(self: *const Manager, service: []const u8) ?*const yaml_codec.CommandSecret {
+        const idx = self.localCommandIndex(service) orelse return null;
+        return &self.local_commands.items[idx];
+    }
+
+    /// Classify a backend entry using both backend metadata and local command
+    /// declarations (`sbx secret ls --json` omits command source metadata).
+    pub fn entryClass(self: *const Manager, entry: *const sandbox.backend.SecretEntry) EntryClass {
+        const base = classify(entry);
+        if (base != .static_service) return base;
+        if (self.findLocalCommand(entry.name) != null) return .command_service;
+        return .static_service;
+    }
+
+    /// Resolve the command for a command secret from local sbxenv.yaml or backend metadata.
+    pub fn entryCommand(self: *const Manager, entry: *const sandbox.backend.SecretEntry) ?[]const u8 {
+        if (self.findLocalCommand(entry.name)) |item| return item.command;
+        if (entry.source) |source| {
+            if (source.len > 0) return source;
+        }
+        return null;
+    }
+
+    /// Resolve the refresh policy for a command secret from local sbxenv.yaml or backend metadata.
+    pub fn entryRefresh(self: *const Manager, entry: *const sandbox.backend.SecretEntry) ?[]const u8 {
+        if (self.findLocalCommand(entry.name)) |item| {
+            if (item.refresh) |refresh| {
+                if (refresh.len > 0) return refresh;
+            }
+        }
+        if (entry.refresh) |refresh| {
+            if (refresh.len > 0) return refresh;
+        }
+        return null;
     }
 
     pub fn resolveRefreshPolicy(input: []const u8) Error![]const u8 {
@@ -427,6 +516,7 @@ pub const Manager = struct {
         secret.wipe();
         var outcome = MutationOutcome{};
         try self.applyLocalSecretRemoval(service, &outcome);
+        if (!outcome.local_persistence_failed) self.removeLocalCommandCache(service);
         return outcome;
     }
 
@@ -445,6 +535,19 @@ pub const Manager = struct {
         const exists = self.hasService(service);
         if (exists and !confirmed_overwrite) return error.OverwriteConfirmationRequired;
         const force = exists and confirmed_overwrite;
+        // Prepare cache replacement before any side effect so OOM cannot occur
+        // after the backend/local mutation has already committed.
+        const service_copy = self.allocator.dupe(u8, service) catch return error.OutOfMemory;
+        errdefer self.allocator.free(service_copy);
+        const command_copy = self.allocator.dupe(u8, command) catch return error.OutOfMemory;
+        errdefer self.allocator.free(command_copy);
+        const refresh_copy: ?[]u8 = if (refresh.len > 0)
+            self.allocator.dupe(u8, refresh) catch return error.OutOfMemory
+        else
+            null;
+        errdefer if (refresh_copy) |r| self.allocator.free(r);
+        const existing_idx = self.localCommandIndex(service);
+        if (existing_idx == null) self.local_commands.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         switch (backend.setSecret(self.allocator, service, .{
             .sandbox = self.sandbox_name,
             .force = force,
@@ -461,6 +564,27 @@ pub const Manager = struct {
         }
         var outcome = MutationOutcome{};
         try self.applyLocalCommandSecret(service, command, refresh, &outcome);
+        if (outcome.local_persistence_failed) {
+            self.allocator.free(service_copy);
+            self.allocator.free(command_copy);
+            if (refresh_copy) |r| self.allocator.free(r);
+            return outcome;
+        }
+        if (existing_idx) |idx| {
+            var old = self.local_commands.items[idx];
+            self.local_commands.items[idx] = .{
+                .service = service_copy,
+                .command = command_copy,
+                .refresh = refresh_copy,
+            };
+            old.deinit(self.allocator);
+        } else {
+            self.local_commands.appendAssumeCapacity(.{
+                .service = service_copy,
+                .command = command_copy,
+                .refresh = refresh_copy,
+            });
+        }
         return outcome;
     }
 
@@ -482,6 +606,7 @@ pub const Manager = struct {
         }
         var outcome = MutationOutcome{};
         try self.applyLocalSecretRemoval(service, &outcome);
+        if (!outcome.local_persistence_failed) self.removeLocalCommandCache(service);
         return outcome;
     }
 
@@ -880,6 +1005,51 @@ test "CRT-MGT-001.S1 lists sandbox-scoped secrets from both real v0.54.1 and leg
     try empty_mgr.refreshFromBackend(extra_backend.asBackend());
     try std.testing.expectEqual(@as(usize, 0), empty_mgr.count());
     try std.testing.expect(empty_mgr.entryAt(0) == null);
+}
+
+test "CRT-MGT-001.I1 I7 local command declaration identifies real sbx entry without kind/source" {
+    // @test(CRT-MGT-001.I1#1148288b)
+    // @test(CRT-MGT-001.I7#27649364)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data =
+        \\schemaVersion: 1
+        \\name: claude-test-longproject
+        \\agent: claude
+        \\workspace: .
+        \\sandboxOptions:
+        \\  writableEnvFiles: false
+        \\secrets:
+        \\  anthropic:
+        \\    command: /usr/bin/true token
+        \\    refresh: 30m
+        \\
+        ,
+    });
+    const real_json = try readFixture(allocator, "testdata/sbx/json/real_v054_secret_ls.json");
+    defer allocator.free(real_json);
+    var backend = RecordingBackend.init(allocator);
+    backend.secrets_json = real_json;
+    var mgr = try Manager.init(allocator, std.testing.io, "claude-test-longproject", .{ .local_path = local_path });
+    defer mgr.deinit();
+    try mgr.refreshFromBackend(backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), mgr.count());
+    const entry = mgr.entryAt(0).?;
+    // Raw backend metadata looks static; local declaration supplies command mode.
+    try std.testing.expectEqual(EntryClass.static_service, Manager.classify(entry));
+    try std.testing.expectEqual(EntryClass.command_service, mgr.entryClass(entry));
+    try std.testing.expectEqualStrings("/usr/bin/true token", mgr.entryCommand(entry).?);
+    try std.testing.expectEqualStrings("30m", mgr.entryRefresh(entry).?);
+    var secret = security.secret_buf.DefaultSecretBuffer.init();
+    try secret.set("new-static-value");
+    _ = try mgr.setStaticSecret(backend.asBackend(), "anthropic", &secret, true);
+    try std.testing.expectEqual(EntryClass.static_service, mgr.entryClass(entry));
+    try std.testing.expect(mgr.entryCommand(entry) == null);
 }
 
 test "CRT-MGT-001.S2 static secret goes over stdin, wipes buffer, and leaves sbxenv.yaml unchanged" {
