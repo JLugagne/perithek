@@ -17,8 +17,8 @@
         // Pinned in S-04/SL-01 via `scripts/zig-run.sh fetch --save ...` (TDR-0003):
         //   - YAML parser/serializer for ./sbxenv.yaml round-trips
         .libyaml = .{
-            .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz",
-            .hash = "N-V-__8AAFisCAAMQCHLFuzfjTcHCY_2lOFAyfksvXa7HzDL",
+            .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.7.tar.gz",
+            .hash = "N-V-__8AAHO8CgBW61ftz84glMw2GE18BZFmg1zAc3sq8K25",
         },
     },
     .paths = .{
