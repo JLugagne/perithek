@@ -5,53 +5,95 @@
 <h1 align="center">perithek</h1>
 
 <p align="center">
-  <strong>A native Zig host terminal wrapper for Docker Sandboxes (<code>sbx</code>)</strong><br />
-  Live network approvals, policy control, secrets, workspace mounts, and an instant VM shell — right inside your existing terminal.
+  <strong>Same commands, now in a microVM.</strong><br />
+  Type <code>claude</code> or <code>opencode</code> as usual, locally or over SSH. Perithek runs them inside an isolated <a href="https://docs.docker.com/ai/sandboxes/">Docker Sandbox (<code>sbx</code>)</a> and lets you approve blocked hosts, add secrets, mount folders, and open a VM shell right over your session — without leaving your terminal.
 </p>
 
 <p align="center">
+  <a href="https://github.com/JLugagne/perithek/actions/workflows/ci.yml"><img src="https://github.com/JLugagne/perithek/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/JLugagne/perithek/releases"><img src="https://img.shields.io/github/v/release/JLugagne/perithek?sort=semver" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey.svg" alt="Platforms: Linux & macOS" />
-  <img src="https://img.shields.io/badge/zig-0.17.1-f7a41d.svg" alt="Zig 0.17.1" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/screen1.png" alt="Perithek running an unobstructed agent session with a single-row status bar" width="820" />
 </p>
 
 ---
 
 ## Why Perithek?
 
-Running AI coding agents inside [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) keeps your host safe, but managing blocked network requests, approvals, secrets, workspace mounts, and debugging shells usually means juggling extra terminal windows, `tmux` panes, or repetitive CLI commands.
+[Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) runs your coding agent inside an isolated microVM where it can install packages, run tools, and build containers safely without touching your host.
 
-**Perithek** wraps `sbx env run` natively inside your current terminal's alternate screen — with **zero guest installation**, **zero `tmux` dependency**, and **zero focus stealing**.
+The friction is everything around it:
 
-```text
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                        │
-│                        Active Agent PTY (claude, opencode, …)                          │
-│                     Full keyboard, mouse & paste transparency                          │
-│                                                                                        │
-│  ┌─────────────────────── Host Action Menu (Alt+H) ─────────────────────────────────┐  │
-│  │  [a] Approvals & Notifs (2)   [n] Network (5)   [s] Secrets (1)   [f] Folders (2)│  │
-│  └──────────────────────────────────────────────────────────────────────────────────┘  │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│ [ AGENT ] claude-myrepo │ claude │ tpl:zig.yaml   ▲ 2 apr │ ✕ 5 unread │ Alt+H · Alt+G │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
+- Your agent stalls on a blocked domain → you switch windows, run `sbx policy approval ls`, copy the ID, and allow it by hand.
+- You need a shell inside the VM → you open another pane and run `sbx env exec -it`.
+- You need to add a secret, mount another folder, or tweak `sbxenv.yaml` → you leave your session, edit YAML manually, run `sbx env rm`, and start over.
 
-## Features
+**Perithek puts `sbx` behind the commands you already type** — locally or over SSH, with **zero guest setup**, **zero `tmux`**, and **zero focus stealing**. Your agent stays full screen, and every sandbox action happens right on top of your session.
 
-- **Zero-install native wrapper** — Runs entirely on the host using `libghostty-vt` (VT emulation) and `libvaxis` (TUI). Nothing is installed inside the sandbox image.
-- **Full keyboard transparency** — In `AGENT` or `VM` mode, all keystrokes, mouse events, and bracketed pastes pass straight through except your two configured shortcuts (`Alt+H` and `Alt+G`) and local VT scrollback (`Shift+PageUp` / `Shift+PageDown`).
-- **Instant VM console (`Alt+G`)** — Lazily opens an interactive shell inside the sandbox (`sbx env exec -it`) and toggles back to your agent without losing context.
-- **Unobtrusive status bar & `OSC 2` alerts** — Shows focus mode, sandbox name, agent, template, pending approvals, unread blocked requests, and `OFFLINE` status when `sandboxd` is unreachable. Updates your terminal window title (`[!<N>] perithek · <agent> (<sandbox>)`) and optionally rings `BEL` on new approval requests — without ever stealing focus.
-- **Interactive host action menu (`Alt+H`)** — Four on-demand modal dialogs:
-  - **`[a]` Approvals & Notifications** — Approve or dismiss pending `sbx` network approval requests and inspect a deduplicated feed of blocked hosts.
-  - **`[n]` Network Policy** — Filter connections (`All` / `Blocked` / `Allowed`), allow or deny hosts in sandbox scope, remove sandbox rules, and spot outer (`global`/`org`/`kit`) deny shadowing.
-  - **`[s]` Secrets** — Add or remove sandbox-scoped static secrets (passed exclusively over `stdin` and zeroed in memory with `std.crypto.secureZero`) or host command secrets persisted to `./sbxenv.yaml`.
-  - **`[f]` Folders & Hot Recreation** — Add, remove, or toggle `:ro` / `RW` mounts in `./sbxenv.yaml` and safely recreate the sandbox in place without leaving Perithek.
-- **Reusable templates** — First launch in a directory without `./sbxenv.yaml` opens a template picker supporting both **inherit/override** (`# perithek-template:`) and **standalone copy** modes.
-- **Shell integration** — Built-in init scripts and tab completions for `bash`, `zsh`, and `fish`, with optional wrappers so running `claude` or `opencode` launches inside Perithek automatically.
-- **Hardened by design** — Direct `argv` execution (no `/bin/sh -c`), `writableEnvFiles: false` enforced on written `sbxenv.yaml`, strict input/path validation, and `ReleaseSafe` production builds.
+| Raw `sbx` workflow | With `perithek` |
+| --- | --- |
+| Notice agent stalled → switch terminal → `sbx policy approval ls` → copy ID → `allow` | Non-blocking toast + status bar + `[!N]` window title → click or `Alt+M` `a` → `y` |
+| Open another terminal/pane for `sbx env exec -it` | `Alt+H` for a docked split VM shell (`Alt+Arrows` to focus) or `Alt+I` for a floating VM console |
+| Manually pass secrets through CLI commands | `Alt+M` `s` → add static secrets over `stdin` (never shell history) or host command secrets |
+| Hand-edit `sbxenv.yaml` → `sbx env rm` → `sbx env run` | `Alt+M` `e` (or `perithek edit`) → WYSIWYG editor with live YAML preview → in-place hot recreation |
+| Guess which domains were blocked or why a rule is shadowed | `Alt+M` `n` → live connection log, one-key allow/deny, and outer-policy shadow detection |
+
+---
+
+## See It in Action
+
+### 1. Stay in your agent — zero clutter, full transparency
+
+No sidebar, no extra panes until you ask for them. Your agent gets the full terminal (`W × (H - 1)`) with full keyboard, mouse, and paste transparency. One bottom row tracks your focus mode, sandbox, live VM `CPU` / `MEM`, and approval/unread counts.
+
+### 2. Every sandbox control behind `Alt+M`
+
+Press `Alt+M` to open a `which-key`-style menu directly above the status bar with live badges and single-key shortcuts. Press `Esc` or `Alt+M` to return straight to your cursor.
+
+<p align="center">
+  <img src="docs/assets/screen2.png" alt="Perithek Host Action Menu triggered with Alt+M" width="820" />
+</p>
+
+- **`[a]` Approvals & Notifs** — Approve or dismiss pending network requests and inspect blocked hosts.
+- **`[n]` Network Policy** — Filter connections, allow/deny hosts in sandbox scope, remove rules, and spot outer (`global`/`org`/`kit`) deny shadowing.
+- **`[s]` Secrets** — Manage sandbox-scoped static secrets (`stdin`-only, wiped in memory) and host command secrets in `./sbxenv.yaml`.
+- **`[f]` Folders** — Add, remove, or toggle `:ro`/`RW` mounts with guided in-place hot recreation.
+- **`[e]` Edit `sbxenv.yaml`** — Full-viewport side-by-side WYSIWYG editor (4-section form on the left, live YAML preview on the right) for `./sbxenv.yaml` and `./.perithek.yaml`.
+- **`[k]` Skills Store** — Browse, install from Git, import, update, and remove shared `sbx` skills.
+- **`[t]` Theme** — Live-preview 10 dark/light themes or follow your terminal automatically (`auto`).
+- **`[c]` Settings** — Rebind all 7 shortcuts and change docked split position/size live, saved atomically to `config.json`.
+
+### 3. Open a VM shell and catch blocked hosts without breaking flow
+
+Need to inspect the container or run tests inside the microVM alongside your agent? Press `Alt+H` for a docked split VM shell (switch panes with `Alt+Up/Down/Left/Right`) or `Alt+I` for a floating VM window.
+
+When the sandbox hits a blocked host — like `gitlab.com:443` below — Perithek shows non-blocking toast cards, lights up the status bar (`▲ 1 apr | ✕ 1 unread`), and updates your window title (`[!2]`) **without stealing your keyboard focus**.
+
+<p align="center">
+  <img src="docs/assets/screen3.png" alt="Docked split VM console alongside opencode with non-blocking blocked and approval toast cards" width="820" />
+</p>
+
+### 4. Approve in one click or keystroke
+
+Click the toast card or status bar counter (or press `Alt+M` then `a`) to open **Approvals & Notifications** over your session. Multi-select with `Space` / `Shift+A`, approve with `y`/`Enter` or dismiss with `x`, then press `Esc` to keep working.
+
+<p align="center">
+  <img src="docs/assets/screen4.png" alt="Approvals and Notifications modal dialog showing pending approval and blocked host feed" width="820" />
+</p>
+
+### 5. Secrets and sandbox config in place
+
+Add sandbox-scoped static secrets via `Alt+M` → `s` without touching shell history — values go straight to `sbx secret set` over `stdin` and are zeroed in memory immediately after. For mounts, resources, ports, MCP servers, or declarative allow/deny policies, open the WYSIWYG editor (`Alt+M` → `e` or `perithek edit`): policy-only edits apply live with zero restart, and creation-field edits run confirmed hot recreation in place.
+
+<p align="center">
+  <img src="docs/assets/screen5.png" alt="Secrets modal dialog managing sandbox-scoped secrets inside the live session" width="820" />
+</p>
+
+---
 
 ## Quick Start
 
@@ -61,9 +103,11 @@ Running AI coding agents inside [Docker Sandboxes (`sbx`)](https://docs.docker.c
 curl -fsSL https://raw.githubusercontent.com/JLugagne/perithek/main/install.sh | sh
 ```
 
-Supports Linux (`x86_64`, `aarch64`) and macOS (`x86_64`, `aarch64`), with automatic SHA-256 checksum verification. Make sure [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) is installed and in your `PATH`.
+Supports Linux (`x86_64`, `aarch64`) and macOS (`x86_64`, `aarch64`) with SHA-256 verification. Make sure [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) is installed and in your `PATH`.
 
-### 2. Optional: Enable shell wrappers & completions
+Update later anytime with `perithek upgrade`.
+
+### 2. Wire your shell (so `claude` and `opencode` just work)
 
 ```sh
 # bash (~/.bashrc)
@@ -76,31 +120,47 @@ eval "$(perithek init zsh)"
 perithek init fish | source
 ```
 
-Prefer completions without overriding `claude`/`opencode`? Pass `--no-wrappers`.
+Prefer tab completions without wrapping `claude`/`opencode`? Pass `--no-wrappers`.
 
-### 3. Launch an agent
+### 3. Type your usual command
 
 ```sh
 cd /path/to/your-project
-perithek run --agent claude
+
+# Runs inside a microVM (opens template picker if ./sbxenv.yaml does not exist yet)
+claude
+# or: opencode
+# or explicitly: perithek run -a claude
+
+# Mount extra folders and forward agent flags
+perithek run -a opencode . ../shared-docs:ro -- --model sonnet
+
+# Configure a project before launching (WYSIWYG editor for ./sbxenv.yaml + ./.perithek.yaml)
+perithek edit
 ```
 
-Or pass extra folder mounts and agent flags:
+### Default Shortcuts
 
-```sh
-perithek run --agent opencode . ../shared-docs:ro -- --model sonnet
-```
-
-Once inside your session:
+Every shortcut and split option can be customized live in `Alt+M` → `c` (**Settings**) or in `~/.config/perithek/config.json`.
 
 | Shortcut | Action |
 | --- | --- |
-| `Alt+H` | Open/close the **Host Action Menu** (`[a]` Approvals, `[n]` Network, `[s]` Secrets, `[f]` Folders) |
-| `Alt+G` | Toggle between the **Agent PTY** and the lazy **VM Console** |
+| `Alt+M` | Toggle the **Host Action Menu** (`a` Approvals, `n` Network, `s` Secrets, `f` Folders, `e` Editor, `k` Skills, `t` Theme, `c` Settings) |
+| `Alt+I` | Toggle the centered **Floating VM Console** |
+| `Alt+H` | Toggle the **Docked Split VM Console** (`bottom`, `top`, `left`, or `right`) |
+| `Alt+Up` / `Down` / `Left` / `Right` | Switch focus between the **Agent** and **Split VM** panes |
 | `Shift+PageUp` / `Shift+PageDown` | Scroll local terminal history |
-| `Esc` | Close the current menu or modal dialog |
+| `Esc` | Close the current menu, modal, or nested sub-form |
 
-> **macOS note:** Make sure your terminal emulator sends `Option` as `Meta`/`Esc+`, or rebind `host_shortcut` / `guest_shortcut` (e.g. to `Ctrl+Space` / `Ctrl+G`) in `~/.config/perithek/config.json`.
+> **macOS note:** Set your terminal emulator to send `Option` as `Meta`/`Esc+`, or rebind shortcuts in `Alt+M` → `c` (**Settings**).
+
+---
+
+## Security & Design
+
+- **Zero guest footprint** — Single host-side binary; nothing is installed inside the microVM.
+- **Clean project files** — Keeps `./sbxenv.yaml` strictly valid for `sbx env plan` / `sbx env run` and stores Perithek metadata (template inheritance, declarative `policies.allow`/`policies.deny`) in `./.perithek.yaml`.
+- **Hardened host execution** — Direct `argv` invocation (no `/bin/sh -c`), `sandboxOptions.writableEnvFiles: false` locked on every write, strict host/path validation, explicit host-user origin checks on every modal action, and zeroed memory buffers for secrets.
 
 ## Documentation
 
@@ -108,14 +168,14 @@ Once inside your session:
 | --- | --- |
 | **[Installation Guide](docs/installation.md)** | Prerequisites, installer options, manual release install, building from source, shell integration, and upgrading. |
 | **[Usage & Configuration Guide](docs/usage.md)** | Full CLI reference, `sbxenv.yaml` templates, every modal dialog & keybinding, `config.json` options, and troubleshooting. |
-| **[UI Specifications](docs/ui-specs/README.md)** | Layout geometry, truecolor palette tokens, status bar rules, and interaction state machines. |
+| **[UI Specifications](docs/ui-specs/README.md)** | Layout geometry, WYSIWYG editor design, theme tokens, status bar rules, and interaction state machines. |
 | **[Architecture & Contributing](docs/project/INDEX.md)** | Domain modules, build/test commands (`make test`, `make lint`), and tooling notes. |
 
 ## Requirements
 
 - **OS / Arch:** Linux (`x86_64`, `aarch64`) or macOS (`x86_64`, `aarch64`)
 - **Runtime:** Docker Sandboxes (`sbx`, tested with `v0.54.1`) in `PATH`
-- **Terminal:** POSIX terminal emulator with 24-bit truecolor support (Ghostty, Alacritty, Kitty, WezTerm, iTerm2, etc.)
+- **Terminal:** POSIX terminal with 24-bit truecolor support (works locally and over SSH)
 
 ## License
 
