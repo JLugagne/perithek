@@ -3068,6 +3068,19 @@ test "integration E2E TUI-NAV-001.I8 Shift+Tab reverse-cycles every modal tab, m
     defer overlay.deinit();
     router.overlay = overlay.sink();
 
+    // Approvals & Notifs: Shift+Tab toggles focus between Approvals and Feed.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "a");
+    try expectEqual(tui.focus.DialogKind.approvals, router.focus.dialog.?.kind);
+    try expect(network_dialogs.notifs != null);
+    try expectEqual(network.notifs_dialog.Section.approvals, network_dialogs.notifs.?.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(network.notifs_dialog.Section.feed, network_dialogs.notifs.?.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(network.notifs_dialog.Section.approvals, network_dialogs.notifs.?.section);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
     // Network: Shift+Tab reverse-cycles Connections -> Approvals -> Active Rules -> Connections and manual mode.
     try feedBytes(&router, "\x1bm");
     try feedBytes(&router, "n");
@@ -3194,6 +3207,17 @@ test "integration E2E TUI-NAV-001.I8 Shift+Tab reverse-cycles every modal tab, m
         defer allocator.free(text);
         try expect(std.mem.indexOf(u8, text, "\u{2190}/\u{2192} or h/l sub-tab") != null);
     }
+    // Nested Skills overlay inside Editor also forwards Shift+Tab to reverse-cycle Add-from-Git fields.
+    try feedBytes(&router, "2");
+    try feedBytes(&router, "k");
+    try expectEqual(folders.editor_dialog.Layer.skills_overlay, session_editor.dialog.?.layer);
+    try feedBytes(&router, "a");
+    try expectEqual(skills.dialog.Layer.add_form, session_editor.dialog.?.skills_dialog.?.layer);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(skills.dialog.AddField.overwrite, session_editor.dialog.?.skills_dialog.?.form.field);
+    try feedBytes(&router, "\x1b");
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.editor_dialog.Layer.editor, session_editor.dialog.?.layer);
     try feedBytes(&router, "\x1b");
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 

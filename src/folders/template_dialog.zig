@@ -51,6 +51,17 @@ fn mapVaxisKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.escape) return .escape;
     if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
     if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
+    if (vkey.text) |text| {
+        if (text.len == 1 and text[0] >= 0x20 and text[0] < 0x7f) return .{ .char = text[0] };
+    }
+    if (vkey.mods.shift) {
+        if (vkey.shifted_codepoint) |shifted| {
+            if (shifted >= 0x20 and shifted < 0x7f) return .{ .char = @intCast(shifted) };
+        }
+        if (vkey.codepoint >= 'a' and vkey.codepoint <= 'z') {
+            return .{ .char = std.ascii.toUpper(@intCast(vkey.codepoint)) };
+        }
+    }
     if (vkey.codepoint >= 0x20 and vkey.codepoint < 0x7f) return .{ .char = @intCast(vkey.codepoint) };
     return null;
 }
@@ -329,6 +340,13 @@ pub const Dialog = struct {
     /// Processes one host-authorized key after checking origin.
     pub fn handleKeyAuthorized(self: *Dialog, io: std.Io, key: Key, origin: security.authz.Origin) (Error || error{ExplicitHostUserActionRequired})!Outcome {
         if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
+        return self.handleKey(io, key);
+    }
+
+    /// Processes one host-authorized `vaxis.Key` event (including `Tab` + `Shift`).
+    pub fn handleVaxisKey(self: *Dialog, io: std.Io, vkey: vaxis.Key, origin: security.authz.Origin) (Error || error{ExplicitHostUserActionRequired})!Outcome {
+        if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
+        const key = mapVaxisKey(vkey) orelse return self.outcome;
         return self.handleKey(io, key);
     }
 
@@ -2026,12 +2044,16 @@ test "FLD-TPL-001.I3 TUI-NAV-001.I8 template dialog parses CSI Z, maps vaxis Shi
         defer allocator.free(text);
         try std.testing.expect(std.mem.indexOf(u8, text, "[Copy]") != null);
     }
-    _ = try dialog.handleKeyAuthorized(std.testing.io, .shift_tab, .host_user_key);
+    _ = try dialog.handleVaxisKey(std.testing.io, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .host_user_key);
     try std.testing.expectEqual(templates.Mode.override, dialog.mode);
 
     try std.testing.expectError(
         error.ExplicitHostUserActionRequired,
         dialog.handleKeyAuthorized(std.testing.io, .shift_tab, .daemon_event),
+    );
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleVaxisKey(std.testing.io, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .daemon_event),
     );
     try std.testing.expectEqual(templates.Mode.override, dialog.mode);
 }
