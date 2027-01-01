@@ -1185,6 +1185,30 @@ test "TRM-PTY-001.I3 PTY master and wake fds are CLOEXEC/NONBLOCK and do not lea
 
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
+    const Helper = struct {
+        fn readProcFdTarget(fd: c_int, buf: *[256]u8) ![]const u8 {
+            var path_buf: [64]u8 = @splat(0);
+            const path = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/self/fd/{d}", .{fd});
+            path_buf[path.len] = 0;
+            const path_z: [:0]const u8 = path_buf[0..path.len :0];
+            const rc = std.c.readlink(path_z.ptr, buf, buf.len);
+            if (rc <= 0) return error.TestUnexpectedResult;
+            return buf[0..@intCast(rc)];
+        }
+    };
+
+    var wake0_buf: [256]u8 = undefined;
+    const wake0_target = try Helper.readProcFdTarget(real1.wake_pipe[0], &wake0_buf);
+    try std.testing.expect(std.mem.startsWith(u8, wake0_target, "pipe:["));
+
+    var wake1_buf: [256]u8 = undefined;
+    const wake1_target = try Helper.readProcFdTarget(real1.wake_pipe[1], &wake1_buf);
+    try std.testing.expectEqualStrings(wake0_target, wake1_target);
+
+    var master_buf: [256]u8 = undefined;
+    const master_target = try Helper.readProcFdTarget(master_fd, &master_buf);
+    try std.testing.expect(std.mem.indexOf(u8, master_target, "ptmx") != null);
+
     var handle2 = try PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/ls", "-l", "/proc/self/fd" } });
     defer handle2.deinit();
     const info = try waitForExit(handle2, 3000);
@@ -1194,7 +1218,9 @@ test "TRM-PTY-001.I3 PTY master and wake fds are CLOEXEC/NONBLOCK and do not lea
     const output = output_buf[0..n];
     try std.testing.expect(std.mem.indexOf(u8, output, " -> ") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "ptmx") == null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "pipe:[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, master_target) == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, wake0_target) == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, wake1_target) == null);
 }
 
 test "TRM-PTY-001.I3 pollExit does not deadlock when a grandchild keeps slave open" {
