@@ -1,9 +1,10 @@
 id: TDR-0005
 kind: tdr
 title: WYSIWYG sbxenv editor, .perithek.yaml sidecar config, themes, and sbx skills store
-status: proposed
+status: accepted
 date: "2026-12-31"
-rev: 1
+rev: 2
+validated_hash: 176521d9
 context: |
   Project configuration in local sbxenv.yaml covers identity, workspaces, resource limits, skills mode, governance profile, environment variables, ports, kits, command secrets, and MCP servers.
   Docker sbx v0.54.1 strictly rejects unknown YAML keys in sbxenv.yaml, and storing perithek-specific metadata (such as declarative network policies and template links) in YAML comment headers bloats sbxenv.yaml.
@@ -12,7 +13,7 @@ decision: |
   Store all perithek-specific project settings in a dedicated sidecar file ./.perithek.yaml next to ./sbxenv.yaml (schemaVersion "1", optional template filename, and declarative policies.allow / policies.deny host lists), written atomically on the host.
   Keep ./sbxenv.yaml clean and strictly valid for sbx env plan and sbx env run while retaining read-only backward compatibility for legacy "# perithek-template:" headers in existing sbxenv.yaml files.
   Provide a native libvaxis side-by-side WYSIWYG editor for ./sbxenv.yaml and ./.perithek.yaml accessible from perithek edit [path], from the startup template dialog, and from the Alt+H host action menu ([e]).
-  Display the live generated YAML file preview on the left pane (showing sbxenv.yaml and ./.perithek.yaml with filename headers, line numbers, and dirty indicator) and the structured section editor on the right pane.
+  Display the structured section editor on the left pane and the live generated YAML file preview on the right pane (showing sbxenv.yaml and ./.perithek.yaml with filename headers, line numbers, and dirty indicator), using the full viewport above the status bar in live sessions so the display matches perithek edit.
   Apply declared .perithek.yaml policies via explicit sbx policy allow/deny network --no-input --sandbox <name> <host> calls on sandbox creation or host-user confirmation.
   Add a dedicated skills domain module (src/skills/, below folders in the compile-time DAG) to manage the shared sbx skills store (ls, add, import, update, rm) through SbxBackend and expose the [k] Skills modal dialog both from Alt+H and from the WYSIWYG editor.
   Replace hardcoded dark-only RGB constants with a full Theme palette system supporting automatic terminal/system light/dark detection (libvaxis Mode 2031 color_scheme events, OSC 11 background query, and COLORFGBG fallback), 10 curated dark and light themes, distinct surface elevation and high-contrast panel borders, and an interactive [t] Theme modal persisted atomically in config.json.

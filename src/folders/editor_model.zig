@@ -149,7 +149,7 @@ pub const Options = struct {
 /// Pure WYSIWYG editor draft model for `sbxenv.yaml` + `.perithek.yaml`.
 /// Owns a lossless YAML AST, validates every mutation before committing, and
 /// renders a live preview without writing to disk until an explicit save.
-/// @implements(FLD-EDT-001#4a95fb7d)
+/// @implements(FLD-EDT-001#63498bbe)
 /// @implements(FLD-EDT-001.I1#97f8f911)
 /// @implements(FLD-EDT-001.I4#720e816e)
 /// @implements(FLD-EDT-001.I5#66dcc409)
@@ -2438,7 +2438,7 @@ test "FLD-EDT-001.I4 command secrets and writable mounts enforce executable cont
 }
 
 test "FLD-EDT-001.S1 FLD-EDT-001.S2 FLD-EDT-001.S4 live preview and atomic save preserve unrelated sections" {
-    // @test(FLD-EDT-001.S1#31aa6a20)
+    // @test(FLD-EDT-001.S1#bc3c541a)
     // @test(FLD-EDT-001.S2#7d9fe26c)
     // @test(FLD-EDT-001.S4#715b28c2)
     const allocator = std.testing.allocator;

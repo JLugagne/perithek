@@ -12,7 +12,7 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
    - If target file is absent: opens **Template Initialization View** first (`Override`/`Copy` from templates dir, `~/.sbxenv.yaml`, or `Minimal blank`), then enters **Editor View** pre-populated from the chosen source.
    - Supports `Ctrl+S` (atomic save) and `Ctrl+R` (save & launch `perithek run`).
 2. **Startup via `perithek run` (no `./sbxenv.yaml`)**: the startup template picker (`FLD-TPL-001`) offers `Enter` (quick write & launch) or `e` (open the highlighted template in the full **WYSIWYG Editor** before launching).
-3. **In-session modal (`Alt+H -> [e]`)**: centered rounded modal (up to `94% W x 90% H`, min `72 x 20`) over the paused viewport.
+3. **In-session modal (`Alt+H -> [e]`)**: full viewport (`W x (H - 1)` above the 1-row bottom status bar), matching standalone `perithek edit` display (`56/44` side-by-side split on `W >= 80`, narrow `[Ctrl+P: YAML Preview]` toggle on `W < 80`).
    - Loads `./sbxenv.yaml` and `./.perithek.yaml` (plus any linked template parent read-only for inheritance badges, with legacy `# perithek-template:` read compatibility).
    - On `Ctrl+S`:
      - If any sandbox-creation field changed (`name`, `agent`, template link, `workspace`, `additionalWorkspaces`, `sandboxOptions`, `env`, `ports`, `kits`, `secrets`, `mcp`): opens the destructive **Recreation Confirmation Modal** (`FLD-REC-001`) and executes 6-step hot recreation + declarative policy sync.
@@ -20,38 +20,38 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
 
 ### Split Geometry (`W >= 80`)
 
-**Left pane (44% width)** = Live Generated YAML File Preview (styled as an opened file buffer: shows `sbxenv.yaml` clean and minimal, plus a `[f]` / tab toggle or stacked section for `.perithek.yaml` whenever `.perithek.yaml` has template/policies).
-**Right pane (56% width)** = Structured WYSIWYG Section Editor.
+**Left pane (56% width)** = Structured WYSIWYG Section Editor.
+**Right pane (44% width)** = Live Generated YAML File Preview (styled as an opened file buffer: shows `sbxenv.yaml` clean and minimal, plus a stacked section for `.perithek.yaml` whenever `.perithek.yaml` has template/policies).
 
 ```text
-╭─ [sbxenv.yaml ●]  .perithek.yaml ● ──╮╭─ [1] Identity  [2] Options  [3] Network  [4] Runtime ─╮
-│  1 │ schemaVersion: "1"              ││                                                       │
-│  2 │ name: "api-dev"                 ││  Name        [ api-dev_____________________________ ] │
-│  3 │ agent: "claude"                 ││  Agent       [ claude______________________________ ] │
-│  4 │ workspace:                      ││  Template    go.yaml  (Override / Inherit) [t] swap   │
-│  5 │   path: "."                     ││                                                       │
-│  6 │   clone: false                  ││  Primary Workspace                                    │
-│  7 │ additionalWorkspaces:           ││  Path        [ .___________________________________ ] │
-│  8 │   - path: "/work/docs"          ││  Clone repo  [ ] Isolated in-container git clone      │
-│  9 │     readOnly: true              ││                                                       │
-│ 10 │ sandboxOptions:                 ││  Additional Workspaces (1 local · 1 inherited)        │
-│ 11 │   cpus: 4                       ││  ▸ /work/docs               [RO]     (local)          │
-│ 12 │   memory: "8g"                  ││    /opt/shared              [RO]     (tpl: go.yaml)   │
-│ 13 │   skills: "readonly"            ││    [a] Add  [e] Edit  [r] RO/RW  [d] Remove           │
-│ 14 │   writableEnvFiles: false       ││                                                       │
-│ ── │ ── .perithek.yaml ────────────  ││  ✓ Valid sbxenv.yaml · writableEnvFiles locked false  │
-│  1 │ schemaVersion: "1"              ││                                                       │
-│  2 │ template: "go.yaml"             ││                                                       │
-│  3 │ policies:                       ││                                                       │
-│  4 │   allow: ["api.github.com"]     ││                                                       │
-╰─ YAML Preview (live · PgUp/PgDn) ────╯╰─ Tab section · ↑/↓ field · Ctrl+S save · Esc close ───╯
+╭─ [1] Identity  [2] Options  [3] Network  [4] Runtime ─╮╭─ [sbxenv.yaml ●]  .perithek.yaml ● ──╮
+│                                                       ││  1 │ schemaVersion: "1"              │
+│  Name        [ api-dev_____________________________ ] ││  2 │ name: "api-dev"                 │
+│  Agent       [ claude______________________________ ] ││  3 │ agent: "claude"                 │
+│  Template    go.yaml  (Override / Inherit) [t] swap   ││  4 │ workspace:                      │
+│                                                       ││  5 │   path: "."                     │
+│  Primary Workspace                                    ││  6 │   clone: false                  │
+│  Path        [ .___________________________________ ] ││  7 │ additionalWorkspaces:           │
+│  Clone repo  [ ] Isolated in-container git clone      ││  8 │   - path: "/work/docs"          │
+│                                                       ││  9 │     readOnly: true              │
+│  Additional Workspaces (1 local · 1 inherited)        ││ 10 │ sandboxOptions:                 │
+│  ▸ /work/docs               [RO]     (local)          ││ 11 │   cpus: 4                       │
+│    /opt/shared              [RO]     (tpl: go.yaml)   ││ 12 │   memory: "8g"                  │
+│    [a] Add  [e] Edit  [r] RO/RW  [d] Remove           ││ 13 │   skills: "readonly"            │
+│                                                       ││ 14 │   writableEnvFiles: false       │
+│  ✓ Valid sbxenv.yaml · writableEnvFiles locked false  ││ ── │ ── .perithek.yaml ────────────  │
+│                                                       ││  1 │ schemaVersion: "1"              │
+│                                                       ││  2 │ template: "go.yaml"             │
+│                                                       ││  3 │ policies:                       │
+│                                                       ││  4 │   allow: ["api.github.com"]     │
+╰─ Tab section · ↑/↓ field · Ctrl+S save · Esc close ───╯╰─ YAML Preview (live · PgUp/PgDn) ────╯
 ```
 
 ### Narrow Terminals (`W < 80`)
 - Displays the active pane full-width (`Form` by default) with a header badge `[Ctrl+P: YAML Preview]`.
 - `Ctrl+P` toggles between the WYSIWYG Form and the Live YAML File Preview.
 
-### Left Pane — Live YAML File Preview Styling
+### Right Pane — Live YAML File Preview Styling
 - **Header**: `<basename>` + amber `●` (`#fbbf24`) when dirty + muted template badge (`[tpl: <name>]` or `[standalone]`).
 - **Line gutter**: dim line numbers (`#64748b`) + subtle vertical separator `│`.
 - **Syntax tinting** (reusing active `Theme` tokens):
@@ -63,7 +63,7 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
 - **Updates synchronously** from the in-memory `EditorDocument` serializer after every validated field edit (zero disk writes until `Ctrl+S`).
 - **Scroll**: `PgUp`/`PgDn` (or `Ctrl+U`/`Ctrl+D`) scrolls the YAML preview independently without leaving the focused form field.
 
-### Right Pane — Four WYSIWYG Sections
+### Left Pane — Four WYSIWYG Sections
 
 #### Section `[1] Identity` (Identity & Workspaces)
 - **Name**: text input validated by `SBX-NAM-001` (shows derived default `<agent>-<workdir>` as placeholder if cleared).

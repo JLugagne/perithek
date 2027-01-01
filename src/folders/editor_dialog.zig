@@ -171,8 +171,8 @@ pub const Options = struct {
 
 /// WYSIWYG editor controller with template initialization, structured forms,
 /// validation guard, and live-session recreation/policy-sync routing.
-/// @implements(FLD-EDT-001#4a95fb7d)
-/// @implements(FLD-EDT-001.I2#09d46922)
+/// @implements(FLD-EDT-001#63498bbe)
+/// @implements(FLD-EDT-001.I2#8fe2699d)
 /// @implements(FLD-EDT-001.I3#899e9392)
 /// @implements(FLD-EDT-001.I7#d471c32a)
 /// @implements(FLD-EDT-001.I8#a099d713)
@@ -1828,27 +1828,27 @@ pub const EditorDialogRenderer = struct {
             return;
         }
 
-        const left_w: u16 = @max(@as(u16, 24), @as(u16, @intCast((@as(u32, win.width) * 44) / 100)));
+        const right_w: u16 = @max(@as(u16, 24), @as(u16, @intCast((@as(u32, win.width) * 44) / 100)));
+        const left_w: u16 = win.width - right_w;
         const right_x = left_w;
-        const right_w = win.width - left_w;
         drawPanelBorder(win, 0, 0, left_w, win.height, theme.border_dialog, bg, "", theme.border_dialog);
         drawPanelBorder(win, right_x, 0, right_w, win.height, theme.border_dialog, bg, "", theme.border_dialog);
-        try drawPreviewPane(win, arena, &dialog.model, 0, 0, left_w, win.height, theme, bg, false);
-        try drawSectionTabs(win, arena, &dialog.model, right_x + 2, 1, right_w - 4, theme, bg);
+        try drawSectionTabs(win, arena, &dialog.model, 2, 1, left_w - 4, theme, bg);
+        try drawPreviewPane(win, arena, &dialog.model, right_x, 0, right_w, win.height, theme, bg, false);
 
         const body_top: u16 = 2;
         const footer_row: u16 = win.height - 2;
         const status_row: u16 = win.height - 3;
         const body_rows_i: i32 = @as(i32, status_row) - @as(i32, body_top);
         const body_rows: usize = if (body_rows_i > 0) @intCast(body_rows_i) else 1;
-        try drawFormSection(win, arena, &dialog.model, right_x + 2, body_top, right_w - 4, body_rows, theme, bg);
-        try drawStatusRow(win, arena, dialog, right_x + 2, status_row, right_w - 4, theme, bg);
+        try drawFormSection(win, arena, &dialog.model, 2, body_top, left_w - 4, body_rows, theme, bg);
+        try drawStatusRow(win, arena, dialog, 2, status_row, left_w - 4, theme, bg);
         const footer_text = if (dialog.model.section == .runtime)
             "\u{2190}/\u{2192} or h/l sub-tab \u{00B7} Tab/Shift+Tab section \u{00B7} Ctrl+S save \u{00B7} Esc close"
         else
             "Tab/Shift+Tab section \u{00B7} \u{2191}/\u{2193} field \u{00B7} Ctrl+S save \u{00B7} Esc close";
-        _ = drawText(win, right_x + 2, footer_row, footer_text, right_w - 4, theme.text_secondary, bg, false, false);
-        _ = drawText(win, 2, footer_row, "YAML Preview (live \u{00B7} PgUp/PgDn)", left_w - 4, theme.text_secondary, bg, false, false);
+        _ = drawText(win, 2, footer_row, footer_text, left_w - 4, theme.text_secondary, bg, false, false);
+        _ = drawText(win, right_x + 2, footer_row, "YAML Preview (live \u{00B7} PgUp/PgDn)", right_w - 4, theme.text_secondary, bg, false, false);
     }
 
     fn drawStatusRow(win: vaxis.Window, arena: std.mem.Allocator, dialog: *EditorDialog, x: u16, row: u16, w: u16, theme: tui.tokens.Theme, bg: tui.tokens.Rgb) Error!void {
@@ -2132,7 +2132,7 @@ pub const EditorDialogRenderer = struct {
     }
 
     /// Draw the full editor or active modal overlay into `win`.
-    /// @implements(FLD-EDT-001.I2#09d46922)
+    /// @implements(FLD-EDT-001.I2#8fe2699d)
     /// @implements(FLD-EDT-001.I9#cf3ad5cb)
     pub fn drawIntoWindow(self: *EditorDialogRenderer, win: vaxis.Window, dialog: *EditorDialog) Error!void {
         if (win.width == 0 or win.height == 0) return;
@@ -2939,8 +2939,8 @@ fn findCell(screen: *vaxis.Screen, needle: []const u8) ?vaxis.Cell {
     return null;
 }
 
-test "FLD-EDT-001.I2 renders 44/56 split left YAML preview and right 4-section WYSIWYG form in active theme" {
-    // @test(FLD-EDT-001.I2#09d46922)
+test "FLD-EDT-001.I2 renders 56/44 split left 4-section WYSIWYG form and right YAML preview in active theme" {
+    // @test(FLD-EDT-001.I2#8fe2699d)
     // @test(FLD-EDT-001.I3#899e9392)
     // @test(FLD-EDT-001.I5#66dcc409)
     // @test(FLD-EDT-001.I6#9d74e9d5)
@@ -2986,17 +2986,23 @@ test "FLD-EDT-001.I2 renders 44/56 split left YAML preview and right 4-section W
     try expect(try screenContains(allocator, &screen, "writableEnvFiles: false [LOCKED]"));
     dialog.model.selectSection(.identity);
     try dialog.renderIntoWindow(rootWindow(&screen));
-    // Split geometry: left pane border at col 0, right pane border at 44% of 110 = 48.
+    // Split geometry: left form pane border at col 0 (56% -> 62 cols), right YAML preview border at col 62 (44% -> 48 cols).
     try expectEqualStrings("\u{256D}", screen.readCell(0, 0).?.char.grapheme);
-    try expectEqualStrings("\u{256D}", screen.readCell(48, 0).?.char.grapheme);
+    try expectEqualStrings("\u{256D}", screen.readCell(62, 0).?.char.grapheme);
+    // Section tabs live in the left pane and YAML filename header lives in the right pane.
+    const row1 = try screenRow(allocator, &screen, 1);
+    defer allocator.free(row1);
+    const tabs_pos = std.mem.indexOf(u8, row1, "[1] Identity") orelse return error.TestUnexpectedResult;
+    const preview_pos = std.mem.indexOf(u8, row1, "sbxenv.yaml") orelse return error.TestUnexpectedResult;
+    try expect(tabs_pos < preview_pos);
     const theme = tui.tokens.activeTheme();
     try expectEqual(theme.border_dialog.toVaxis(), screen.readCell(0, 0).?.style.fg);
-    // Preview uses theme syntax colors for YAML keys/strings/numbers.
+    // Right preview pane uses theme syntax colors for YAML keys/strings/numbers.
     var saw_accent_key = false;
     var saw_success_value = false;
     var saw_warning_number = false;
     for (0..screen.height) |r| {
-        for (0..48) |c| {
+        for (62..screen.width) |c| {
             const cell = screen.readCell(@intCast(c), @intCast(r)).?;
             if (std.mem.eql(u8, cell.char.grapheme, "s") and cell.style.fg.eql(theme.accent.toVaxis())) saw_accent_key = true;
             if (std.mem.eql(u8, cell.char.grapheme, "\"") and cell.style.fg.eql(theme.success.toVaxis())) saw_success_value = true;
@@ -3017,7 +3023,7 @@ test "FLD-EDT-001.I2 renders 44/56 split left YAML preview and right 4-section W
 }
 
 test "FLD-EDT-001.I2 narrow terminals show Form with Ctrl+P YAML Preview toggle" {
-    // @test(FLD-EDT-001.I2#09d46922)
+    // @test(FLD-EDT-001.I2#8fe2699d)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3042,7 +3048,7 @@ test "FLD-EDT-001.I2 narrow terminals show Form with Ctrl+P YAML Preview toggle"
 }
 
 test "FLD-EDT-001.I2 I3 PageUp and PageDown scroll only the YAML preview without leaving field" {
-    // @test(FLD-EDT-001.I2#09d46922)
+    // @test(FLD-EDT-001.I2#8fe2699d)
     // @test(FLD-EDT-001.I3#899e9392)
     // @test(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
@@ -3894,7 +3900,7 @@ const TestPortForEditor = struct {
 
 test "TRM-CLI-004.S2 FLD-EDT-001.S1 template init then Ctrl+R saves fresh project and requests run" {
     // @test(TRM-CLI-004.S2#6a861c8a)
-    // @test(FLD-EDT-001.S1#31aa6a20)
+    // @test(FLD-EDT-001.S1#bc3c541a)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

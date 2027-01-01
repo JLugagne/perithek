@@ -1,9 +1,10 @@
 id: TDR-0006
 kind: tdr
 title: Neovim-style keymap defaults, independent dual VM consoles, and split layout settings
-status: proposed
+status: accepted
 date: "2026-12-31"
-rev: 1
+rev: 2
+validated_hash: f3406118
 context: |
   Host-users accustomed to Neovim terminal workflows expect Alt+M for the host action menu, Alt+I for a floating VM console, Alt+H for a docked horizontal or vertical split console alongside the agent, and directional Alt+Arrow keys to switch focus between split panes.
   Users also need every shortcut and the docked split terminal position (bottom, top, left, or right) and size to be configurable in config.json and editable live through an interactive Settings modal.

@@ -2,12 +2,12 @@ id: FLD-EDT-001
 domain: folders
 title: Side-by-side WYSIWYG sbxenv editor
 status: validated
-rev: 2
-validated_hash: 4a95fb7d
+rev: 3
+validated_hash: 63498bbe
 glossary_hash: 111d0ae8
 statement: |
   Perithek must provide an interactive side-by-side WYSIWYG TUI editor for local sbxenv.yaml and the perithek sidecar file (.perithek.yaml).
-  The editor must load existing files or initialize from a template when absent, display the live generated YAML preview on the left pane and structured section controls on the right pane, and persist valid atomic updates.
+  The editor must load existing files or initialize from a template when absent, display structured section controls on the left pane and the live generated YAML preview on the right pane, and persist valid atomic updates.
 terms:
   - local sbxenv file
   - sbxenv template
@@ -21,7 +21,7 @@ invariants:
   - id: FLD-EDT-001.I1
     text: When the target sbxenv file exists, the editor loads its structured YAML fields, each workspace mount, any perithek sidecar file (.perithek.yaml), and any legacy template header directly. When the target sbxenv file is absent, the editor starts in template initialization mode (templates directory in override or copy mode, ~/.sbxenv.yaml in copy mode, or minimal blank) and populates the editor state from the selected source.
   - id: FLD-EDT-001.I2
-    text: 'The editor renders a side-by-side split layout on terminals with at least 80 columns: the left pane displays the live generated YAML file preview styled as an opened file buffer (filename header, template badge, dirty marker, line numbers, and a clean toggle or section for ./.perithek.yaml when non-empty) that updates on every field change, and the right pane displays the structured WYSIWYG section form. Narrow terminals (< 80 columns) allow Ctrl+P toggle between form and YAML preview.'
+    text: 'The editor renders a side-by-side split layout on terminals with at least 80 columns in both standalone and in-session modes (using full viewport width W x (H - 1) above the status bar in live sessions): the left pane displays the structured WYSIWYG section form, and the right pane displays the live generated YAML file preview styled as an opened file buffer (filename header, template badge, dirty marker, line numbers, and a clean toggle or section for ./.perithek.yaml when non-empty) that updates on every field change. Narrow terminals (< 80 columns) allow Ctrl+P toggle between form and YAML preview.'
   - id: FLD-EDT-001.I3
     text: 'The WYSIWYG form organizes fields into four sections selectable by Tab/Shift+Tab or keys 1 to 4 (with PageUp/PageDown fast scrolling in lists and the YAML preview): (1) Identity and Workspaces (name, agent, template override/copy mode stored in ./.perithek.yaml, workspace path and clone toggle, and multiple additionalWorkspaces folders with add, in-place edit of host path/target/:ro, RO/RW toggle, and remove), (2) Resources and Options (sandboxOptions cpus, memory, skills mode off/readonly/readwrite with k shortcut to Skills dialog, profile, pullPolicy, template image, fuse toggle, and locked read-only writableEnvFiles: false), (3) Network Policies (sandboxOptions.profile, declarative ./.perithek.yaml allow/deny host list, and live rule import), and (4) Environment and Runtime (env key-value pairs, ports mappings, kits, command/ref secrets, and mcp.servers entries).'
   - id: FLD-EDT-001.I4
@@ -40,7 +40,7 @@ scenarios:
   - id: FLD-EDT-001.S1
     given: Project directory /work/app has no local sbxenv file and the templates directory contains go.yaml.
     when: The host-user opens the WYSIWYG editor, picks go.yaml in copy mode, sets name to "api-dev", sets sandboxOptions.skills to "readonly", adds allow policy "proxy.golang.org", and presses Ctrl+S.
-    then: The left pane shows live YAML previews as each field changes, and Ctrl+S writes a clean standalone ./sbxenv.yaml (writableEnvFiles false) and ./.perithek.yaml (policies.allow ["proxy.golang.org"]) atomically.
+    then: The right pane shows live YAML previews as each field changes, and Ctrl+S writes a clean standalone ./sbxenv.yaml (writableEnvFiles false) and ./.perithek.yaml (policies.allow ["proxy.golang.org"]) atomically.
   - id: FLD-EDT-001.S2
     given: Project directory /work/app already has ./sbxenv.yaml with a lifecycle section and kits ["go"].
     when: The host-user opens the WYSIWYG editor, changes sandboxOptions.memory to "8g", adds port sandbox 8080 host 8080 protocol tcp, and presses Ctrl+S.

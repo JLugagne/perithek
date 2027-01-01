@@ -777,15 +777,25 @@ pub fn computeChromeLayout(host_cols: u16, host_rows: u16, mode: focus.Focus, di
 
     var dialog_box: ?Rect = null;
     if (!paused and mode == .dialog) {
-        const box_w = @min(@as(u16, 72), host_cols - 2);
-        const max_h = view_h -| 2;
-        const box_h = @min(view_h, @min(@as(u16, 20), @max(@as(u16, 1), max_h)));
-        dialog_box = .{
-            .x = (host_cols - box_w) / 2,
-            .y = (view_h - box_h) / 2,
-            .width = box_w,
-            .height = box_h,
-        };
+        const is_editor = if (dialog) |d| d.kind == .editor else false;
+        if (is_editor) {
+            dialog_box = .{
+                .x = 0,
+                .y = 0,
+                .width = host_cols,
+                .height = view_h,
+            };
+        } else {
+            const box_w = @min(@as(u16, 72), host_cols - 2);
+            const max_h = view_h -| 2;
+            const box_h = @min(view_h, @min(@as(u16, 20), @max(@as(u16, 1), max_h)));
+            dialog_box = .{
+                .x = (host_cols - box_w) / 2,
+                .y = (view_h - box_h) / 2,
+                .width = box_w,
+                .height = box_h,
+            };
+        }
     }
 
     return .{
@@ -1264,9 +1274,11 @@ test "TUI-NAV-001.I5 chrome layout has zero sidebar and on-demand overlays only 
             const w = rng.intRangeAtMost(u16, 0, 300);
             const h = rng.intRangeAtMost(u16, 0, 100);
             const modes = [_]focus.Focus{ .agent, .vm, .split, .menu, .dialog };
+            const dialog_kinds = [_]focus.DialogKind{ .approvals, .network, .secrets, .folders, .editor, .skills, .theme, .settings };
             for (modes) |mode| {
+                const kind = dialog_kinds[rng.uintLessThan(usize, dialog_kinds.len)];
                 const dstate: ?focus.DialogState = if (mode == .dialog) .{
-                    .kind = .approvals,
+                    .kind = kind,
                     .layer = if (rng.uintLessThan(u8, 2) == 0) .root else .confirm,
                 } else null;
                 const layout = computeChromeLayout(w, h, mode, dstate);
@@ -1304,7 +1316,8 @@ test "TUI-NAV-001.I5 chrome layout has zero sidebar and on-demand overlays only 
                     try expect(layout.menu_dock == null);
                 }
 
-                // Dialog only on demand, centered inside viewport rows 0..H-2:
+                // Dialog only on demand, centered inside viewport rows 0..H-2
+                // (editor spans full viewport W x (H - 1) to match `perithek edit`):
                 if (!paused and mode == .dialog) {
                     const box = layout.dialog_box orelse return error.TestUnexpectedResult;
                     try expect(box.bottom() <= layout.viewport.bottom());
@@ -1312,6 +1325,9 @@ test "TUI-NAV-001.I5 chrome layout has zero sidebar and on-demand overlays only 
                     try expect(box.right() <= w);
                     try expectEqual((w - box.width) / 2, box.x);
                     try expect(box.width >= 2);
+                    if (kind == .editor) {
+                        try expectEqual(layout.viewport, box);
+                    }
                 } else {
                     try expect(layout.dialog_box == null);
                 }
@@ -1382,6 +1398,16 @@ test "menu chrome exact geometry literals and badge color tokens" {
     try expectEqual(@as(u16, 24), l2.dialog_box.?.bottom());
     try expect(l2.menu_dock == null);
     try expectEqual(danger_color, l2.dialog_border);
+
+    // In-session WYSIWYG editor uses full viewport W x (H - 1) so terminals with
+    // W >= 80 render the exact same side-by-side split layout as `perithek edit`.
+    const l_ed_80 = computeChromeLayout(80, 24, .dialog, .{ .kind = .editor, .layer = .root });
+    try expectEqual(Rect{ .x = 0, .y = 0, .width = 80, .height = 23 }, l_ed_80.dialog_box.?);
+    try expectEqual(Rect{ .x = 0, .y = 23, .width = 80, .height = 1 }, l_ed_80.status_bar);
+    const l_ed_120 = computeChromeLayout(120, 40, .dialog, .{ .kind = .editor, .layer = .root });
+    try expectEqual(Rect{ .x = 0, .y = 0, .width = 120, .height = 39 }, l_ed_120.dialog_box.?);
+    const l_ed_60 = computeChromeLayout(60, 24, .dialog, .{ .kind = .editor, .layer = .root });
+    try expectEqual(Rect{ .x = 0, .y = 0, .width = 60, .height = 23 }, l_ed_60.dialog_box.?);
 
     // Paused guard when W < 10 or H < 2 suppresses overlays:
     for ([_][2]u16{ .{ 9, 30 }, .{ 80, 1 }, .{ 0, 0 } }) |wh| {

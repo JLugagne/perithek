@@ -2562,6 +2562,9 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+M
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 
     // [Alt+M] [e] opens editor huge local preview; PageDown scrolls YAML preview.
+    // Draw through `router.chromeLayout` (matching `tui.session.runSessionLoop`)
+    // to prove in-session editing renders the exact same full-viewport split view
+    // as standalone `perithek edit` on both 120x36 and minimum-wide 80x24 screens.
     try feedBytes(&router, "\x1bm");
     try feedBytes(&router, "e");
     try expectEqual(tui.focus.Focus.dialog, router.currentFocus());
@@ -2569,13 +2572,54 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+M
     try expect(session_editor.dialog != null);
     try feedBytes(&router, "\x1b[6~");
     try expect(session_editor.dialog.?.model.preview_scroll > 0);
-    try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .editor));
     {
+        const layout = router.chromeLayout(screen.width, screen.height);
+        const box = layout.dialog_box.?;
+        try expectEqual(@as(u16, 0), box.x);
+        try expectEqual(@as(u16, 0), box.y);
+        try expectEqual(screen.width, box.width);
+        try expectEqual(screen.height - 1, box.height);
+        const child = rootWindow(&screen).child(.{
+            .x_off = @intCast(box.x),
+            .y_off = @intCast(box.y),
+            .width = box.width,
+            .height = box.height,
+        });
+        try expect(provider.vtable.draw.?(provider.ctx, &host, child, .editor));
         const text = try screenText(allocator, &screen);
         defer allocator.free(text);
         try expect(std.mem.indexOf(u8, text, "[1] Identity") != null);
+        try expect(std.mem.indexOf(u8, text, "[Ctrl+P: YAML Preview]") == null);
         try expect(std.mem.indexOf(u8, text, ".perithek.yaml") == null);
         try expect(std.mem.indexOf(u8, text, "writableEnvFiles: false") != null);
+        try expect(std.mem.indexOf(u8, text, "YAML Preview (live") != null);
+        // Form is on the left pane and generated YAML preview is on the right pane.
+        const tabs_idx = std.mem.indexOf(u8, text, "[1] Identity").?;
+        const yaml_idx = std.mem.indexOf(u8, text, "sbxenv.yaml").?;
+        try expect(tabs_idx < yaml_idx);
+    }
+    {
+        var screen_80 = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+        defer screen_80.deinit(allocator);
+        const layout_80 = router.chromeLayout(screen_80.width, screen_80.height);
+        const box_80 = layout_80.dialog_box.?;
+        try expectEqual(@as(u16, 80), box_80.width);
+        try expectEqual(@as(u16, 23), box_80.height);
+        const child_80 = rootWindow(&screen_80).child(.{
+            .x_off = @intCast(box_80.x),
+            .y_off = @intCast(box_80.y),
+            .width = box_80.width,
+            .height = box_80.height,
+        });
+        try expect(provider.vtable.draw.?(provider.ctx, &host, child_80, .editor));
+        const text_80 = try screenText(allocator, &screen_80);
+        defer allocator.free(text_80);
+        try expect(std.mem.indexOf(u8, text_80, "[1] Identity") != null);
+        try expect(std.mem.indexOf(u8, text_80, "[Ctrl+P: YAML Preview]") == null);
+        try expect(std.mem.indexOf(u8, text_80, "YAML Preview (live") != null);
+        const tabs_idx_80 = std.mem.indexOf(u8, text_80, "[1] Identity").?;
+        const yaml_idx_80 = std.mem.indexOf(u8, text_80, "sbxenv.yaml").?;
+        try expect(tabs_idx_80 < yaml_idx_80);
     }
 
     // 'k' in Options opens the Skills overlay instead of moving cursor up.
