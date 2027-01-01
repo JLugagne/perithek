@@ -124,6 +124,7 @@ pub const SplitEvent = union(enum) {
 /// Owns the primary agent PTY and lazy VM console PTY for one environment.
 /// @implements(TRM-PTY-001#176970bc)
 /// @implements(TRM-PTY-002#d71eab37)
+/// @implements(TRM-RND-002#8d12918f)
 pub const Manager = struct {
     allocator: std.mem.Allocator,
     options: Options,
@@ -311,6 +312,7 @@ pub const Manager = struct {
         }
     }
 
+    /// @implements(TRM-RND-002.I1#54c8d61e)
     fn spawnVmHandle(self: *Manager, shell: []const u8) Error!void {
         var argv = try buildVmArgv(self.allocator, self.options.context, shell);
         defer argv.deinit();
@@ -376,6 +378,7 @@ pub const Manager = struct {
         }
     }
 
+    /// @implements(TRM-RND-002.I2#fe9becee)
     fn spawnSplitVmHandle(self: *Manager, shell: []const u8) Error!void {
         var argv = try buildVmArgv(self.allocator, self.options.context, shell);
         defer argv.deinit();
@@ -2368,6 +2371,8 @@ test "TRM-RND-001.I7 agentHasOutput tracks first agent byte and resets on replac
 }
 
 test "TRM-RND-002 lazy VM and split spawns apply exact initial geometry resize" {
+    // @test(TRM-RND-002.I1#54c8d61e)
+    // @test(TRM-RND-002.I2#fe9becee)
     const allocator = std.testing.allocator;
     const MismatchedSpawner = struct {
         fn spawn(_: ?*anyopaque, a: std.mem.Allocator, _: SpawnRequest) Error!*pty.PtyHandle {

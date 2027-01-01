@@ -1812,6 +1812,7 @@ fn runSessionLoop(
     }
 }
 
+/// @implements(TUI-SEL-001.I2#fddfdc41)
 fn flushSelectionClipboard(
     allocator: std.mem.Allocator,
     vx: *vaxis.Vaxis,
@@ -2594,6 +2595,77 @@ const ProviderTestPort = struct {
         .hasAgent = hasAgent,
     };
 };
+
+test "TUI-SEL-001.I2 drag release flushes selection via OSC 52 and clears pending copy" {
+    // @test(TUI-SEL-001.I2#fddfdc41)
+    const allocator = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(allocator);
+    defer env_map.deinit();
+    var vx = try vaxis.Vaxis.init(std.testing.io, allocator, &env_map, .{});
+    var setup = std.Io.Writer.Allocating.init(allocator);
+    defer setup.deinit();
+    var frame = std.Io.Writer.Allocating.init(allocator);
+    defer frame.deinit();
+    var deinit_writer = std.Io.Writer.Allocating.init(allocator);
+    defer deinit_writer.deinit();
+    defer vx.deinit(allocator, &deinit_writer.writer);
+    try vx.resize(allocator, &setup.writer, .{ .rows = 4, .cols = 16, .x_pixel = 0, .y_pixel = 0 });
+    try vx.render(&setup.writer);
+    const win = vx.window();
+    win.writeCell(0, 0, .{ .char = .{ .grapheme = "h", .width = 1 } });
+    win.writeCell(1, 0, .{ .char = .{ .grapheme = "i", .width = 1 } });
+
+    var router = try router_mod.Router.init(allocator, .{
+        .terminal = .{ .ctx = null, .vtable = &ProviderTestPort.vtable },
+        .overlay = router_mod.OverlaySink.noop(),
+    });
+    defer router.deinit();
+    _ = try router.handleMouse(.{ .col = 0, .row = 0, .button = .left, .action = .press });
+    _ = try router.handleMouse(.{ .col = 1, .row = 0, .button = .left, .action = .motion });
+    _ = try router.handleMouse(.{ .col = 1, .row = 0, .button = .left, .action = .release });
+    try expect(router.selection.copy_pending);
+    try expect(router.selectionRange() != null);
+
+    var fds: [2]c_int = .{ -1, -1 };
+    try expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer {
+        if (fds[0] >= 0) _ = std.c.close(fds[0]);
+        if (fds[1] >= 0) _ = std.c.close(fds[1]);
+    }
+    flushSelectionClipboard(allocator, &vx, &router, &frame, fds[1]);
+    try expect(!router.selection.copy_pending);
+    _ = std.c.close(fds[1]);
+    fds[1] = -1;
+    var buf: [512]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const rc = std.c.read(fds[0], buf[total..].ptr, buf.len - total);
+        if (rc > 0) {
+            total += @intCast(rc);
+            continue;
+        }
+        break;
+    }
+    const osc = buf[0..total];
+    try expect(std.mem.startsWith(u8, osc, "\x1b]52;c;"));
+    const payload = osc["\x1b]52;c;".len..];
+    var encoded_buf: [16]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&encoded_buf, "hi");
+    try expect(std.mem.startsWith(u8, payload, encoded));
+    try expect(std.mem.indexOf(u8, payload, "\x1b\\") != null);
+
+    // A second flush does not send a duplicate clipboard sequence.
+    var fds2: [2]c_int = .{ -1, -1 };
+    try expectEqual(@as(c_int, 0), std.c.pipe(&fds2));
+    defer {
+        if (fds2[0] >= 0) _ = std.c.close(fds2[0]);
+        if (fds2[1] >= 0) _ = std.c.close(fds2[1]);
+    }
+    flushSelectionClipboard(allocator, &vx, &router, &frame, fds2[1]);
+    _ = std.c.close(fds2[1]);
+    fds2[1] = -1;
+    try expectEqual(@as(isize, 0), std.c.read(fds2[0], &buf, buf.len));
+}
 
 test "FLD-REC-001.I5 drainRecreationStdin discards queued Esc, Alt+H, Ctrl+G, and text while recreating" {
     // @test(FLD-REC-001.I5#f6e28d80)

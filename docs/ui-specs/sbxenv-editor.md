@@ -76,18 +76,21 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
 - **CPUs**: integer input (`0` = auto; displays inherited value badge when unset locally).
 - **Memory**: binary unit input (`512m`, `4g`, `8g`, etc.; empty = auto).
 - **Skills mode**: 3-way selector (`off` | `readonly` | `readwrite`, `Left`/`Right` or `Space` cycles) + inline button **`[k] Manage Skills Store`** that opens the `[k]` Skills modal dialog (`SKL-MGT-001`) directly on top of the editor and returns to the editor on `Esc`.
-- **Policy Profile**: text input + optional picker populated from `sbx policy profile ls --no-input --json` (gracefully degrades to manual entry when offline or unauthenticated).
+- **Policy Profile**: picker modal populated from `sbx policy profile ls --no-input --json` (Up/Down or `j`/`k` select, `Enter` apply, `m` manual text entry, `Esc` cancel, plus `(manual entry...)` and `(unset)` rows); gracefully degrades directly to the manual text form when no profiles are available, offline, or unauthenticated.
 - **Pull Policy**: 4-way selector (`default` | `always` | `missing` | `never`).
 - **Custom Template Image**: optional container image/template string (`sandboxOptions.template`).
 - **FUSE access**: checkbox (`Space` toggles `sandboxOptions.fuse`).
 - **Writable Env Files**: read-only locked row `writableEnvFiles: false [LOCKED]` (cannot be toggled; enforces `FLD-STR-001.I6`).
 
 #### Section `[3] Network` (Network Policies)
-- **Governance Profile**: mirrors `sandboxOptions.profile` (quick summary).
+- **Governance Profile**: mirrors `sandboxOptions.profile` (quick summary); `Enter` opens the same profile picker as Options → Policy Profile.
 - **Declarative `.perithek.yaml` Rules (`policies.allow` / `policies.deny`)**: list of allow/deny rules persisted in `./.perithek.yaml` (keeping `./sbxenv.yaml` clean and uncluttered):
   - Each row shows `[ALLOW]` (green), `[DENY]` (red), `<host>`, and source badge `(local)` or `(tpl: <name>)`.
   - Keys: `a` Add Allow host, `b` Add Deny host, `Space` toggle local `ALLOW` ↔ `DENY`, `d` remove local rule, `i` Import active sandbox-scoped network rules from `sbx policy ls <sandbox> --no-input --json` (available when a sandbox exists), `PageUp`/`PageDown` fast scroll.
   - Validates every host via `SEC-INP-001.I3`; blocks duplicates and opposite conflicts within the same file (`FLD-POL-001.E1`).
+- **Effective sbx Network Rules (read-only)**: read-only rows loaded from `sbx policy ls <sandbox> --no-input --json` when entering the Network section (and refreshed after `i`/import), displayed after declarative and inherited rows:
+  - Each active network resource row shows `[ALLOW]` (green) or `[DENY]` (red), `<host>`, and a dim source badge: `(sbx: default)` (including `default-deny-all` and `sbx policy init` defaults), `(sbx: kit)`, `(sbx: global)`, `(sbx: org)`, or `(sbx: sandbox)`.
+  - Mutating keys (`Space`, `d`, `r`, `e`, `Left`/`Right`) refuse these rows with a sanitized inline `sbx policy rule is read-only` message; filesystem and inactive rules are excluded.
 
 #### Section `[4] Runtime` (Environment, Ports, Kits, Secrets, MCP)
 Sub-tabbed compact list view (`Left`/`Right` arrows, `h`/`l`, or `[`/`]` to cycle sub-tabs; clearly hinted in the Runtime bar):

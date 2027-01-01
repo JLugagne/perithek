@@ -10,7 +10,7 @@ watches:
   - ".githooks/**"
   - ".github/workflows/**"
 hash_mode: raw
-code_hash: sha256:d957640a9b481d4b826a77d93dfa9dcfad4ea534ba276f76b65a39f5c5acc3b5
+code_hash: sha256:15da03a93de3670284c1a056fc266d0e3cce8a1c73ad8832252ff1269cf67f35
 ---
 
 # Perithek — Tooling, Docker, Shared Cache, CI & Hooks
@@ -33,7 +33,7 @@ Build, test, lint, coverage, release, and hook checks share one persistent Zig c
 
 ## CI, Releases & One-Line Install
 
-- `.github/workflows/ci.yml`: restores `zig-global` and `zig-local` via `actions/cache@v4`, verifies `install.sh`, runs `scripts/lint-zig.sh`, `scripts/test.sh`, and `scripts/test.sh --release-check`.
+- `.github/workflows/ci.yml`: restores `zig-global` and `zig-local` via `actions/cache@v6`, verifies `install.sh`, runs `scripts/lint-zig.sh`, `scripts/test.sh`, and `scripts/test.sh --release-check`.
 - `.github/workflows/release.yml`: on `v*` tags, runs uncached tests, cross-compiles `ReleaseSafe` binaries (`-Dversion=<tag>`) for Linux (`x86_64`/`aarch64` musl) and macOS (`x86_64`/`aarch64`), generates `SHA256SUMS`, and publishes a GitHub Release.
 - `install.sh`: POSIX `sh` installer (`curl -fsSL https://raw.githubusercontent.com/JLugagne/perithek/main/install.sh | sh`) with SHA-256 verification and atomic binary replacement.
 

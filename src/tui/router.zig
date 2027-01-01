@@ -897,6 +897,7 @@ pub const Router = struct {
     /// @implements(TUI-NAV-002.I1#032452be)
     /// @implements(TUI-NAV-002.I2#cd081616)
     /// @implements(TUI-NAV-002.I3#e3286364)
+    /// @implements(TUI-SEL-001.I5#6486ebec)
     pub fn handleKey(self: *Router, key: vaxis.Key) Error!Outcome {
         self.selection.cancel();
         const prev_focus = self.focus;
@@ -1083,6 +1084,7 @@ pub const Router = struct {
 
     /// @implements(TUI-NAV-002.I4#2a2a8183)
     /// @implements(TUI-NAV-002.I5#9bac963a)
+    /// @implements(TUI-SEL-001.I5#6486ebec)
     pub fn handlePaste(self: *Router, text: []const u8) Error!Outcome {
         self.selection.cancel();
         switch (self.focus.mode) {
@@ -1108,6 +1110,8 @@ pub const Router = struct {
     /// @implements(TUI-NAV-001.I4#eb9a6627)
     /// @implements(TUI-BAR-001.I5#7c76be02)
     /// @implements(TUI-NTF-001.I5#4c0ef8a2)
+    /// @implements(TUI-SEL-001.I1#1a210bfe)
+    /// @implements(TUI-SEL-001.I4#1182812c)
     pub fn handleMouse(self: *Router, event: PtyMouseEvent) Error!Outcome {
         // Mouse-drag text selection takes precedence only once the pointer
         // moves with the left button held; plain clicks keep their normal
@@ -3698,6 +3702,11 @@ test "local scrollback and plain-key modifiers edge cases kill negation mutants"
 }
 
 test "TUI-NAV-002.I4 mouse drag selects screen text and queues one clipboard copy" {
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-SEL-001.I1#1a210bfe)
+    // @test(TUI-SEL-001.I2#fddfdc41)
+    // @test(TUI-SEL-001.I4#1182812c)
+    // @test(TUI-SEL-001.I5#6486ebec)
     const allocator = std.testing.allocator;
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};
@@ -3730,9 +3739,20 @@ test "TUI-NAV-002.I4 mouse drag selects screen text and queues one clipboard cop
     // Any key input clears the persistent selection.
     _ = try r.handleKey(.{ .codepoint = 'x' });
     try std.testing.expect(r.selectionRange() == null);
+
+    // Paste input also clears an active selection.
+    try std.testing.expectEqual(Outcome.mouse_forwarded, try r.handleMouse(.{ .col = 2, .row = 1, .button = .left, .action = .press }));
+    try std.testing.expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 4, .row = 1, .button = .left, .action = .motion }));
+    try std.testing.expectEqual(Outcome.mouse_ignored, try r.handleMouse(.{ .col = 4, .row = 1, .button = .left, .action = .release }));
+    try std.testing.expect(r.selectionRange() != null);
+    try std.testing.expectEqual(Outcome.paste_forwarded, try r.handlePaste("cleared"));
+    try std.testing.expect(r.selectionRange() == null);
 }
 
 test "TUI-NAV-002.I4 raw SGR drag selection works through feedHostBytes and does not forward drag" {
+    // @test(TUI-NAV-002.I4#2a2a8183)
+    // @test(TUI-SEL-001.I1#1a210bfe)
+    // @test(TUI-SEL-001.I4#1182812c)
     const allocator = std.testing.allocator;
     var ft = FakeTerminal{};
     var fo = FakeOverlay{};

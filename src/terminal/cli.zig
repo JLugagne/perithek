@@ -1112,6 +1112,7 @@ pub fn rawTermios(original: std.posix.termios) std.posix.termios {
 
 /// Host terminal alternate-screen, window-title, and termios lifecycle.
 /// Manages host alternate screen, window title, and saved/restored termios.
+/// @implements(TUI-SEL-001.I6#1133e632)
 pub const TerminalSession = struct {
     streams: Streams,
     original_termios: std.posix.termios = undefined,
@@ -4088,6 +4089,7 @@ test "TRM-CLI-001.I2 TerminalSession enters alternate screen on PTY and restores
 
 test "TRM-RND-001.I4 TerminalSession enables SGR mouse mode on entry and disables it on teardown" {
     // @test(TRM-RND-001.I4#d56173be)
+    // @test(TUI-SEL-001.I6#1133e632)
     try std.testing.expect(std.mem.indexOf(u8, TerminalSession.enter_sequence, "\x1b[?1000h\x1b[?1006h\x1b[?1002h\x1b[?1003h") != null);
     try std.testing.expect(std.mem.indexOf(u8, TerminalSession.exit_sequence, "\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l") != null);
 

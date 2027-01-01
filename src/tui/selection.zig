@@ -33,6 +33,7 @@ pub const Range = struct {
 
 /// Mouse-drag text selection state shared by the host input router and the
 /// rendered-screen clipboard extractor.
+/// @implements(TUI-SEL-001#08e14f5f)
 pub const TextSelection = struct {
     anchor: ?CellPos = null,
     cursor: CellPos = .{ .col = 0, .row = 0 },
@@ -40,6 +41,7 @@ pub const TextSelection = struct {
     copy_pending: bool = false,
 
     /// Start a new left-button selection at `col, row`.
+    /// @implements(TUI-SEL-001.I1#1a210bfe)
     pub fn begin(self: *TextSelection, col: u16, row: u16) void {
         self.anchor = .{ .col = col, .row = row };
         self.cursor = .{ .col = col, .row = row };
@@ -58,6 +60,7 @@ pub const TextSelection = struct {
 
     /// Finish the left-button gesture. Returns the selected range when a drag
     /// actually extended past the anchor, otherwise clears the selection.
+    /// @implements(TUI-SEL-001.I1#1a210bfe)
     pub fn finish(self: *TextSelection, col: u16, row: u16) ?Range {
         if (self.anchor == null or !self.button_down) return null;
         _ = self.update(col, row);
@@ -91,6 +94,7 @@ pub const TextSelection = struct {
     }
 
     /// Consume the pending clipboard copy range once after a drag release.
+    /// @implements(TUI-SEL-001.I2#fddfdc41)
     pub fn takeCopyRange(self: *TextSelection) ?Range {
         if (!self.copy_pending) return null;
         self.copy_pending = false;
@@ -99,6 +103,7 @@ pub const TextSelection = struct {
 };
 
 /// Highlight the selected screen cells in place with reverse video.
+/// @implements(TUI-SEL-001.I3#df8c7581)
 pub fn applyHighlight(win: vaxis.Window, range: Range) void {
     if (win.width == 0 or win.height == 0) return;
     const start_row = @min(range.start.row, win.height - 1);
@@ -123,6 +128,7 @@ pub fn applyHighlight(win: vaxis.Window, range: Range) void {
 
 /// Extract selected text from the current rendered vaxis screen, trimming
 /// trailing spaces per row and joining rows with newlines.
+/// @implements(TUI-SEL-001.I2#fddfdc41)
 pub fn extractText(
     allocator: std.mem.Allocator,
     screen: *const vaxis.Screen,
@@ -177,6 +183,8 @@ fn testWindow(screen: *vaxis.Screen) vaxis.Window {
 }
 
 test "TextSelection click clears, drag selects and copies once" {
+    // @test(TUI-SEL-001.I1#1a210bfe)
+    // @test(TUI-SEL-001.I2#fddfdc41)
     var sel = TextSelection{};
     try std.testing.expect(!sel.isDown());
     try std.testing.expect(sel.range() == null);
@@ -207,6 +215,8 @@ test "TextSelection click clears, drag selects and copies once" {
 }
 
 test "extractText copies multi-row selection and trims trailing spaces" {
+    // @test(TUI-SEL-001.I2#fddfdc41)
+    // @test(TUI-SEL-001.I3#df8c7581)
     var screen = try vaxis.Screen.init(test_allocator, .{ .rows = 4, .cols = 12, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(test_allocator);
     const win = testWindow(&screen);

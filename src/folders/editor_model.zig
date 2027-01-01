@@ -100,6 +100,13 @@ pub const ChangeKind = enum {
     creation,
 };
 
+/// Read-only effective sbx network rule row displayed in the editor Network section.
+pub const EffectivePolicy = struct {
+    allow: bool,
+    host: []u8,
+    source: []const u8,
+};
+
 /// Explicit typed error set for the editor model and persistence layer.
 pub const Error = error{
     OutOfMemory,
@@ -167,6 +174,7 @@ pub const EditorModel = struct {
     template_name: ?[]u8 = null,
     inherited_doc: ?yaml_codec.Document = null,
     inherited_sidecar: ?sidecar_mod.Sidecar = null,
+    effective_policies: []EffectivePolicy = &.{},
     file_on_disk: bool = false,
     needs_initialization: bool = false,
     dirty: bool = false,
@@ -389,6 +397,7 @@ pub const EditorModel = struct {
         if (self.template_name) |tpl| self.allocator.free(tpl);
         if (self.inherited_doc) |*d| d.deinit(self.allocator);
         if (self.inherited_sidecar) |*s| s.deinit(self.allocator);
+        self.clearEffectivePolicies();
         if (self.error_text) |e| self.allocator.free(e);
         if (self.notice_text) |n| self.allocator.free(n);
         if (self.baseline_yaml.len > 0) self.allocator.free(self.baseline_yaml);
@@ -705,7 +714,7 @@ pub const EditorModel = struct {
         return switch (self.section) {
             .identity => 5 + self.localMountCount() + self.inheritedMountCount(),
             .options => 9,
-            .network => 1 + self.sidecar.policies.total() + self.inheritedPolicyCount(),
+            .network => 1 + self.sidecar.policies.total() + self.inheritedPolicyCount() + self.effective_policies.len,
             .runtime => self.runtimeRowCount(),
         };
     }
@@ -713,6 +722,53 @@ pub const EditorModel = struct {
     pub fn inheritedPolicyCount(self: *const EditorModel) usize {
         if (self.inherited_sidecar) |*s| return s.policies.total();
         return 0;
+    }
+
+    pub fn effectivePolicies(self: *const EditorModel) []const EffectivePolicy {
+        return self.effective_policies;
+    }
+
+    pub fn effectivePolicyCount(self: *const EditorModel) usize {
+        return self.effective_policies.len;
+    }
+
+    pub fn clearEffectivePolicies(self: *EditorModel) void {
+        for (self.effective_policies) |pol| self.allocator.free(pol.host);
+        if (self.effective_policies.len > 0) self.allocator.free(self.effective_policies);
+        self.effective_policies = &.{};
+    }
+
+    /// Stores active network rules from `sbx policy ls` as read-only display rows.
+    pub fn setEffectivePolicies(self: *EditorModel, rules: []const sandbox.backend.PolicyRule) error{OutOfMemory}!void {
+        var list: std.ArrayList(EffectivePolicy) = .empty;
+        errdefer {
+            for (list.items) |pol| self.allocator.free(pol.host);
+            list.deinit(self.allocator);
+        }
+        for (rules) |*rule| {
+            if (!std.ascii.eqlIgnoreCase(rule.resource_type, "network")) continue;
+            if (rule.status) |status| {
+                if (!std.ascii.eqlIgnoreCase(status, "active")) continue;
+            }
+            const allow = if (std.ascii.eqlIgnoreCase(rule.decision, "allow"))
+                true
+            else if (std.ascii.eqlIgnoreCase(rule.decision, "deny"))
+                false
+            else
+                continue;
+            const source = effectivePolicySource(rule);
+            for (rule.resources) |resource| {
+                if (resource.len == 0) continue;
+                const host = self.allocator.dupe(u8, resource) catch return error.OutOfMemory;
+                list.append(self.allocator, .{ .allow = allow, .host = host, .source = source }) catch {
+                    self.allocator.free(host);
+                    return error.OutOfMemory;
+                };
+            }
+        }
+        const owned = list.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+        self.clearEffectivePolicies();
+        self.effective_policies = owned;
     }
 
     fn runtimeRowCount(self: *const EditorModel) usize {
@@ -1038,7 +1094,7 @@ pub const EditorModel = struct {
         };
     }
 
-    fn validProfile(value: []const u8) bool {
+    pub fn validProfileName(value: []const u8) bool {
         if (value.len == 0 or value.len > 128) return false;
         if (value[0] == '-') return false;
         for (value) |ch| {
@@ -1046,6 +1102,10 @@ pub const EditorModel = struct {
             if (ch == '/') return false;
         }
         return true;
+    }
+
+    fn validProfile(value: []const u8) bool {
+        return validProfileName(value);
     }
 
     /// @implements(FLD-EDT-001.I4#720e816e)
@@ -2149,6 +2209,48 @@ pub const EditorModel = struct {
         return change;
     }
 };
+
+fn hasPrefixIgnoreCase(value: []const u8, prefix: []const u8) bool {
+    if (value.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(value[0..prefix.len], prefix);
+}
+
+fn effectivePolicySource(rule: *const sandbox.backend.PolicyRule) []const u8 {
+    if (rule.id) |id| {
+        if (std.ascii.eqlIgnoreCase(id, "default-deny-all")) return "sbx: default";
+    }
+    if (rule.policy_name) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "default-deny-all")) return "sbx: default";
+    }
+    if (rule.provenance) |prov| {
+        if (prov.created_via) |via| {
+            if (std.ascii.eqlIgnoreCase(via, "default")) return "sbx: default";
+            if (std.ascii.eqlIgnoreCase(via, "provisioned")) return "sbx: kit";
+        }
+        if (prov.source) |src| {
+            if (std.ascii.eqlIgnoreCase(src, "sandboxes")) return "sbx: kit";
+        }
+    }
+    if (rule.policy_name) |name| {
+        if (hasPrefixIgnoreCase(name, "kit:")) return "sbx: kit";
+        if (hasPrefixIgnoreCase(name, "org:")) return "sbx: org";
+    }
+    if (rule.id) |id| {
+        if (hasPrefixIgnoreCase(id, "kit:")) return "sbx: kit";
+        if (hasPrefixIgnoreCase(id, "org:")) return "sbx: org";
+    }
+    if (rule.scope) |scope| {
+        if (hasPrefixIgnoreCase(scope, "kit")) return "sbx: kit";
+        if (hasPrefixIgnoreCase(scope, "org")) return "sbx: org";
+        if (hasPrefixIgnoreCase(scope, "sandbox")) return "sbx: sandbox";
+        if (hasPrefixIgnoreCase(scope, "global")) return "sbx: global";
+    }
+    if (rule.layer) |layer| {
+        if (hasPrefixIgnoreCase(layer, "kit")) return "sbx: kit";
+        if (hasPrefixIgnoreCase(layer, "org")) return "sbx: org";
+    }
+    return "sbx: global";
+}
 
 fn commandToken(source: []const u8) []const u8 {
     const trimmed = std.mem.trimStart(u8, source, " \t\r\n\x0b\x0c");

@@ -1608,7 +1608,7 @@ test "integration E2E CRT-IN-001 FLD-IN-001 secrets containment and hot recreati
     defer allocator.free(command_line);
     try feedBytes(&router, "a");
     try feedBytes(&router, "toolfetch");
-    try feedBytes(&router, "\t\t\t");
+    try feedBytes(&router, "\t\tc");
     try expectEqual(secrets.dialog.AddMode.command, sec_dialog.form.mode);
     try expectEqual(secrets.dialog.AddField.service, sec_dialog.form.field);
     try expectEqualStrings("toolfetch", sec_dialog.form.service());
@@ -1639,7 +1639,7 @@ test "integration E2E CRT-IN-001 FLD-IN-001 secrets containment and hot recreati
     defer allocator.free(bad_command);
     try feedBytes(&router, "a");
     try feedBytes(&router, "badcmd");
-    try feedBytes(&router, "\t\t\t");
+    try feedBytes(&router, "\t\tc");
     try feedBytes(&router, "\t");
     try feedBytes(&router, bad_command);
     try expectEqual(secrets.dialog.AddField.command, sec_dialog.form.field);
@@ -3147,7 +3147,7 @@ test "integration E2E TUI-NAV-001.I8 Shift+Tab reverse-cycles every modal tab, m
     try feedBytes(&router, "\x1b");
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 
-    // Secrets: Shift+Tab reverse-cycles mode and fields in the Add form.
+    // Secrets: Shift+Tab reverse-cycles fields in the Add form without mutating the mode.
     try feedBytes(&router, "\x1bm");
     try feedBytes(&router, "s");
     try expectEqual(tui.focus.DialogKind.secrets, router.focus.dialog.?.kind);
@@ -3156,9 +3156,20 @@ test "integration E2E TUI-NAV-001.I8 Shift+Tab reverse-cycles every modal tab, m
     try expectEqual(secrets.dialog.Layer.add_form, session_secrets.dialog.?.layer);
     try expectEqual(secrets.dialog.AddField.service, session_secrets.dialog.?.form.field);
     try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddMode.static, session_secrets.dialog.?.form.mode);
+    try expectEqual(secrets.dialog.AddField.mode, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddField.secret, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddField.service, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\t\tc");
+    try expectEqual(secrets.dialog.AddMode.command, session_secrets.dialog.?.form.mode);
+    try expectEqual(secrets.dialog.AddField.service, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
     try expectEqual(secrets.dialog.AddMode.command, session_secrets.dialog.?.form.mode);
     try expectEqual(secrets.dialog.AddField.mode, session_secrets.dialog.?.form.field);
     try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddMode.command, session_secrets.dialog.?.form.mode);
     try expectEqual(secrets.dialog.AddField.refresh, session_secrets.dialog.?.form.field);
     try feedBytes(&router, "\x1b[Z");
     try expectEqual(secrets.dialog.AddField.command, session_secrets.dialog.?.form.field);

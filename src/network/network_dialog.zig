@@ -484,6 +484,7 @@ pub const NetworkDialog = struct {
 
     /// Apply a live blocked-connection event to the connection list without
     /// waiting for a full backend refresh.
+    /// @implements(NET-APR-002.I2#ba7a5fd9)
     fn applyLiveBlockedEvent(
         self: *NetworkDialog,
         raw_host: []const u8,
@@ -2654,6 +2655,7 @@ const ApprovalsJob = struct {
 /// Session-scoped dialog controller implementing the `tui.session.DialogProvider`
 /// vtable for the Approvals and Network modals.
 /// @implements(NET-IN-001#94a69b9d)
+/// @implements(NET-APR-002#9553f18d)
 /// @implements(NET-POL-001.I7#f2e474de)
 pub const SessionDialogs = struct {
     allocator: ?std.mem.Allocator = null,
@@ -3684,6 +3686,8 @@ pub const SessionDialogs = struct {
         _ = host;
     }
 
+    /// @implements(NET-APR-002.I2#ba7a5fd9)
+    /// @implements(NET-APR-002.I4#359899c1)
     fn event(self: *SessionDialogs, host: *tui.session.DialogHost, ev: *const sandbox.backend.Event) void {
         const is_blocked = std.mem.eql(u8, ev.event_type, "network.blocked") or
             (std.mem.eql(u8, ev.event_type, "policy.network") and
@@ -3708,6 +3712,8 @@ pub const SessionDialogs = struct {
         }
     }
 
+    /// @implements(NET-APR-002.I1#4f017c96)
+    /// @implements(NET-APR-002.I3#099f05f2)
     fn syncLiveDialogs(self: *SessionDialogs, host: *tui.session.DialogHost, summary: sandbox.resync.Summary) void {
         if (summary.approval_epoch != self.last_approval_epoch) {
             var synced = true;
@@ -5394,6 +5400,7 @@ test "NET-POL-001.E2 quick confirm draw preserves cells after draw_fn returns an
 
 test "NET-IN-001 shifted host keys route through Router feedHostBytes to OverlayState and SessionDialogs" {
     // @test(NET-IN-001#94a69b9d)
+    // @test(NET-APR-002.I4#359899c1)
     // @test(NET-NTF-001.I5#fb24092c)
     // @test(NET-POL-001.I3#6b8b9d92)
     const allocator = std.testing.allocator;
@@ -7436,6 +7443,8 @@ test "NET-POL-001.I8 TUI-NAV-001.I8 NetworkDialog Shift+Tab reverse-cycles tabs 
 }
 
 test "SessionDialogs live-syncs open approvals and network dialogs from worker updates" {
+    // @test(NET-APR-002.I1#4f017c96)
+    // @test(NET-APR-002.I3#099f05f2)
     const allocator = std.testing.allocator;
     const one_approval =
         "[{\"id\":\"apr-1\",\"title\":\"First\",\"sandbox_name\":\"claude-demo\",\"options\":[{\"id\":\"allow-1\",\"label\":\"Allow\"},{\"id\":\"dismiss-1\",\"label\":\"Dismiss\"}]}]";
@@ -7523,6 +7532,7 @@ test "SessionDialogs live-syncs open approvals and network dialogs from worker u
 }
 
 test "SessionDialogs live blocked events update an open Network dialog connection list" {
+    // @test(NET-APR-002.I2#ba7a5fd9)
     const allocator = std.testing.allocator;
     var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
         .policy_ls_json = "{\"rules\":[]}",

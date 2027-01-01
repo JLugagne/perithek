@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:91ac506701eaa67d952027ed0e2d0428ac8fc628f1b390e819a24362be094dfe
+code_hash: sha256:c932a7043632ff726bd64e4f4793b26d2a71633d0a2cda4c3207dca2ed69074c
 ---
 
 # Perithek — Domain Architecture & Module Wiring
@@ -59,7 +59,7 @@ Perithek organizes production code into 8 domain modules under `src/` whose impo
   - `src/folders/templates.zig` & `src/folders/template_dialog.zig` — alphabetical template discovery/`materialize` (`FLD-TPL-001`), startup picker implementing `terminal.cli.TemplatePicker` (CSI `Z`/Shift+Tab mode toggle), and `e` shortcut into the WYSIWYG editor.
   - `src/folders/recreate.zig` — 6-step hot recreation state machine (`Step`, `Context`, `State`, `runOneStep`, `run`, `writeLocalMounts`, `FLD-REC-001`).
   - `src/folders/folders_dialog.zig` — `FoldersDialog` (`root`/`add_form`/`confirm_recreate`/`recreating`/`recovery_error`, forward/retreat mount form fields), `FoldersDialogRenderer`, and `SessionFoldersDialog` (`[f]`, `FLD-IN-001`).
-  - `src/folders/editor_model.zig` & `src/folders/editor_dialog.zig` — pure `EditorModel` live YAML preview + four-section WYSIWYG state machine (`FLD-EDT-001`), Tab/Shift+Tab section and sub-form cycling with directional selector cycling, Runtime sub-tabs via Left/Right/`h`/`l`/`[`/`]` with footer hint, native `vaxis` side-by-side renderer with template initialization view, unsaved guard, skills overlay, standalone `perithek edit [path]` (`runStandaloneEditor`, `envEditor()`), and `SessionEditorDialog` (`[e]`) routing creation changes through the confirmed `FLD-REC-001` recreation prompt (with `s` save-only for next launch) and sidecar-only edits through `FLD-POL-001` live policy sync.
+  - `src/folders/editor_model.zig` & `src/folders/editor_dialog.zig` — pure `EditorModel` live YAML preview + four-section WYSIWYG state machine (`FLD-EDT-001`), profile picker backed by `sbx policy profile ls` with manual-entry/unset fallback, read-only effective sbx network rule rows (`sbx: default|kit|global|org|sandbox`) merged after declarative/inherited policies, Tab/Shift+Tab section and sub-form cycling with directional selector cycling, Runtime sub-tabs via Left/Right/`h`/`l`/`[`/`]` with footer hint, native `vaxis` side-by-side renderer with template initialization view, unsaved guard, skills overlay, standalone `perithek edit [path]` (`runStandaloneEditor`, `envEditor()`), and `SessionEditorDialog` (`[e]`) routing creation changes through the confirmed `FLD-REC-001` recreation prompt (with `s` save-only for next launch) and sidecar-only edits through `FLD-POL-001` live policy sync.
 - `network` (`src/network/mod.zig`, imports `vaxis`):
   - `src/network/approvals.zig` & `src/network/notifications.zig` — `ApprovalStore`/`ApprovalItem` (`NET-APR-001`, multi-select checklist, `approveBatch`/`dismissBatch`/`BatchOutcome`, `success()` feedback) and deduplicating `NotificationFeed` (`NET-NTF-001`).
   - `src/network/notifs_dialog.zig` & `src/network/policy.zig` — `NotifsDialog`/`NotifsDialogRenderer` (`Key.space`), `RuleScope`, `ruleBelongsToSandbox`/`ruleMatchesHost`/`isImplicitFallbackDeny`, outer-deny shadowing, and rule actions (`NET-POL-001`).

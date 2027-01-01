@@ -357,10 +357,7 @@ pub const SecretsDialog = struct {
 
     fn advanceAddField(self: *SecretsDialog) void {
         switch (self.form.field) {
-            .mode => {
-                self.form.toggleMode();
-                self.form.field = .service;
-            },
+            .mode => self.form.field = .service,
             .service => self.form.field = if (self.form.mode == .static) .secret else .command,
             .secret => self.form.field = .mode,
             .command => self.form.field = .refresh,
@@ -371,10 +368,7 @@ pub const SecretsDialog = struct {
     fn retreatAddField(self: *SecretsDialog) void {
         switch (self.form.field) {
             .mode => self.form.field = if (self.form.mode == .static) .secret else .refresh,
-            .service => {
-                self.form.toggleMode();
-                self.form.field = .mode;
-            },
+            .service => self.form.field = .mode,
             .secret => self.form.field = .service,
             .command => self.form.field = .service,
             .refresh => self.form.field = .command,
@@ -416,7 +410,8 @@ pub const SecretsDialog = struct {
                     };
                 }
             },
-            .up, .down, .page_up, .page_down, .left, .right => {},
+            .left, .right => if (self.form.field == .mode) self.form.toggleMode(),
+            .up, .down, .page_up, .page_down => {},
         }
     }
 
@@ -985,7 +980,7 @@ pub const SecretsDialogRenderer = struct {
                 const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
-                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Tab next/toggle  Enter submit  Esc cancel";
+                const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Tab next  Space/Left/Right mode  Enter submit  Esc cancel";
                 _ = drawCleanText(
                     win,
                     inner_x,
@@ -2163,7 +2158,7 @@ test "CRT-MGT-001.I2 I3 static dialog flow masks input, confirms overwrite, and 
     try std.testing.expectEqual(Layer.root, dialog.layer);
 }
 
-test "CRT-MGT-001.S3 I5 I6 command dialog flow warns, switches mode with Tab, and persists" {
+test "CRT-MGT-001.S3 I5 I6 command dialog flow warns, switches mode explicitly, and persists" {
     // @test(CRT-MGT-001.S3#811d5913)
     // @test(CRT-MGT-001.I5#79c2b638)
     // @test(CRT-MGT-001.I6#619c4b9b)
@@ -2197,7 +2192,14 @@ test "CRT-MGT-001.S3 I5 I6 command dialog flow warns, switches mode with Tab, an
     try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
     try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
     try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    // Tab navigation preserves the selected mode; leaving Mode must not toggle it.
     try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, backend.asBackend());
     try std.testing.expectEqual(AddMode.command, dialog.form.mode);
     try std.testing.expectEqual(AddField.service, dialog.form.field);
     try std.testing.expectEqualStrings("github", dialog.form.service());
@@ -2207,6 +2209,18 @@ test "CRT-MGT-001.S3 I5 I6 command dialog flow warns, switches mode with Tab, an
     try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
     try std.testing.expectEqual(AddField.refresh, dialog.form.field);
     try typeText(&dialog, backend.asBackend(), "30m");
+    // Cycling forward and backward through the form keeps command mode active.
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.refresh, dialog.form.field);
 
     var renderer = SecretsDialogRenderer.init(allocator);
     defer renderer.deinit();
@@ -2344,8 +2358,10 @@ test "CRT-MGT-001.E1 E2 E3 dialog errors wipe secret, sanitize backend errors, a
     try typeText(&bad_dialog, backend.asBackend(), "github");
     try bad_dialog.handleKey(.tab, .host_user_key, backend.asBackend());
     try bad_dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.mode, bad_dialog.form.field);
+    try bad_dialog.handleKey(.{ .char = 'c' }, .host_user_key, backend.asBackend());
     try bad_dialog.handleKey(.tab, .host_user_key, backend.asBackend());
-    try bad_dialog.handleKey(.tab, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(AddField.command, bad_dialog.form.field);
     try typeText(&bad_dialog, backend.asBackend(), "/usr/bin/true");
     try bad_dialog.handleKey(.tab, .host_user_key, backend.asBackend());
     try typeText(&bad_dialog, backend.asBackend(), "5m");
@@ -2924,9 +2940,41 @@ const GatedSecretsBackend = struct {
     rm_entered: std.atomic.Value(usize) = .init(0),
     set_calls: std.atomic.Value(usize) = .init(0),
     rm_calls: std.atomic.Value(usize) = .init(0),
+    last_service_buf: [128]u8 = @splat(0),
+    last_service_len: usize = 0,
+    last_command_buf: [512]u8 = @splat(0),
+    last_command_len: usize = 0,
+    last_refresh_buf: [32]u8 = @splat(0),
+    last_refresh_len: usize = 0,
+    last_secret_buf: [4096]u8 = @splat(0),
+    last_secret_len: usize = 0,
+    had_secret: bool = false,
+    last_force: bool = false,
 
     fn from(ctx: ?*anyopaque) *GatedSecretsBackend {
         return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn copySlice(dest: []u8, dest_len: *usize, src: []const u8) void {
+        const n = @min(src.len, dest.len);
+        @memcpy(dest[0..n], src[0..n]);
+        dest_len.* = n;
+    }
+
+    fn lastService(self: *const GatedSecretsBackend) []const u8 {
+        return self.last_service_buf[0..self.last_service_len];
+    }
+
+    fn lastCommand(self: *const GatedSecretsBackend) []const u8 {
+        return self.last_command_buf[0..self.last_command_len];
+    }
+
+    fn lastRefresh(self: *const GatedSecretsBackend) []const u8 {
+        return self.last_refresh_buf[0..self.last_refresh_len];
+    }
+
+    fn lastSecret(self: *const GatedSecretsBackend) []const u8 {
+        return self.last_secret_buf[0..self.last_secret_len];
     }
 
     fn asBackend(self: *GatedSecretsBackend) sandbox.backend.SbxBackend {
@@ -2965,9 +3013,19 @@ const GatedSecretsBackend = struct {
         const items = sandbox.json_parsers.parseSecretLs(allocator, self.secrets_json) catch return .{ .err = .{ .kind = .malformed_json } };
         return .{ .ok = items };
     }
-    fn setSecret(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: sandbox.backend.SetSecretOptions, secret: ?*security.secret_buf.DefaultSecretBuffer) sandbox.backend.Outcome(void) {
+    fn setSecret(ctx: ?*anyopaque, _: std.mem.Allocator, service: []const u8, options: sandbox.backend.SetSecretOptions, secret: ?*security.secret_buf.DefaultSecretBuffer) sandbox.backend.Outcome(void) {
         const self = from(ctx);
         defer if (secret) |buf| buf.wipe();
+        copySlice(&self.last_service_buf, &self.last_service_len, service);
+        copySlice(&self.last_command_buf, &self.last_command_len, options.command orelse "");
+        copySlice(&self.last_refresh_buf, &self.last_refresh_len, options.refresh orelse "");
+        self.had_secret = secret != null;
+        self.last_force = options.force;
+        if (secret) |buf| {
+            copySlice(&self.last_secret_buf, &self.last_secret_len, buf.slice());
+        } else {
+            self.last_secret_len = 0;
+        }
         _ = self.set_entered.fetchAdd(1, .acq_rel);
         waitFlag(&self.gate_set);
         _ = self.set_calls.fetchAdd(1, .acq_rel);
@@ -3124,12 +3182,46 @@ test "SessionSecretsDialog async loader displays live progress for load, add, an
     gated.gate_set.store(true, .release);
     try tickSecretsUntilIdle(provider, &host, &controller);
     try std.testing.expectEqual(@as(usize, 1), gated.set_calls.load(.acquire));
+    try std.testing.expectEqualStrings("github", gated.lastService());
+    try std.testing.expect(gated.had_secret);
+    try std.testing.expectEqualStrings("super-secret-token", gated.lastSecret());
+    try std.testing.expectEqualStrings("", gated.lastCommand());
     try std.testing.expectEqual(Layer.root, controller.dialog.?.layer);
     try std.testing.expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .secrets));
     {
         const text = try screenText(allocator, &screen);
         defer allocator.free(text);
         try std.testing.expect(std.mem.indexOf(u8, text, "\u{2713} Saved secret 'github'") != null);
+    }
+
+    // 2b. Adding a command secret sends --command metadata (no stdin buffer) and persists it.
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'a' });
+    provider.vtable.paste.?(provider.ctx, &host, .secrets, "openai");
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.tab });
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.tab });
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = 'c' });
+    try std.testing.expectEqual(AddMode.command, controller.dialog.?.form.mode);
+    try std.testing.expectEqual(AddField.service, controller.dialog.?.form.field);
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.tab });
+    provider.vtable.paste.?(provider.ctx, &host, .secrets, "/usr/bin/true auth token");
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.tab });
+    provider.vtable.paste.?(provider.ctx, &host, .secrets, "30m");
+    provider.vtable.key.?(provider.ctx, &host, .secrets, .{ .codepoint = vaxis.Key.enter });
+    try waitSecretsAtomic(&gated.set_entered, 2);
+    try tickSecretsUntilIdle(provider, &host, &controller);
+    try std.testing.expectEqual(@as(usize, 2), gated.set_calls.load(.acquire));
+    try std.testing.expectEqualStrings("openai", gated.lastService());
+    try std.testing.expectEqualStrings("/usr/bin/true auth token", gated.lastCommand());
+    try std.testing.expectEqualStrings("30m", gated.lastRefresh());
+    try std.testing.expect(!gated.had_secret);
+    try std.testing.expect(!gated.last_force);
+    try std.testing.expectEqual(Layer.root, controller.dialog.?.layer);
+    {
+        const after_command = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(65536));
+        defer allocator.free(after_command);
+        try std.testing.expect(std.mem.indexOf(u8, after_command, "openai:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, after_command, "command: /usr/bin/true auth token") != null);
+        try std.testing.expect(std.mem.indexOf(u8, after_command, "refresh: 30m") != null);
     }
 
     // 3. Deleting a secret shows loader in confirm modal, then returns to root with success.
@@ -3315,7 +3407,8 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog page navigation and renderer 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
 }
 
-test "CRT-MGT-001.I11 TUI-NAV-001.I8 SecretsDialog Shift+Tab reverse-cycles add form mode and fields with authz" {
+test "CRT-MGT-001.I11 TUI-NAV-001.I8 SecretsDialog Shift+Tab reverse-cycles fields without mutating mode and authz" {
+    // @test(CRT-MGT-001.I11#d08576d5)
     // @test(TUI-NAV-001.I8#020bb9bb)
     const allocator = std.testing.allocator;
     var backend = DialogBackend.init(allocator);
@@ -3332,16 +3425,7 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I8 SecretsDialog Shift+Tab reverse-cycles add 
     try std.testing.expectEqual(AddMode.static, dialog.form.mode);
     try typeText(&dialog, sx, "svc");
 
-    // Reverse cycle walks the full 8-state form cycle backwards, preserving service text.
-    try dialog.handleKey(.shift_tab, .host_user_key, sx);
-    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
-    try std.testing.expectEqual(AddField.mode, dialog.form.field);
-    try dialog.handleKey(.shift_tab, .host_user_key, sx);
-    try std.testing.expectEqual(AddField.refresh, dialog.form.field);
-    try dialog.handleKey(.shift_tab, .host_user_key, sx);
-    try std.testing.expectEqual(AddField.command, dialog.form.field);
-    try dialog.handleKey(.shift_tab, .host_user_key, sx);
-    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    // Reverse cycle walks static fields backwards without changing mode.
     try dialog.handleKey(.shift_tab, .host_user_key, sx);
     try std.testing.expectEqual(AddMode.static, dialog.form.mode);
     try std.testing.expectEqual(AddField.mode, dialog.form.field);
@@ -3355,14 +3439,36 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I8 SecretsDialog Shift+Tab reverse-cycles add 
     try std.testing.expectEqual(AddField.secret, dialog.form.field);
     try dialog.handleKey(.tab, .host_user_key, sx);
     try std.testing.expectEqual(AddField.mode, dialog.form.field);
-    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.{ .char = 'c' }, .host_user_key, sx);
     try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try std.testing.expectEqualStrings("svc", dialog.form.service());
+
+    // Command mode reverse cycle walks command, refresh, and mode backwards.
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.refresh, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.command, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try dialog.handleKey(.left, .host_user_key, sx);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.left, .host_user_key, sx);
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
     try std.testing.expectEqual(AddField.service, dialog.form.field);
 
     try std.testing.expectError(
         error.ExplicitHostUserActionRequired,
         dialog.handleKey(.shift_tab, .daemon_event, sx),
     );
-    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
     try std.testing.expectEqual(AddField.service, dialog.form.field);
 }

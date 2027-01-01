@@ -41,6 +41,7 @@ pub const Layer = enum {
     template_init,
     editor,
     input_form,
+    profile_picker,
     unsaved_guard,
     recreation_confirm,
     policy_confirm,
@@ -172,6 +173,7 @@ pub const Options = struct {
 /// WYSIWYG editor controller with template initialization, structured forms,
 /// validation guard, and live-session recreation/policy-sync routing.
 /// @implements(FLD-EDT-001#63498bbe)
+/// @implements(FLD-EDT-002#809650dc)
 /// @implements(FLD-EDT-001.I2#8fe2699d)
 /// @implements(FLD-EDT-001.I3#899e9392)
 /// @implements(FLD-EDT-001.I7#d471c32a)
@@ -200,6 +202,10 @@ pub const EditorDialog = struct {
     backend: ?sandbox.backend.SbxBackend = null,
     local_backend: sandbox.cli_adapter.CliSbxBackend,
     sandbox_name: []u8 = &.{},
+    policy_profiles: [][]u8 = &.{},
+    profiles_loaded: bool = false,
+    profile_picker_index: usize = 0,
+    network_loaded: bool = false,
     skills_dialog: ?skills.dialog.SkillsDialog = null,
     skills_renderer: ?skills.dialog.SkillsDialogRenderer = null,
     recreate_state: recreate.State,
@@ -257,7 +263,18 @@ pub const EditorDialog = struct {
         self.workdir_basename = allocator.dupe(u8, options.workdir_basename) catch return error.OutOfMemory;
         if (options.cli_agent) |a| self.cli_agent = allocator.dupe(u8, a) catch return error.OutOfMemory;
         if (options.cli_name) |n| self.cli_name = allocator.dupe(u8, n) catch return error.OutOfMemory;
-        self.sandbox_name = allocator.dupe(u8, options.sandbox_name) catch return error.OutOfMemory;
+        var derived_name = sandbox.naming.ResolvedName{};
+        const resolved_sandbox_name = if (options.sandbox_name.len > 0)
+            options.sandbox_name
+        else if (model.name().len > 0)
+            model.name()
+        else if (options.cli_name) |n|
+            n
+        else if (options.workdir_basename.len > 0) blk: {
+            derived_name = sandbox.naming.derive(model.agent(), options.workdir_basename) catch break :blk "";
+            break :blk derived_name.slice();
+        } else "";
+        self.sandbox_name = allocator.dupe(u8, resolved_sandbox_name) catch return error.OutOfMemory;
         if (self.model.needs_initialization) {
             self.layer = .template_init;
             self.loadTemplateDiscovery() catch {};
@@ -278,8 +295,16 @@ pub const EditorDialog = struct {
         if (self.cli_agent) |a| self.allocator.free(a);
         if (self.cli_name) |n| self.allocator.free(n);
         if (self.sandbox_name.len > 0) self.allocator.free(self.sandbox_name);
+        self.clearPolicyProfiles();
         if (self.renderer) |*r| r.deinit();
         self.* = undefined;
+    }
+
+    fn clearPolicyProfiles(self: *EditorDialog) void {
+        for (self.policy_profiles) |name| self.allocator.free(name);
+        if (self.policy_profiles.len > 0) self.allocator.free(self.policy_profiles);
+        self.policy_profiles = &.{};
+        self.profiles_loaded = false;
     }
 
     pub fn close(self: *EditorDialog) void {
@@ -300,6 +325,10 @@ pub const EditorDialog = struct {
         switch (self.layer) {
             .input_form => {
                 self.form.reset();
+                self.layer = .editor;
+                self.model.clearFeedback();
+            },
+            .profile_picker => {
                 self.layer = .editor;
                 self.model.clearFeedback();
             },
@@ -634,14 +663,152 @@ pub const EditorDialog = struct {
         return inherited_idx;
     }
 
+    fn selectedEffectivePolicyIndex(self: *EditorDialog) ?usize {
+        if (self.model.section != .network or self.model.selected_row == 0) return null;
+        const before_effective = self.model.policies().total() + self.model.inheritedPolicyCount();
+        const idx = self.model.selected_row - 1;
+        if (idx < before_effective) return null;
+        const effective_idx = idx - before_effective;
+        if (effective_idx >= self.model.effectivePolicyCount()) return null;
+        return effective_idx;
+    }
+
+    fn refreshNetworkPolicies(self: *EditorDialog) Error!void {
+        self.network_loaded = true;
+        if (self.sandbox_name.len == 0) {
+            self.model.clearEffectivePolicies();
+            return;
+        }
+        security.input.validateSandboxName(self.sandbox_name) catch {
+            self.model.clearEffectivePolicies();
+            return;
+        };
+        const backend = self.effectiveBackend();
+        switch (backend.listPolicies(self.allocator, self.sandbox_name)) {
+            .ok => |rules| {
+                defer sandbox.backend.freeItems(sandbox.backend.PolicyRule, self.allocator, rules);
+                self.model.setEffectivePolicies(rules) catch return error.OutOfMemory;
+            },
+            .err => |be_val| {
+                var be = be_val;
+                be.deinit(self.allocator);
+                self.model.clearEffectivePolicies();
+            },
+        }
+    }
+
+    fn loadPolicyProfiles(self: *EditorDialog) Error!void {
+        if (self.profiles_loaded) return;
+        self.clearPolicyProfiles();
+        const backend = self.effectiveBackend();
+        switch (backend.listPolicyProfiles(self.allocator)) {
+            .ok => |items| {
+                defer sandbox.backend.freeItems(sandbox.backend.PolicyProfile, self.allocator, items);
+                var list: std.ArrayList([]u8) = .empty;
+                errdefer {
+                    for (list.items) |name| self.allocator.free(name);
+                    list.deinit(self.allocator);
+                }
+                for (items) |item| {
+                    const name = std.mem.trim(u8, item.name, " \t\r\n");
+                    if (!editor_model.EditorModel.validProfileName(name)) continue;
+                    const copy = self.allocator.dupe(u8, name) catch return error.OutOfMemory;
+                    list.append(self.allocator, copy) catch {
+                        self.allocator.free(copy);
+                        return error.OutOfMemory;
+                    };
+                }
+                self.policy_profiles = list.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+                self.profiles_loaded = true;
+            },
+            .err => |be_val| {
+                var be = be_val;
+                be.deinit(self.allocator);
+                self.profiles_loaded = true;
+            },
+        }
+    }
+
+    fn openProfilePicker(self: *EditorDialog) Error!void {
+        try self.loadPolicyProfiles();
+        if (self.policy_profiles.len == 0) {
+            self.openTextForm(.profile, self.model.optionValue("profile") orelse "");
+            return;
+        }
+        self.profile_picker_index = self.policy_profiles.len;
+        if (self.model.optionValue("profile")) |current| {
+            for (self.policy_profiles, 0..) |name, i| {
+                if (std.mem.eql(u8, name, current)) {
+                    self.profile_picker_index = i;
+                    break;
+                }
+            }
+        }
+        self.layer = .profile_picker;
+        self.model.clearFeedback();
+    }
+
+    fn profilePickerRowCount(self: *const EditorDialog) usize {
+        return self.policy_profiles.len + 2;
+    }
+
+    fn handleProfilePickerKey(self: *EditorDialog, key: Key) Error!void {
+        const total = self.profilePickerRowCount();
+        switch (key) {
+            .escape => {
+                self.layer = .editor;
+                self.model.clearFeedback();
+            },
+            .up => if (self.profile_picker_index > 0) {
+                self.profile_picker_index -= 1;
+            },
+            .down => if (self.profile_picker_index + 1 < total) {
+                self.profile_picker_index += 1;
+            },
+            .page_up => self.profile_picker_index = 0,
+            .page_down => self.profile_picker_index = total - 1,
+            .enter => try self.applyProfilePickerSelection(),
+            .char => |ch| switch (ch) {
+                'j' => if (self.profile_picker_index + 1 < total) {
+                    self.profile_picker_index += 1;
+                },
+                'k' => if (self.profile_picker_index > 0) {
+                    self.profile_picker_index -= 1;
+                },
+                'm' => self.openTextForm(.profile, self.model.optionValue("profile") orelse ""),
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn applyProfilePickerSelection(self: *EditorDialog) Error!void {
+        const idx = self.profile_picker_index;
+        if (idx < self.policy_profiles.len) {
+            self.model.setOptionValue("profile", self.policy_profiles[idx]) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            };
+        } else if (idx == self.policy_profiles.len) {
+            self.openTextForm(.profile, self.model.optionValue("profile") orelse "");
+            return;
+        } else {
+            self.model.setOptionValue("profile", "") catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            };
+        }
+        if (self.model.inlineError() == null) self.layer = .editor;
+    }
+
     fn handleEditorKey(self: *EditorDialog, key: Key) Error!void {
         switch (key) {
             .tab => {
                 self.model.nextSection();
+                if (self.model.section == .network) try self.refreshNetworkPolicies();
                 return;
             },
             .backtab => {
                 self.model.prevSection();
+                if (self.model.section == .network) try self.refreshNetworkPolicies();
                 return;
             },
             .escape => {
@@ -714,6 +881,7 @@ pub const EditorDialog = struct {
             .char => |ch| {
                 if (ch >= '1' and ch <= '4') {
                     self.model.selectSection(editor_model.Section.fromIndex(ch - '1'));
+                    if (self.model.section == .network) try self.refreshNetworkPolicies();
                     return;
                 }
                 switch (ch) {
@@ -795,15 +963,20 @@ pub const EditorDialog = struct {
                         _ = self.model.removePolicy(idx);
                     } else if (self.selectedInheritedPolicyIndex() != null) {
                         self.model.failExternal("inherited template policy is read-only");
+                    } else if (self.selectedEffectivePolicyIndex() != null) {
+                        self.model.failExternal("sbx policy rule is read-only");
                     }
                 } else if (ch == 'i') {
                     const count = self.model.importPolicies(self.effectiveBackend(), self.sandbox_name) catch 0;
                     _ = count;
+                    try self.refreshNetworkPolicies();
                 } else if (ch == 'r' or ch == 'e') {
                     if (self.selectedPolicyIndex()) |idx| {
                         self.model.togglePolicy(idx) catch {};
                     } else if (self.selectedInheritedPolicyIndex() != null) {
                         self.model.failExternal("inherited template policy is read-only");
+                    } else if (self.selectedEffectivePolicyIndex() != null) {
+                        self.model.failExternal("sbx policy rule is read-only");
                     }
                 }
             },
@@ -865,7 +1038,13 @@ pub const EditorDialog = struct {
         } else if (self.model.section == .identity and self.model.selected_row == 4) {
             self.model.toggleWorkspaceClone() catch {};
         } else if (self.model.section == .network) {
-            if (self.selectedPolicyIndex()) |idx| self.model.togglePolicy(idx) catch {};
+            if (self.selectedPolicyIndex()) |idx| {
+                self.model.togglePolicy(idx) catch {};
+            } else if (self.selectedInheritedPolicyIndex() != null) {
+                self.model.failExternal("inherited template policy is read-only");
+            } else if (self.selectedEffectivePolicyIndex() != null) {
+                self.model.failExternal("sbx policy rule is read-only");
+            }
         }
     }
 
@@ -894,7 +1073,7 @@ pub const EditorDialog = struct {
                 1 => if (!space_only) self.openTextForm(.memory, self.model.optionValue("memory") orelse ""),
                 2 => self.model.cycleSkillsMode() catch {},
                 3 => try self.openSkillsOverlay(),
-                4 => if (!space_only) self.openTextForm(.profile, self.model.optionValue("profile") orelse ""),
+                4 => try self.openProfilePicker(),
                 5 => self.model.cyclePullPolicy() catch {},
                 6 => if (!space_only) self.openTextForm(.template_image, self.model.optionValue("template") orelse ""),
                 7 => self.model.toggleFuse() catch {},
@@ -902,10 +1081,14 @@ pub const EditorDialog = struct {
                 else => {},
             },
             .network => {
-                if (self.selectedPolicyIndex()) |idx| {
+                if (row == 0) {
+                    if (!space_only) try self.openProfilePicker();
+                } else if (self.selectedPolicyIndex()) |idx| {
                     self.model.togglePolicy(idx) catch {};
                 } else if (self.selectedInheritedPolicyIndex() != null) {
                     self.model.failExternal("inherited template policy is read-only");
+                } else if (self.selectedEffectivePolicyIndex() != null) {
+                    self.model.failExternal("sbx policy rule is read-only");
                 }
             },
             .runtime => {},
@@ -968,6 +1151,7 @@ pub const EditorDialog = struct {
         }
     }
 
+    /// @implements(FLD-EDT-002.I1#381bf1c8)
     fn handleRecreationConfirm(self: *EditorDialog, key: Key, host: ?*tui.session.DialogHost) Error!void {
         switch (key) {
             .escape => {
@@ -988,6 +1172,8 @@ pub const EditorDialog = struct {
         }
     }
 
+    /// @implements(FLD-EDT-002.I2#79fc9e62)
+    /// @implements(FLD-EDT-002.I3#1b5d261b)
     fn saveWithoutRecreation(self: *EditorDialog) Error!void {
         self.model.saveAll() catch {
             self.layer = .editor;
@@ -1176,6 +1362,7 @@ pub const EditorDialog = struct {
             .template_init => try self.handleTemplateInitKey(key),
             .editor => try self.handleEditorKey(key),
             .input_form => try self.handleFormKey(key),
+            .profile_picker => try self.handleProfilePickerKey(key),
             .unsaved_guard => try self.handleUnsavedGuard(key, host),
             .recreation_confirm => try self.handleRecreationConfirm(key, host),
             .policy_confirm => try self.handlePolicyConfirm(key, host),
@@ -1747,6 +1934,7 @@ pub const EditorDialogRenderer = struct {
                     };
                 }
                 const inherited = model.inheritedPolicies();
+                const inherited_total: usize = if (inherited) |inh| inh.total() else 0;
                 if (inherited) |inh| {
                     const ipidx = pidx - local_total;
                     if (ipidx < inh.total()) {
@@ -1760,6 +1948,18 @@ pub const EditorDialogRenderer = struct {
                             .dim = true,
                         };
                     }
+                }
+                const effective = model.effectivePolicies();
+                const eidx = pidx - local_total - inherited_total;
+                if (eidx < effective.len) {
+                    const eff_pol = effective[eidx];
+                    const decision: []const u8 = if (eff_pol.allow) "[ALLOW]" else "[DENY]";
+                    const clean_host = try clean(arena, eff_pol.host);
+                    return .{
+                        .text = std.fmt.allocPrint(arena, "{s}{s} {s}  ({s})", .{ marker, decision, clean_host, eff_pol.source }) catch return error.OutOfMemory,
+                        .fg = if (eff_pol.allow) theme.success else theme.danger,
+                        .dim = true,
+                    };
                 }
                 return .{ .text = marker, .fg = theme.text_primary };
             },
@@ -2042,6 +2242,42 @@ pub const EditorDialogRenderer = struct {
         _ = drawText(box, 2, box.height - 2, "Tab/Shift+Tab field \u{00B7} Enter commit \u{00B7} Esc cancel", box.width - 4, theme.text_secondary, bg, false, false);
     }
 
+    fn drawProfilePicker(self: *EditorDialogRenderer, win: vaxis.Window, dialog: *EditorDialog, arena: std.mem.Allocator, theme: tui.tokens.Theme) Error!void {
+        _ = self;
+        const bg = theme.surface_panel;
+        const box = drawModalBox(win, theme.border_dialog, bg, "Select Policy Profile") orelse return;
+        const total = dialog.profilePickerRowCount();
+        const list_rows: usize = if (box.height > 7) box.height - 7 else 1;
+        const selected = @min(dialog.profile_picker_index, total - 1);
+        const start = if (total > list_rows and selected >= list_rows)
+            @min(selected - list_rows + 1, total - list_rows)
+        else
+            0;
+        var idx: usize = 0;
+        while (idx < list_rows and start + idx < total) : (idx += 1) {
+            const row_idx = start + idx;
+            const is_selected = row_idx == selected;
+            const marker: []const u8 = if (is_selected) "\u{25B8} " else "  ";
+            if (row_idx < dialog.policy_profiles.len) {
+                const clean_name = try clean(arena, dialog.policy_profiles[row_idx]);
+                const line = std.fmt.allocPrint(arena, "{s}{s}", .{ marker, clean_name }) catch return error.OutOfMemory;
+                drawSelectableRow(box, arena, 2, 2 + @as(u16, @intCast(idx)), box.width - 4, is_selected, line, if (is_selected) theme.accent else theme.text_primary, bg, theme, is_selected, false);
+            } else if (row_idx == dialog.policy_profiles.len) {
+                const line = std.fmt.allocPrint(arena, "{s}(manual entry...)", .{marker}) catch return error.OutOfMemory;
+                drawSelectableRow(box, arena, 2, 2 + @as(u16, @intCast(idx)), box.width - 4, is_selected, line, if (is_selected) theme.accent else theme.text_secondary, bg, theme, is_selected, true);
+            } else {
+                const line = std.fmt.allocPrint(arena, "{s}(unset)", .{marker}) catch return error.OutOfMemory;
+                drawSelectableRow(box, arena, 2, 2 + @as(u16, @intCast(idx)), box.width - 4, is_selected, line, if (is_selected) theme.accent else theme.text_secondary, bg, theme, is_selected, true);
+            }
+        }
+        if (dialog.model.inlineError()) |err_text| {
+            const ce = try clean(arena, err_text);
+            _ = drawText(box, 2, box.height - 4, ce, box.width - 4, theme.danger, bg, true, false);
+        }
+        _ = drawText(box, 2, box.height - 3, "Profiles from sbx policy profile ls --no-input --json", box.width - 4, theme.text_secondary, bg, false, false);
+        _ = drawText(box, 2, box.height - 2, "Up/Down or j/k select \u{00B7} Enter apply \u{00B7} m manual \u{00B7} Esc cancel", box.width - 4, theme.accent, bg, true, false);
+    }
+
     fn drawGuard(self: *EditorDialogRenderer, win: vaxis.Window, arena: std.mem.Allocator, theme: tui.tokens.Theme) Error!void {
         _ = self;
         _ = arena;
@@ -2164,6 +2400,7 @@ pub const EditorDialogRenderer = struct {
         try self.drawEditorBase(win, dialog, arena, theme);
         switch (dialog.layer) {
             .input_form => try self.drawInputForm(win, dialog, arena, theme),
+            .profile_picker => try self.drawProfilePicker(win, dialog, arena, theme),
             .unsaved_guard => try self.drawGuard(win, arena, theme),
             .recreation_confirm => try self.drawRecreationConfirm(win, arena, theme),
             .policy_confirm => try self.drawPolicyConfirm(win, dialog, arena, theme),
@@ -2760,7 +2997,7 @@ pub const SessionEditorDialog = struct {
         return switch (dialog.layer) {
             .editor => if (dialog.model.isDirty()) .nested else .root,
             .template_init => .root,
-            .input_form => .sub_form,
+            .input_form, .profile_picker => .sub_form,
             .unsaved_guard, .recreation_confirm, .policy_confirm, .skills_overlay => .confirm,
             .recreating => .recreating,
             .recovery_error => .recovery_error,
@@ -3367,8 +3604,11 @@ test "FLD-EDT-001.I8 S3 in-session creation change opens recreation confirmation
     try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 }
 
-test "FLD-EDT-001.I8 save-only recreation prompt writes files without recreating and applies next launch" {
+test "FLD-EDT-001.I8 FLD-EDT-002 save-only recreation prompt writes both files without recreating and applies next launch" {
     // @test(FLD-EDT-001.I8#a099d713)
+    // @test(FLD-EDT-002.I1#381bf1c8)
+    // @test(FLD-EDT-002.I2#79fc9e62)
+    // @test(FLD-EDT-002.I3#1b5d261b)
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3376,14 +3616,20 @@ test "FLD-EDT-001.I8 save-only recreation prompt writes files without recreating
     defer allocator.free(local);
     const original = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = original });
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .approvals_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+    });
 
     var dialog = try EditorDialog.init(allocator, std.testing.io, .{
         .io = std.testing.io,
         .local_path = local,
         .session_mode = true,
         .sandbox_name = "demo",
+        .backend = fake.asBackend(),
     });
     defer dialog.deinit();
+    try dialog.model.addPolicy(.allow, "api.openai.com");
     try dialog.model.addEnvVar("FOO", "bar");
     try dialog.handleKey(.ctrl_s, .host_user_key, null);
     try expectEqual(Layer.recreation_confirm, dialog.layer);
@@ -3400,8 +3646,16 @@ test "FLD-EDT-001.I8 save-only recreation prompt writes files without recreating
     const saved = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(4096));
     defer allocator.free(saved);
     try expect(std.mem.indexOf(u8, saved, "FOO: bar") != null);
+    const side = try tmp.dir.readFileAlloc(std.testing.io, ".perithek.yaml", allocator, .limited(4096));
+    defer allocator.free(side);
+    try expect(std.mem.indexOf(u8, side, "api.openai.com") != null);
     try expect(dialog.model.notice() != null);
     try expect(std.mem.indexOf(u8, dialog.model.notice().?, "next launch") != null);
+    for (dialog.model.notice().?) |ch| try expect(ch >= 0x20 or ch == '\n');
+    try expectEqual(@as(usize, 0), fake.allow_calls);
+    try expectEqual(@as(usize, 0), fake.deny_calls);
+    try expectEqual(@as(usize, 0), fake.environment_removals);
+    try expectEqual(@as(usize, 0), fake.environment_runs);
 
     // Save-only during Save & Close closes the editor without recreation.
     try dialog.model.addEnvVar("BAZ", "qux");
@@ -3412,6 +3666,8 @@ test "FLD-EDT-001.I8 save-only recreation prompt writes files without recreating
     try expectEqual(Layer.editor, dialog.layer);
     try expect(dialog.close_requested);
     try expect(!dialog.close_after_save);
+    try expectEqual(@as(usize, 0), fake.environment_removals);
+    try expectEqual(@as(usize, 0), fake.allow_calls);
 }
 
 test "FLD-EDT-001.I8 FLD-REC-001.E2 step-3 failure leaves sbxenv.yaml untouched and retry saves at step 4" {
@@ -4188,4 +4444,149 @@ test "FLD-EDT-001.I3 TUI-NAV-001.I8 template init Shift+Tab reverse-toggles over
     try expectEqual(templates.Mode.override, dialog.template_mode);
     try dialog.handleKey(.tab, .host_user_key, null);
     try expectEqual(templates.Mode.copy, dialog.template_mode);
+}
+
+test "FLD-EDT-001.I3 profile picker lists sbx profiles and applies selection" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(FLD-EDT-001.I9#cf3ad5cb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_profiles_json = "{\"profiles\":[{\"name\":\"developer\"},{\"name\":\"reviewer\"}]}",
+    });
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local,
+        .backend = fake.asBackend(),
+        .sandbox_name = "demo",
+    });
+    defer dialog.deinit();
+    dialog.model.selectSection(.options);
+    dialog.model.selected_row = 4;
+
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.profile_picker, dialog.layer);
+    try expectEqual(@as(usize, 1), fake.policy_profile_list_calls);
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 24, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(rootWindow(&screen));
+    try expect(try screenContains(allocator, &screen, "Select Policy Profile"));
+    try expect(try screenContains(allocator, &screen, "developer"));
+    try expect(try screenContains(allocator, &screen, "reviewer"));
+    try expect(try screenContains(allocator, &screen, "(manual entry...)"));
+    try expect(try screenContains(allocator, &screen, "(unset)"));
+
+    // Initial picker row is manual entry; Up selects reviewer.
+    try dialog.handleKey(.up, .host_user_key, null);
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    try expectEqualStrings("reviewer", dialog.model.optionValue("profile").?);
+
+    // 'm' opens the manual text fallback from the picker.
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.profile_picker, dialog.layer);
+    try dialog.handleKey(.{ .char = 'm' }, .host_user_key, null);
+    try expectEqual(Layer.input_form, dialog.layer);
+    while (dialog.form.text(0).len > 0) try dialog.handleKey(.backspace, .host_user_key, null);
+    for ("custom") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, null);
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    try expectEqualStrings("custom", dialog.model.optionValue("profile").?);
+
+    // Selecting (unset) removes sandboxOptions.profile.
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.profile_picker, dialog.layer);
+    try dialog.handleKey(.down, .host_user_key, null);
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    try expect(dialog.model.optionValue("profile") == null);
+}
+
+test "FLD-EDT-001.I3 profile picker degrades to manual text form when no profiles exist" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local,
+        .backend = fake.asBackend(),
+        .sandbox_name = "demo",
+    });
+    defer dialog.deinit();
+    dialog.model.selectSection(.options);
+    dialog.model.selected_row = 4;
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.input_form, dialog.layer);
+    for ("developer") |ch| try dialog.handleKey(.{ .char = ch }, .host_user_key, null);
+    try dialog.handleKey(.enter, .host_user_key, null);
+    try expectEqual(Layer.editor, dialog.layer);
+    try expectEqualStrings("developer", dialog.model.optionValue("profile").?);
+    try expectEqual(@as(usize, 1), fake.policy_profile_list_calls);
+}
+
+test "FLD-EDT-001.I3 Network lists effective sbx rules read-only with default kit and sandbox badges" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(FLD-POL-001.I7#efcf0a0d)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const rules_json =
+        \\{"rules":[
+        \\  {"id":"default-deny-all","policy_name":"default-deny-all","scope":"global","resource_type":"network","decision":"deny","resources":["**"],"status":"active","editable":false},
+        \\  {"id":"kit-1","policy_name":"kit:demo","scope":"sandbox:demo","resource_type":"network","decision":"allow","resources":["api.github.com:443"],"status":"active","editable":false,"provenance":{"created_via":"provisioned","source":"sandboxes"}},
+        \\  {"id":"local-1","scope":"sandbox:demo","resource_type":"network","decision":"allow","resources":["custom.example.com"],"status":"active","editable":true,"provenance":{"created_via":"added"}},
+        \\  {"id":"inactive-1","scope":"sandbox:demo","resource_type":"network","decision":"allow","resources":["inactive.example.com"],"status":"inactive","editable":true},
+        \\  {"id":"fs-1","scope":"global","resource_type":"filesystem:read","decision":"allow","resources":["**"],"status":"active"}
+        \\]}
+    ;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_ls_json = rules_json });
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local,
+        .backend = fake.asBackend(),
+        .sandbox_name = "demo",
+    });
+    defer dialog.deinit();
+
+    try dialog.handleKey(.{ .char = '3' }, .host_user_key, null);
+    try expectEqual(editor_model.Section.network, dialog.model.section);
+    try expectEqual(@as(usize, 1), fake.policy_list_calls);
+    try expectEqual(@as(usize, 3), dialog.model.effectivePolicyCount());
+    try expectEqual(@as(usize, 4), dialog.model.rowCount());
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 28, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(rootWindow(&screen));
+    try expect(try screenContains(allocator, &screen, "[ALLOW] api.github.com:443"));
+    try expect(try screenContains(allocator, &screen, "(sbx: kit)"));
+    try expect(try screenContains(allocator, &screen, "[ALLOW] custom.example.com"));
+    try expect(try screenContains(allocator, &screen, "(sbx: sandbox)"));
+    try expect(try screenContains(allocator, &screen, "[DENY] **"));
+    try expect(try screenContains(allocator, &screen, "(sbx: default)"));
+
+    // Effective sbx rows are read-only.
+    dialog.model.selected_row = 1;
+    try dialog.handleKey(.{ .char = ' ' }, .host_user_key, null);
+    try expect(dialog.model.inlineError() != null);
+    try expect(std.mem.indexOf(u8, dialog.model.inlineError().?, "read-only") != null);
+
+    // Import still copies only active sandbox-scoped editable rules into .perithek.yaml.
+    try dialog.handleKey(.{ .char = 'i' }, .host_user_key, null);
+    try expectEqual(@as(usize, 1), dialog.model.policies().allow.len);
+    try expectEqualStrings("custom.example.com", dialog.model.policies().allow[0]);
+    try expectEqual(@as(usize, 3), dialog.model.effectivePolicyCount());
+    try expectEqual(@as(usize, 5), dialog.model.rowCount());
+    try expectEqual(@as(usize, 3), fake.policy_list_calls);
 }
