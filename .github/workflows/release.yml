@@ -29,14 +29,14 @@ jobs:
       PERITHEK_CACHE_DIR: ${{ github.workspace }}/.cache/perithek
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Read pinned Zig version
         id: zigver
         run: echo "version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
 
       - name: Restore shared Zig cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ env.PERITHEK_CACHE_DIR }}/zig-global
@@ -88,7 +88,7 @@ jobs:
       PERITHEK_CACHE_DIR: ${{ github.workspace }}/.cache/perithek
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -98,7 +98,7 @@ jobs:
           echo "zig_version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
 
       - name: Restore shared Zig cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ env.PERITHEK_CACHE_DIR }}/zig-global
@@ -132,7 +132,7 @@ jobs:
           ls -lh "dist/${ARCHIVE}"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: perithek-${{ matrix.asset_arch }}-${{ matrix.asset_os }}
           path: dist/*.tar.gz
@@ -147,7 +147,7 @@ jobs:
         run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -159,7 +159,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: perithek ${{ steps.meta.outputs.tag }}
