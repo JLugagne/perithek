@@ -2,8 +2,8 @@ id: TUI-NAV-001
 domain: tui
 title: Host action menu, modal dispatch, and focus protection
 status: validated
-rev: 6
-validated_hash: 83abcb64
+rev: 7
+validated_hash: 06ba5175
 glossary_hash: b11621a0
 statement: |
   The host shortcut (default Alt+M) must toggle a compact host action menu at the bottom of the screen above the status bar.
@@ -28,6 +28,8 @@ invariants:
     text: The host action menu renders as a rounded Unicode bordered panel above the status bar with no ASCII dashed border. On terminals with at least 72 columns, the menu arranges items in two columns with key, arrow separator, label, and semantic badges. Zero counters render in green or stay omitted, and a centered footer displays close and guest shortcut hints. Narrow terminals collapse the menu into one column.
   - id: TUI-NAV-001.I7
     text: Every scrollable modal dialog (Approvals and Notifs, Network Policy, Secrets, Folders, WYSIWYG sbxenv Editor, Skills, Theme, Settings, and Startup Template Picker) supports PageUp and PageDown to move selection and scroll offset by one visible page (max(1, visible_rows - 1), clamped to valid bounds).
+  - id: TUI-NAV-001.I8
+    text: Every interactive modal dialog and sub-form that advances tabs, sections, modes, or fields on Tab must cycle in the reverse direction on Shift+Tab (including CSI Z backtab and vaxis Tab with Shift modifier) across Approvals and Notifs, Network Policy, Secrets, Folders, Skills, WYSIWYG sbxenv Editor, Settings, and Startup Template Picker.
 scenarios:
   - id: TUI-NAV-001.S1
     given: Focus mode is AGENT.

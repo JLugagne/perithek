@@ -90,7 +90,7 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
   - Validates every host via `SEC-INP-001.I3`; blocks duplicates and opposite conflicts within the same file (`FLD-POL-001.E1`).
 
 #### Section `[4] Runtime` (Environment, Ports, Kits, Secrets, MCP)
-Sub-tabbed compact list view (`[` / `]` or sub-bar selector):
+Sub-tabbed compact list view (`Left`/`Right` arrows, `h`/`l`, or `[`/`]` to cycle sub-tabs; clearly hinted in the Runtime bar):
 - **`Env`**: key-value pairs (`KEY=VALUE`), add/edit/delete; warns never to place raw secrets in `env`.
 - **`Ports`**: mappings `{ sandbox, host?, hostIP?, protocol? }` (validates `1..65535` and `tcp`/`udp`); renders compact `127.0.0.1:3000 -> 3000/tcp`.
 - **`Kits`**: string refs (`org/kit:latest`) or `{ source, args? }`, add/remove.

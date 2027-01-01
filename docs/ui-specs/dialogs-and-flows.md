@@ -23,7 +23,7 @@ Compact bottom dock above the status bar opened by the configured `host shortcut
 - `[t] Theme` (active color theme badge, live preview & atomic save; `TUI-THM-001`)
 - `[Esc] Close`
 
-**Universal fast scrolling (`TUI-NAV-001.I7`)**: every scrollable modal dialog (`a`, `n`, `s`, `f`, `e`, `k`, `t`, and Startup Template Picker) handles `PageUp` and `PageDown` to jump selection and scroll offset by one visible page (`max(1, visible_rows - 1)`).
+**Universal fast scrolling & reverse Tab (`TUI-NAV-001.I7`, `I8`)**: every scrollable modal dialog (`a`, `n`, `s`, `f`, `e`, `k`, `t`, `c`, and Startup Template Picker) handles `PageUp` and `PageDown` to jump selection and scroll offset by one visible page (`max(1, visible_rows - 1)`), and every `Tab` interaction (tabs, sections, modes, and multi-field forms) cycles in reverse on **`Shift+Tab`** (both CSI `Z` backtab and `vaxis` `Tab` + `Shift`).
 
 ## 2. Notifications and Approvals Dialog (`a`, `NET-NTF-001`, `NET-APR-001`)
 - `Tab` switches focus between the pinned approvals list (top) and the notification feed (bottom).
