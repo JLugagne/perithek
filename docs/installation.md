@@ -125,7 +125,7 @@ Perithek generates shell initialization scripts and tab completions for **bash**
 
 ### Full Setup (Agent Wrappers + Completions)
 
-By default, `perithek init <shell>` defines shell functions for your configured agents (`claude` and `opencode` by default) that forward directly to `perithek run --agent <agent> -- "$@"`, along with tab completion for `perithek`:
+By default, `perithek init <shell>` defines shell functions for 15 popular coding agents (`claude`, `opencode`, `codex`, `gemini`, `copilot`, `cursor-agent`, `vibe`, `pi`, `aider`, `amp`, `cline`, `goose`, `crush`, `droid`, `qwen`) that forward directly to `perithek run --agent <agent> -- "$@"`, along with tab completion for `perithek`:
 
 **Bash** — add to `~/.bashrc`:
 ```bash
@@ -142,7 +142,7 @@ eval "$(perithek init zsh)"
 perithek init fish | source
 ```
 
-> **Tip:** To customize which agent wrapper functions `perithek init` generates (for example adding `vibe` or `pi`), set the `"agents"` list in `~/.config/perithek/config.json` (see [Host Configuration](usage.md#host-configuration-configjson)).
+> **Tip:** To customize which agent wrapper functions `perithek init` generates, set the `"agents"` list in `~/.config/perithek/config.json` (see [Host Configuration](usage.md#host-configuration-configjson)).
 >
 > **Bypassing a wrapper:** Run `command claude ...` (or `command opencode ...`) to invoke the underlying host binary directly.
 

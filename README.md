@@ -109,7 +109,7 @@ Supports Linux (`x86_64`, `aarch64`) and macOS (`x86_64`, `aarch64`) with SHA-25
 
 Update later anytime with `perithek upgrade`.
 
-### 2. Wire your shell (so `claude` and `opencode` just work)
+### 2. Wire your shell (so popular coding agents just work)
 
 ```sh
 # bash (~/.bashrc)
@@ -122,7 +122,7 @@ eval "$(perithek init zsh)"
 perithek init fish | source
 ```
 
-Prefer tab completions without wrapping `claude`/`opencode`? Pass `--no-wrappers`.
+Prefer tab completions without wrapping agent commands? Pass `--no-wrappers`.
 
 ### 3. Type your usual command
 

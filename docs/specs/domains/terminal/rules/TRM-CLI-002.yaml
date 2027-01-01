@@ -1,13 +1,13 @@
 id: TRM-CLI-002
 domain: terminal
 title: Shell init wrappers and tab completion generation
-status: validated
+status: draft
 rev: 5
 validated_hash: ac070693
 glossary_hash: 7e1ca714
 statement: |
   Perithek must provide the subcommands perithek init <shell> and perithek completion <shell> for bash, zsh, and fish.
-  Perithek init must print a shell init script with wrapper functions for each configured agent in host config (default claude and opencode) plus tab completion.
+  Perithek init must print a shell init script with wrapper functions for each configured agent in host config (15 built-in presets by default) plus tab completion.
   Perithek completion must print tab completion only.
 terms:
   - agent
@@ -17,7 +17,7 @@ invariants:
   - id: TRM-CLI-002.I1
     text: Supported shell arguments are strictly the literal values bash, zsh, and fish.
   - id: TRM-CLI-002.I2
-    text: Perithek init <shell> emits tab completion and one shell wrapper function for each validated agent in host config agents (defaulting to claude and opencode when config is absent). Each wrapper forwards arguments after "--" with shell-native array syntax ("$@" in bash/zsh, $argv in fish) when present, or invokes "perithek run --agent <agent>" alone. Direct "command <agent>" bypasses perithek, and "perithek run ..." accepts perithek flags such as --agent, -a, and --name.
+    text: Perithek init <shell> emits tab completion and one shell wrapper function for each validated agent in host config agents (defaulting to ["claude", "opencode", "codex", "gemini", "copilot", "cursor-agent", "vibe", "pi", "aider", "amp", "cline", "goose", "crush", "droid", "qwen"] when config is absent). Each wrapper forwards arguments after "--" with shell-native array syntax ("$@" in bash/zsh, $argv in fish) when present, or invokes "perithek run --agent <agent>" alone. Direct "command <agent>" bypasses perithek, and "perithek run ..." accepts perithek flags such as --agent, -a, and --name.
   - id: TRM-CLI-002.I3
     text: Perithek init <shell> supports the --no-wrappers flag to omit agent shell wrapper functions and emit tab completion only.
   - id: TRM-CLI-002.I4

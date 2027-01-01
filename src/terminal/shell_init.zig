@@ -1,6 +1,10 @@
 const std = @import("std");
 const config = @import("config");
 
+/// Default agent preset list rendered in static completion scripts and
+/// replaced by configured agents in `initScriptAlloc`.
+const default_agents_line = "claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen";
+
 /// Supported host shells for init and completion subcommands (TRM-CLI-002.I1).
 pub const Shell = enum {
     bash,
@@ -39,7 +43,7 @@ const bash_completion_script =
     \\    local flags="--help -h --version"
     \\    local run_flags="--agent -a --name --help -h --version"
     \\    local upgrade_flags="--check --version --help -h"
-    \\    local agents="claude opencode"
+    \\    local agents="claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen"
     \\    local shells="bash zsh fish"
     \\
     \\    if [[ "$prev" == "--name" ]]; then
@@ -109,7 +113,7 @@ const zsh_completion_script =
     \\    shells=(bash zsh fish)
     \\    flags=(--help -h --version)
     \\    run_flags=(--agent -a --name --help -h --version)
-    \\    agents=(claude opencode)
+    \\    agents=(claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen)
     \\
     \\    if (( CURRENT == 2 )); then
     \\        _describe 'subcommand' subcommands
@@ -169,7 +173,7 @@ const fish_completion_script =
     \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -a '(__fish_complete_path)' -d 'environment file'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l version -d 'Print version'
-    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode' -d 'Agent to launch'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen' -d 'Agent to launch'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l name -r -d 'Override sandbox name'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l version -d 'Print version'
@@ -258,8 +262,8 @@ pub fn completionScript(shell: Shell) []const u8 {
 }
 
 /// Returns the static default shell init script for `shell`, with or without wrappers.
-/// @implements(TRM-CLI-002#ac070693)
-/// @implements(TRM-CLI-002.I2#5abb9da5)
+/// @implements(TRM-CLI-002#b656b37b)
+/// @implements(TRM-CLI-002.I2#dd4c08e1)
 /// @implements(TRM-CLI-002.I3#e74adfae)
 /// @implements(TRM-CLI-002.I5#c54f2008)
 pub fn initScript(shell: Shell, wrappers: bool) []const u8 {
@@ -331,8 +335,8 @@ fn appendWrappers(
 /// Generates a shell init script with wrappers for validated configured `agents`
 /// plus the shell's static tab completion script. `wrappers == false` emits
 /// completion only. Re-validates every agent name as defense-in-depth.
-/// @implements(TRM-CLI-002#ac070693)
-/// @implements(TRM-CLI-002.I2#5abb9da5)
+/// @implements(TRM-CLI-002#b656b37b)
+/// @implements(TRM-CLI-002.I2#dd4c08e1)
 /// @implements(TRM-CLI-002.I3#e74adfae)
 /// @implements(TRM-CLI-002.I5#c54f2008)
 pub fn initScriptAlloc(
@@ -366,7 +370,7 @@ pub fn initScriptAlloc(
         u8,
         allocator,
         completionScript(shell),
-        "claude opencode",
+        default_agents_line,
         agents_line.items,
     ) catch return error.OutOfMemory;
     defer allocator.free(completion);
@@ -391,7 +395,7 @@ const golden_bash_completion =
     \\    local flags="--help -h --version"
     \\    local run_flags="--agent -a --name --help -h --version"
     \\    local upgrade_flags="--check --version --help -h"
-    \\    local agents="claude opencode"
+    \\    local agents="claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen"
     \\    local shells="bash zsh fish"
     \\
     \\    if [[ "$prev" == "--name" ]]; then
@@ -461,7 +465,7 @@ const golden_zsh_completion =
     \\    shells=(bash zsh fish)
     \\    flags=(--help -h --version)
     \\    run_flags=(--agent -a --name --help -h --version)
-    \\    agents=(claude opencode)
+    \\    agents=(claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen)
     \\
     \\    if (( CURRENT == 2 )); then
     \\        _describe 'subcommand' subcommands
@@ -521,7 +525,7 @@ const golden_fish_completion =
     \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -a '(__fish_complete_path)' -d 'environment file'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from edit' -l version -d 'Print version'
-    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode' -d 'Agent to launch'
+    \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l agent -s a -r -a 'claude opencode codex gemini copilot cursor-agent vibe pi aider amp cline goose crush droid qwen' -d 'Agent to launch'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l name -r -d 'Override sandbox name'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l help -s h -d 'Print help'
     \\complete -c perithek -f -n '__fish_seen_subcommand_from run' -l version -d 'Print version'
@@ -843,7 +847,7 @@ test "TRM-CLI-002 golden completion templates exact bytes and no wrappers" {
 }
 
 test "TRM-CLI-002.I2 init emits one wrapper per agent plus completion with exact array forwarding" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     try std.testing.expectEqualStrings(golden_bash_wrappers ++ golden_bash_completion, initScript(.bash, true));
     try std.testing.expectEqualStrings(golden_zsh_wrappers ++ golden_zsh_completion, initScript(.zsh, true));
     try std.testing.expectEqualStrings(golden_fish_wrappers ++ golden_fish_completion, initScript(.fish, true));
@@ -904,7 +908,7 @@ test "TRM-CLI-002.I5 scripts are static, deterministic, and have zero interpolat
 
 test "TRM-CLI-002.S1 and I2 bash init wrappers forward after --, preserve words, and command bypasses" {
     // @integration(TRM-CLI-002.S1#85c82d26)
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     const allocator = std.testing.allocator;
     const bash_path = findInPath(allocator, "bash") orelse return error.SkipZigTest;
     defer allocator.free(bash_path);
@@ -1164,7 +1168,7 @@ test "TRM-CLI-002.S2 zsh completion syntax and function registration when zsh av
 
 test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
     // @integration(TRM-CLI-002.S3#f343c4f5)
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     // Non-skipping structural checks for fish even when fish is not installed.
     const fish_script = initScript(.fish, true);
     try std.testing.expectEqualStrings(golden_fish_wrappers ++ golden_fish_completion, fish_script);
@@ -1228,7 +1232,7 @@ test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
 }
 
 test "TRM-CLI-002.I2 initScriptAlloc emits dynamic wrappers for custom configured agents" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     // @test(TRM-CLI-002.I5#c54f2008)
     const allocator = std.testing.allocator;
     const agents = [_][]const u8{ "vibe", "pi" };
@@ -1286,7 +1290,7 @@ test "TRM-CLI-002.I2 initScriptAlloc emits dynamic wrappers for custom configure
 }
 
 test "TRM-CLI-002.I2 initScriptAlloc rejects invalid agent names defense-in-depth" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     // @test(TRM-CLI-002.I5#c54f2008)
     const allocator = std.testing.allocator;
     const bad = [_][]const u8{
@@ -1311,7 +1315,7 @@ test "TRM-CLI-002.I2 initScriptAlloc rejects invalid agent names defense-in-dept
 }
 
 test "TRM-CLI-002.I2 initScriptAlloc rejects zsh and fish reserved keywords" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     const allocator = std.testing.allocator;
     const keywords = [_][]const u8{
         "repeat", "foreach", "nocorrect", "argparse", "read", "status", "string",
@@ -1328,7 +1332,7 @@ test "TRM-CLI-002.I2 initScriptAlloc rejects zsh and fish reserved keywords" {
 }
 
 test "TRM-CLI-002.I2 initScriptAlloc rejects duplicate agent names defense-in-depth" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     const allocator = std.testing.allocator;
     const duplicate_sets = [_][]const []const u8{
         &.{ "claude", "claude" },
@@ -1364,7 +1368,7 @@ test "TRM-CLI-002.I2 initScriptAlloc OOM cleans up on all allocation failures" {
 }
 
 test "TRM-CLI-002.I2 shell syntax check: bash -n and fish -n accept dynamic scripts" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     const allocator = std.testing.allocator;
     const agents = [_][]const u8{ "claude", "vibe", "pi" };
     var tmp = std.testing.tmpDir(.{});

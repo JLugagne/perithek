@@ -5,7 +5,7 @@ watches:
 ignore:
   - "**/testdata/**"
 hash_mode: surface
-code_hash: sha256:285ba9def4aee54632a9968b57d61d3f43036ed3f9d23df07293f25405db30f3
+code_hash: sha256:ed5e92acf1abef2635b7babe3789df4606edd324b92bdce183033244109d0770
 ---
 
 # Perithek — Domain Architecture & Module Wiring

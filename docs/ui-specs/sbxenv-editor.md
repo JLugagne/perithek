@@ -67,7 +67,7 @@ Visual layout, pane geometry, token usage, and keyboard interaction for the nati
 
 #### Section `[1] Identity` (Identity & Workspaces)
 - **Name**: text input validated by `SBX-NAM-001` (shows derived default `<agent>-<workdir>` as placeholder if cleared).
-- **Agent**: text input / preset cycler (`claude`, `opencode`, `codex`, `copilot`, `cursor`, `vibe`, `pi`, `shell`, or any valid `SEC-INP-001` identifier).
+- **Agent**: text input / preset cycler (`claude`, `opencode`, `codex`, `gemini`, `copilot`, `cursor-agent`, `vibe`, `pi`, `aider`, `amp`, `cline`, `goose`, `crush`, `droid`, `qwen`, or any valid `SEC-INP-001` identifier).
 - **Template link**: displays `Override (inherit: <file>)` or `Standalone (copy/blank)`. Pressing `t` opens template switcher / toggles Override ↔ Copy (materializing inherited sections locally when converting to Copy).
 - **Workspace**: `path` input + `clone` checkbox (`Space` toggles `workspace.clone`).
 - **Additional Workspaces (multiple folders)**: interactive list showing unlimited local workspace folders + read-only inherited template mounts (`(tpl: <name>)`). Sub-actions: `a` Add mount form (`Host path`, `:ro` checkbox default checked, optional container target), `e` Edit selected local mount in place (path, target, `:ro`), `r` toggle `RO`/`RW` on local mount, `d` remove local mount, `PageUp`/`PageDown` fast scroll. Enforces `FLD-REC-001.E1` containment check against command secret executables.

@@ -163,7 +163,25 @@ const max_config_bytes: usize = 1024 * 1024;
 
 const max_agent_name_len: usize = 63;
 
-const default_agents = [_][]const u8{ "claude", "opencode" };
+/// Built-in wrapper agent presets shown on first start and used by default
+/// when no host config file exists (`CFG-HST-001.I2`).
+pub const default_agents = [_][]const u8{
+    "claude",
+    "opencode",
+    "codex",
+    "gemini",
+    "copilot",
+    "cursor-agent",
+    "vibe",
+    "pi",
+    "aider",
+    "amp",
+    "cline",
+    "goose",
+    "crush",
+    "droid",
+    "qwen",
+};
 
 const reserved_shell_keywords = [_][]const u8{
     "if",       "then",     "else",    "elif",      "fi",       "case",
@@ -216,7 +234,7 @@ pub const HostConfig = struct {
     theme: []u8,
     config_path: ?[]u8 = null,
 
-    /// @implements(CFG-HST-001.I2#3352370a)
+    /// @implements(CFG-HST-001.I2#c17e662a)
     /// @implements(CFG-HST-001.I3#3bbf643d)
     /// @implements(CFG-HST-001.S1#4262e7cf)
     pub fn defaults(allocator: std.mem.Allocator, env: Env) Error!HostConfig {
@@ -324,8 +342,8 @@ fn validateTemplatesDir(value: []const u8) Error!void {
 /// Parses host JSON config. Unknown keys are rejected so secret values can
 /// never be stored in the host config file.
 ///
-/// @implements(CFG-HST-001#dc0b85c8)
-/// @implements(CFG-HST-001.I2#3352370a)
+/// @implements(CFG-HST-001#d194b18e)
+/// @implements(CFG-HST-001.I2#c17e662a)
 /// @implements(CFG-HST-001.I4#e6249189)
 /// @implements(CFG-HST-001.I5#d78d89d1)
 /// @implements(CFG-HST-001.I6#e36b829e)
@@ -557,9 +575,9 @@ pub fn loadFromPath(
 /// Non-interactive CLI subcommands must dispatch before calling this loader
 /// (CFG-HST-001.I7).
 ///
-/// @implements(CFG-HST-001#dc0b85c8)
+/// @implements(CFG-HST-001#d194b18e)
 /// @implements(CFG-HST-001.I1#5a598d39)
-/// @implements(CFG-HST-001.I2#3352370a)
+/// @implements(CFG-HST-001.I2#c17e662a)
 /// @implements(CFG-HST-001.I7#707625c5)
 /// @implements(CFG-HST-001.S1#4262e7cf)
 /// @implements(CFG-HST-001.S2#b33ef902)
@@ -823,7 +841,7 @@ fn saveMutationAtomic(
 }
 
 test "CFG-HST-001.I2 theme defaults to auto and validates built-in identifiers" {
-    // @test(CFG-HST-001.I2#3352370a)
+    // @test(CFG-HST-001.I2#c17e662a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var defaults = try HostConfig.defaults(allocator, env);
@@ -1027,7 +1045,7 @@ test "CFG-HST-001.I6 validates split position and split size percent" {
 }
 
 test "CFG-HST-001.I2 parses all new split and focus shortcut keys" {
-    // @test(CFG-HST-001.I2#3352370a)
+    // @test(CFG-HST-001.I2#c17e662a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const json =
@@ -1339,7 +1357,7 @@ test "CFG-HST-001.I1 loads config from HOME fallback when XDG is empty" {
 }
 
 test "CFG-HST-001.I2 defaults and strict unknown-key rejection" {
-    // @test(CFG-HST-001.I2#3352370a)
+    // @test(CFG-HST-001.I2#c17e662a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     var cfg = try HostConfig.defaults(allocator, env);
@@ -1613,9 +1631,11 @@ test "CFG-HST-001.S1 missing config file loads all defaults" {
     const expected_tpl = try std.fmt.allocPrint(allocator, "{s}/perithek/templates/", .{base});
     defer allocator.free(expected_tpl);
     try std.testing.expectEqualStrings(expected_tpl, cfg.templates_dir.?);
-    try std.testing.expectEqual(@as(usize, 2), cfg.agents.len);
-    try std.testing.expectEqualStrings("claude", cfg.agents[0]);
-    try std.testing.expectEqualStrings("opencode", cfg.agents[1]);
+    try std.testing.expectEqual(@as(usize, default_agents.len), cfg.agents.len);
+    for (default_agents, 0..) |expected, i| {
+        try std.testing.expectEqualStrings(expected, cfg.agents[i]);
+    }
+    try std.testing.expect(cfg.agents.len >= 10);
 }
 
 test "CFG-HST-001.S2 loads all six configured values from JSON file" {
@@ -1732,15 +1752,16 @@ test "CFG-HST-001.E1 rejects unreadable, malformed, wrong-typed and invalid conf
 }
 
 test "CFG-HST-001.I2 default agents and agents JSON parsing" {
-    // @test(CFG-HST-001.I2#3352370a)
+    // @test(CFG-HST-001.I2#c17e662a)
     const allocator = std.testing.allocator;
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
 
     var cfg = try HostConfig.defaults(allocator, env);
     defer cfg.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), cfg.agents.len);
+    try std.testing.expectEqual(@as(usize, default_agents.len), cfg.agents.len);
     try std.testing.expectEqualStrings("claude", cfg.agents[0]);
     try std.testing.expectEqualStrings("opencode", cfg.agents[1]);
+    try std.testing.expectEqualStrings("codex", cfg.agents[2]);
 
     var custom = try parse(allocator, "{\"agents\":[\"claude\",\"vibe\",\"pi\"]}", env);
     defer custom.deinit(allocator);
@@ -1939,7 +1960,7 @@ test "CFG-HST-001.I8 OOM: saveTheme frees all allocations on failure" {
 }
 
 test "CFG-HST-001 OOM: parse with agents frees allocations on failure" {
-    // @test(CFG-HST-001.I2#3352370a)
+    // @test(CFG-HST-001.I2#c17e662a)
     const env = Env{ .xdg_config_home = "/xdg", .home = "/home/u" };
     const Runner = struct {
         fn run(allocator: std.mem.Allocator, e: Env) !void {

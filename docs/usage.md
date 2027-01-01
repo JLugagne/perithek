@@ -287,7 +287,7 @@ When the file is absent, Perithek uses built-in defaults. **Unknown keys are rej
   "bell_alert": true,
   "vm_shell": "bash",
   "templates_dir": "/home/alice/.config/perithek/templates",
-  "agents": ["claude", "opencode", "vibe"]
+  "agents": ["claude", "opencode", "codex", "gemini", "copilot", "cursor-agent", "vibe", "pi", "aider", "amp", "cline", "goose", "crush", "droid", "qwen"]
 }
 ```
 
@@ -301,7 +301,7 @@ When the file is absent, Perithek uses built-in defaults. **Unknown keys are rej
 | `bell_alert` | `boolean` | `false` | Emit terminal `BEL` (`0x07`) when a new approval request arrives after startup sync. |
 | `vm_shell` | `string` | `"bash"` | Shell executable invoked inside the sandbox for the VM console (single path/name, no whitespace; falls back to `/bin/sh`). |
 | `templates_dir` | `string` | `~/.config/perithek/templates/` | Host directory scanned for reusable `*.yaml`/`*.yml` templates. |
-| `agents` | `string[]` | `["claude", "opencode"]` | Shell-safe agent identifiers for which `perithek init <shell>` generates wrapper functions and tab completions. |
+| `agents` | `string[]` | `["claude", "opencode", "codex", "gemini", "copilot", "cursor-agent", "vibe", "pi", "aider", "amp", "cline", "goose", "crush", "droid", "qwen"]` | Shell-safe agent identifiers for which `perithek init <shell>` generates wrapper functions and tab completions. |
 
 ### Valid Shortcut Chords
 

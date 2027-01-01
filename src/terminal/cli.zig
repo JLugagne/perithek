@@ -4895,7 +4895,7 @@ test "TRM-CLI-002.I5 and S1/S2/S3 runCli emits init/completion without TTY, sbx,
         if (std.mem.eql(u8, argv[1], "completion") or (argv.len == 4 and std.mem.eql(u8, argv[3], "--no-wrappers"))) {
             try std.testing.expectEqualStrings(shell_init.completionScript(shell), cap.out);
         } else {
-            const expected_init = try shell_init.initScriptAlloc(allocator, shell, true, &.{ "claude", "opencode" });
+            const expected_init = try shell_init.initScriptAlloc(allocator, shell, true, &config.config.default_agents);
             defer allocator.free(expected_init);
             try std.testing.expectEqualStrings(expected_init, cap.out);
         }
@@ -5764,7 +5764,7 @@ test "TRM-CLI-001 allocating prepareEnvironment with overlay is OOM-safe and lea
 }
 
 test "TRM-CLI-002.I2 and CFG-HST-001.I7 init wrappers loads only config agents; non-wrapper commands touch zero config" {
-    // @test(TRM-CLI-002.I2#5abb9da5)
+    // @test(TRM-CLI-002.I2#dd4c08e1)
     // @test(CFG-HST-001.I7#707625c5)
     const allocator = std.testing.allocator;
     const agents = [_][]const u8{ "claude", "vibe" };
