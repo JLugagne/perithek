@@ -15,6 +15,7 @@ pub const Key = union(enum) {
     left,
     right,
     tab,
+    shift_tab,
     escape,
     enter,
     backspace,
@@ -367,10 +368,24 @@ pub const SecretsDialog = struct {
         }
     }
 
+    fn retreatAddField(self: *SecretsDialog) void {
+        switch (self.form.field) {
+            .mode => self.form.field = if (self.form.mode == .static) .secret else .refresh,
+            .service => {
+                self.form.toggleMode();
+                self.form.field = .mode;
+            },
+            .secret => self.form.field = .service,
+            .command => self.form.field = .service,
+            .refresh => self.form.field = .command,
+        }
+    }
+
     fn handleAddFormKey(self: *SecretsDialog, key: Key, backend: sandbox.backend.SbxBackend) Error!void {
         switch (key) {
             .escape => self.cancelSublayer(),
             .tab => self.advanceAddField(),
+            .shift_tab => self.retreatAddField(),
             .backspace => self.form.backspace(),
             .enter => try self.submitAdd(backend, false),
             .char => |ch| {
@@ -502,7 +517,7 @@ pub const SecretsDialog = struct {
                 'n', 'N' => self.cancelSublayer(),
                 else => {},
             },
-            .up, .down, .page_up, .page_down, .left, .right, .tab, .backspace => {},
+            .up, .down, .page_up, .page_down, .left, .right, .tab, .shift_tab, .backspace => {},
         }
     }
 
@@ -540,13 +555,14 @@ pub const SecretsDialog = struct {
                 'n', 'N' => self.cancelSublayer(),
                 else => {},
             },
-            .up, .down, .page_up, .page_down, .left, .right, .tab, .backspace => {},
+            .up, .down, .page_up, .page_down, .left, .right, .tab, .shift_tab, .backspace => {},
         }
     }
 
     /// Handle one normalized key. Rejects non-host origins before any mutation.
     /// @implements(CRT-MGT-001.I11#d08576d5)
     /// @implements(SEC-AUT-001.I1#84559aa1)
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     pub fn handleKey(
         self: *SecretsDialog,
         key: Key,
@@ -585,7 +601,7 @@ pub const SecretsDialog = struct {
                     'd' => try self.openDeleteConfirm(),
                     else => {},
                 },
-                .left, .right, .tab, .escape, .enter, .backspace => {},
+                .left, .right, .tab, .shift_tab, .escape, .enter, .backspace => {},
             },
             .add_form => try self.handleAddFormKey(key, backend),
             .confirm_delete => try self.handleDeleteConfirmKey(key, backend),
@@ -1776,7 +1792,7 @@ fn mapKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
     if (vkey.codepoint == vaxis.Key.left) return .left;
     if (vkey.codepoint == vaxis.Key.right) return .right;
-    if (vkey.codepoint == vaxis.Key.tab) return .tab;
+    if (vkey.codepoint == vaxis.Key.tab) return if (vkey.mods.shift) .shift_tab else .tab;
     if (vkey.codepoint == vaxis.Key.escape) return .escape;
     if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
     if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
@@ -3297,4 +3313,56 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I7 SecretsDialog page navigation and renderer 
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "CRT-MGT-001.I11 TUI-NAV-001.I8 SecretsDialog Shift+Tab reverse-cycles add form mode and fields with authz" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var backend = DialogBackend.init(allocator);
+    const sx = backend.asBackend();
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = "/nonexistent-sbxenv.yaml" });
+    defer dialog.deinit();
+
+    try std.testing.expectEqual(Key.shift_tab, mapKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try std.testing.expectEqual(Key.tab, mapKey(.{ .codepoint = vaxis.Key.tab }).?);
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
+    try typeText(&dialog, sx, "svc");
+
+    // Reverse cycle walks the full 8-state form cycle backwards, preserving service text.
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.refresh, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.command, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddMode.static, dialog.form.mode);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.secret, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+    try std.testing.expectEqualStrings("svc", dialog.form.service());
+
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.secret, dialog.form.field);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddField.mode, dialog.form.field);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.shift_tab, .daemon_event, sx),
+    );
+    try std.testing.expectEqual(AddMode.command, dialog.form.mode);
+    try std.testing.expectEqual(AddField.service, dialog.form.field);
 }

@@ -18,6 +18,7 @@ pub const Key = union(enum) {
     page_up,
     page_down,
     tab,
+    shift_tab,
     escape,
     enter,
     backspace,
@@ -77,6 +78,14 @@ pub const AddForm = struct {
             .host_path => .target_path,
             .target_path => .read_only,
             .read_only => .host_path,
+        };
+    }
+
+    pub fn retreatField(self: *AddForm) void {
+        self.field = switch (self.field) {
+            .host_path => .read_only,
+            .read_only => .target_path,
+            .target_path => .host_path,
         };
     }
 
@@ -838,6 +847,7 @@ pub const FoldersDialog = struct {
         switch (key) {
             .escape => self.cancelSublayer(),
             .tab => self.form.advanceField(),
+            .shift_tab => self.form.retreatField(),
             .backspace => self.form.backspace(),
             .enter => if (is_edit) try self.submitEdit(host) else try self.submitAdd(host),
             .char => |ch| {
@@ -888,7 +898,7 @@ pub const FoldersDialog = struct {
                 'd' => try self.removeSelected(host),
                 else => {},
             },
-            .escape, .tab, .enter, .backspace => {},
+            .escape, .tab, .shift_tab, .enter, .backspace => {},
         }
     }
 
@@ -1100,13 +1110,14 @@ pub const FoldersDialog = struct {
                 self.movePage(true);
                 self.clearError();
             },
-            .tab, .backspace => {},
+            .tab, .shift_tab, .backspace => {},
         }
     }
 
     /// Handle one normalized key. Rejects non-host origins before any state
     /// mutation or backend call (`SEC-AUT-001`).
     /// @implements(SEC-AUT-001.I1#84559aa1)
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     pub fn handleKey(
         self: *FoldersDialog,
         key: Key,
@@ -1894,7 +1905,7 @@ fn mapKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.down) return .down;
     if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
     if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
-    if (vkey.codepoint == vaxis.Key.tab) return .tab;
+    if (vkey.codepoint == vaxis.Key.tab) return if (vkey.mods.shift) .shift_tab else .tab;
     if (vkey.codepoint == vaxis.Key.escape) return .escape;
     if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
     if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
@@ -4319,4 +4330,56 @@ test "FLD-REC-001.I1 staged edit/remove flow and renderer pass checkAllAllocatio
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{ &rig.host, dir_a, dir_b, &screen });
+}
+
+test "FLD-REC-001.I1 TUI-NAV-001.I8 FoldersDialog Shift+Tab reverse-cycles mount form fields with authz" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const rig = try defaultRig(allocator, .{});
+    defer rig.deinit();
+    rig.host.local_sbxenv_path = local_path;
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "claude-demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+
+    try std.testing.expectEqual(Key.shift_tab, mapKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try std.testing.expectEqual(Key.tab, mapKey(.{ .codepoint = vaxis.Key.tab }).?);
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, &rig.host);
+    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+    try std.testing.expectEqual(AddField.host_path, dialog.form.field);
+
+    try dialog.handleKey(.shift_tab, .host_user_key, &rig.host);
+    try std.testing.expectEqual(AddField.read_only, dialog.form.field);
+    var renderer = FoldersDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "> [x] read only (:ro)") != null);
+    }
+
+    try dialog.handleKey(.shift_tab, .host_user_key, &rig.host);
+    try std.testing.expectEqual(AddField.target_path, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, &rig.host);
+    try std.testing.expectEqual(AddField.host_path, dialog.form.field);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try std.testing.expectEqual(AddField.target_path, dialog.form.field);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try std.testing.expectEqual(AddField.read_only, dialog.form.field);
+    try dialog.handleKey(.tab, .host_user_key, &rig.host);
+    try std.testing.expectEqual(AddField.host_path, dialog.form.field);
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.shift_tab, .daemon_event, &rig.host),
+    );
+    try std.testing.expectEqual(Layer.add_form, dialog.layer);
+    try std.testing.expectEqual(AddField.host_path, dialog.form.field);
 }

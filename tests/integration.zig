@@ -2397,7 +2397,7 @@ test "integration E2E FLD-EDT-001 S3 S4 SKL-IN-001 TUI-THM-001 TUI-NAV-001 Alt+M
     // @integration(FLD-EDT-001.S4#715b28c2)
     // @integration(SKL-IN-001#c18b9e83)
     // @integration(TUI-THM-001#d68d8ce6)
-    // @integration(TUI-NAV-001#83abcb64)
+    // @integration(TUI-NAV-001#06ba5175)
     // @integration(TUI-NAV-001.I2#45fa698d)
     // @integration(TUI-NAV-001.I7#ac3ac8ac)
     const allocator = std.testing.allocator;
@@ -2967,4 +2967,248 @@ test "integration E2E TUI-NAV-001 TUI-NAV-002 TUI-BAR-001 Alt+M Alt+I Alt+H dire
     try expect(!manager.isSplitVisible());
     try expect(manager.hasSplitVm());
     try expectEqual(@as(usize, 0), split_handle.writeCount());
+}
+
+test "integration E2E TUI-NAV-001.I8 Shift+Tab reverse-cycles every modal tab, mode, and sub-form field" {
+    // @integration(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    const sandbox_name = "claude-shifttab-e2e";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    const local_path = try std.fmt.allocPrint(allocator, "{s}/sbxenv.yaml", .{root});
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: claude-shifttab-e2e\nagent: claude\nworkspace: .\nsandboxOptions:\n  writableEnvFiles: false\nenv:\n  FOO: bar\n",
+    });
+
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .ls_json = "[]",
+        .approvals_json = "[]",
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[]}",
+        .secrets_json = "{\"secrets\":[],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}",
+        .skills_ls_json = "{\"store\":\"/tmp/store\",\"skills\":[\"frontend-design\"]}",
+        .events_json = "",
+    });
+    const sx = fake.asBackend();
+    const worker = try sandbox.events.EventWorker.start(allocator, sx, .{
+        .sandbox_name = sandbox_name,
+        .io = io,
+        .stream_mode = .backend_vtable,
+        .initial_backoff_ms = 10,
+        .max_backoff_ms = 20,
+        .terminate_timeout_ms = 100,
+    });
+    defer {
+        worker.stopAndJoin();
+        worker.deinit();
+    }
+    var waited: usize = 0;
+    while (waited < 3000) : (waited += 5) {
+        if (worker.summary().initialized) break;
+        sleepMs(5);
+    }
+
+    var port = TestTerminalPort{};
+    var router = try tui.router.Router.init(allocator, .{
+        .terminal = port.port(),
+        .overlay = tui.router.OverlaySink.noop(),
+    });
+    defer router.deinit();
+
+    var osc_rec = RecordingOscWriter{};
+    var osc = try tui.osc2.Osc2Controller.init(allocator, .{
+        .agent = "claude",
+        .sandbox = sandbox_name,
+        .writer = osc_rec.port(),
+    });
+    defer osc.deinit();
+    var bar = tui.status_bar.StatusBarState{ .sandbox_name = sandbox_name, .agent_name = "claude" };
+
+    var network_dialogs = network.network_dialog.SessionDialogs.init();
+    defer network_dialogs.deinit();
+    var session_secrets = secrets.dialog.SessionSecretsDialog.init(.{ .io = io, .local_path = local_path });
+    defer session_secrets.deinit();
+    var session_folders = folders.folders_dialog.SessionFoldersDialog.init(.{ .io = io, .local_path = local_path });
+    defer session_folders.deinit();
+    var session_editor = folders.editor_dialog.SessionEditorDialog.init(.{ .io = io, .local_path = local_path });
+    defer session_editor.deinit();
+    var session_skills = skills.dialog.SessionSkillsDialog.init(.{ .io = io, .local_path = local_path, .sandbox_active = true });
+    defer session_skills.deinit();
+    var provider_impl = AllDialogsProvider{
+        .network = network_dialogs.provider(),
+        .secrets = session_secrets.provider(),
+        .folders = session_folders.provider(),
+        .editor = session_editor.provider(),
+        .skills = session_skills.provider(),
+    };
+    const provider = provider_impl.provider();
+
+    var host = tui.session.DialogHost{
+        .allocator = allocator,
+        .backend = sx,
+        .worker = worker,
+        .sandbox_name = sandbox_name,
+        .status_bar = &bar,
+        .osc2 = &osc,
+        .menu_model = &router.menu_model,
+        .router = &router,
+        .local_sbxenv_path = local_path,
+        .io = io,
+    };
+    var overlay = tui.session.OverlayState{
+        .worker = worker,
+        .osc2_ctl = &osc,
+        .provider = &provider,
+        .dialog_host = &host,
+    };
+    defer overlay.deinit();
+    router.overlay = overlay.sink();
+
+    // Network: Shift+Tab reverse-cycles Connections -> Approvals -> Active Rules -> Connections and manual mode.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "n");
+    try expectEqual(tui.focus.DialogKind.network, router.focus.dialog.?.kind);
+    try expect(network_dialogs.network != null);
+    try expectEqual(network.network_dialog.Section.connections, network_dialogs.network.?.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(network.network_dialog.Section.approvals, network_dialogs.network.?.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(network.network_dialog.Section.rules, network_dialogs.network.?.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(network.network_dialog.Section.connections, network_dialogs.network.?.section);
+    try feedBytes(&router, "m");
+    try expectEqual(network.network_dialog.Layer.sub_form, network_dialogs.network.?.layer);
+    try expectEqual(sandbox.backend.Decision.allow, network_dialogs.network.?.manual_mode);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(sandbox.backend.Decision.deny, network_dialogs.network.?.manual_mode);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(network.network_dialog.Layer.root, network_dialogs.network.?.layer);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Secrets: Shift+Tab reverse-cycles mode and fields in the Add form.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "s");
+    try expectEqual(tui.focus.DialogKind.secrets, router.focus.dialog.?.kind);
+    try expect(session_secrets.dialog != null);
+    try feedBytes(&router, "a");
+    try expectEqual(secrets.dialog.Layer.add_form, session_secrets.dialog.?.layer);
+    try expectEqual(secrets.dialog.AddField.service, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddMode.command, session_secrets.dialog.?.form.mode);
+    try expectEqual(secrets.dialog.AddField.mode, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddField.refresh, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddField.command, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(secrets.dialog.AddField.service, session_secrets.dialog.?.form.field);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(secrets.dialog.Layer.root, session_secrets.dialog.?.layer);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Folders: Shift+Tab reverse-cycles mount fields Host path <- Read-only <- Target <- Host path.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "f");
+    try expectEqual(tui.focus.DialogKind.folders, router.focus.dialog.?.kind);
+    try expect(session_folders.dialog != null);
+    try feedBytes(&router, "a");
+    try expectEqual(folders.folders_dialog.Layer.add_form, session_folders.dialog.?.layer);
+    try expectEqual(folders.folders_dialog.AddField.host_path, session_folders.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.folders_dialog.AddField.read_only, session_folders.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.folders_dialog.AddField.target_path, session_folders.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.folders_dialog.AddField.host_path, session_folders.dialog.?.form.field);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.folders_dialog.Layer.root, session_folders.dialog.?.layer);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Skills: Shift+Tab reverse-cycles Add-from-Git fields Repo <- Skills filter <- Overwrite <- Repo.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "k");
+    try expectEqual(tui.focus.DialogKind.skills, router.focus.dialog.?.kind);
+    try expect(session_skills.dialog != null);
+    try feedBytes(&router, "a");
+    try expectEqual(skills.dialog.Layer.add_form, session_skills.dialog.?.layer);
+    try expectEqual(skills.dialog.AddField.repository, session_skills.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(skills.dialog.AddField.overwrite, session_skills.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(skills.dialog.AddField.skills_filter, session_skills.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(skills.dialog.AddField.repository, session_skills.dialog.?.form.field);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(skills.dialog.Layer.root, session_skills.dialog.?.layer);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Editor: Shift+Tab reverse-cycles sections 1 -> 4 -> 3 -> 2 -> 1; Left/Right/h/l cycle Runtime sub-tabs.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "e");
+    try expectEqual(tui.focus.DialogKind.editor, router.focus.dialog.?.kind);
+    try expect(session_editor.dialog != null);
+    try expectEqual(folders.editor_model.Section.identity, session_editor.dialog.?.model.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.editor_model.Section.runtime, session_editor.dialog.?.model.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.editor_model.Section.network, session_editor.dialog.?.model.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.editor_model.Section.options, session_editor.dialog.?.model.section);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(folders.editor_model.Section.identity, session_editor.dialog.?.model.section);
+    try feedBytes(&router, "4");
+    try expectEqual(folders.editor_model.RuntimeTab.env, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "\x1b[C");
+    try expectEqual(folders.editor_model.RuntimeTab.ports, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "l");
+    try expectEqual(folders.editor_model.RuntimeTab.kits, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "h");
+    try expectEqual(folders.editor_model.RuntimeTab.ports, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "\x1b[D");
+    try expectEqual(folders.editor_model.RuntimeTab.env, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "\x1b[D");
+    try expectEqual(folders.editor_model.RuntimeTab.mcp, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "\x1b[C");
+    try expectEqual(folders.editor_model.RuntimeTab.env, session_editor.dialog.?.model.runtime_tab);
+    try feedBytes(&router, "a");
+    try expectEqual(folders.editor_dialog.Layer.input_form, session_editor.dialog.?.layer);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(@as(usize, 1), session_editor.dialog.?.form.field);
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(@as(usize, 0), session_editor.dialog.?.form.field);
+    try feedBytes(&router, "\x1b");
+    try expectEqual(folders.editor_dialog.Layer.editor, session_editor.dialog.?.layer);
+    {
+        var screen = try vaxis.Screen.init(allocator, .{ .rows = 28, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(allocator);
+        try expect(provider.vtable.draw.?(provider.ctx, &host, rootWindow(&screen), .editor));
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, "\u{2190}/\u{2192} or h/l sub-tab") != null);
+    }
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
+
+    // Settings: Shift+Tab retreats without advancing forward.
+    try feedBytes(&router, "\x1bm");
+    try feedBytes(&router, "c");
+    try expectEqual(tui.focus.DialogKind.settings, router.focus.dialog.?.kind);
+    try expect(overlay.settings_dialog != null);
+    try expectEqual(@as(usize, 0), overlay.settings_dialog.?.selectedIndex());
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(@as(usize, 0), overlay.settings_dialog.?.selectedIndex());
+    try feedBytes(&router, "\t");
+    try expectEqual(@as(usize, 1), overlay.settings_dialog.?.selectedIndex());
+    try feedBytes(&router, "\x1b[Z");
+    try expectEqual(@as(usize, 0), overlay.settings_dialog.?.selectedIndex());
+    try feedBytes(&router, "\x1b");
+    try expectEqual(tui.focus.Focus.agent, router.currentFocus());
 }

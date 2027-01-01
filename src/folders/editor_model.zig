@@ -40,7 +40,7 @@ pub const Section = enum {
     }
 
     pub fn next(self: Section) Section {
-        return fromIndex(self.index() + 1);
+        return fromIndex((self.index() + 1) % 4);
     }
 
     pub fn prev(self: Section) Section {
@@ -1118,26 +1118,46 @@ pub const EditorModel = struct {
     }
 
     pub fn cycleSkillsMode(self: *EditorModel) Error!void {
+        try self.cycleSkillsModeDirection(true);
+    }
+
+    pub fn cycleSkillsModeDirection(self: *EditorModel, forward: bool) Error!void {
         const cur = self.optionValue("skills") orelse "off";
-        const next = if (std.mem.eql(u8, cur, "off"))
+        const next = if (forward) (if (std.mem.eql(u8, cur, "off"))
             "readonly"
         else if (std.mem.eql(u8, cur, "readonly"))
             "readwrite"
         else
-            "off";
+            "off") else (if (std.mem.eql(u8, cur, "off"))
+            "readwrite"
+        else if (std.mem.eql(u8, cur, "readwrite"))
+            "readonly"
+        else
+            "off");
         try self.setOptionValue("skills", next);
     }
 
     pub fn cyclePullPolicy(self: *EditorModel) Error!void {
+        try self.cyclePullPolicyDirection(true);
+    }
+
+    pub fn cyclePullPolicyDirection(self: *EditorModel, forward: bool) Error!void {
         const cur = self.optionValue("pullPolicy") orelse "default";
-        const next = if (std.mem.eql(u8, cur, "default"))
+        const next = if (forward) (if (std.mem.eql(u8, cur, "default"))
             "always"
         else if (std.mem.eql(u8, cur, "always"))
             "missing"
         else if (std.mem.eql(u8, cur, "missing"))
             "never"
         else
-            "default";
+            "default") else (if (std.mem.eql(u8, cur, "default"))
+            "never"
+        else if (std.mem.eql(u8, cur, "never"))
+            "missing"
+        else if (std.mem.eql(u8, cur, "missing"))
+            "always"
+        else
+            "default");
         try self.setOptionValue("pullPolicy", next);
     }
 
@@ -2734,4 +2754,40 @@ test "FLD-EDT-001 OOM: absent template candidate model is allocation-failure saf
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ std.testing.io, local, tdir });
+}
+
+test "FLD-EDT-001.I3 TUI-NAV-001.I8 cycles skills mode and pull policy backward" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local });
+    defer model.deinit();
+
+    try model.cycleSkillsModeDirection(false);
+    try expectEqualStrings("readwrite", model.optionValue("skills").?);
+    try model.cycleSkillsModeDirection(false);
+    try expectEqualStrings("readonly", model.optionValue("skills").?);
+    try model.cycleSkillsModeDirection(false);
+    try expectEqualStrings("off", model.optionValue("skills").?);
+    try model.cycleSkillsMode();
+    try expectEqualStrings("readonly", model.optionValue("skills").?);
+    try model.cycleSkillsModeDirection(false);
+    try expectEqualStrings("off", model.optionValue("skills").?);
+
+    try model.cyclePullPolicyDirection(false);
+    try expectEqualStrings("never", model.optionValue("pullPolicy").?);
+    try model.cyclePullPolicyDirection(false);
+    try expectEqualStrings("missing", model.optionValue("pullPolicy").?);
+    try model.cyclePullPolicyDirection(false);
+    try expectEqualStrings("always", model.optionValue("pullPolicy").?);
+    try model.cyclePullPolicyDirection(false);
+    try expectEqualStrings("default", model.optionValue("pullPolicy").?);
+    try model.cyclePullPolicy();
+    try expectEqualStrings("always", model.optionValue("pullPolicy").?);
+    try model.cyclePullPolicyDirection(false);
+    try expectEqualStrings("default", model.optionValue("pullPolicy").?);
 }

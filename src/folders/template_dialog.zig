@@ -35,11 +35,25 @@ pub const Key = union(enum) {
     page_up,
     page_down,
     tab,
+    shift_tab,
     enter,
     escape,
     backspace,
     char: u8,
 };
+
+fn mapVaxisKey(vkey: vaxis.Key) ?Key {
+    if (vkey.codepoint == vaxis.Key.up) return .up;
+    if (vkey.codepoint == vaxis.Key.down) return .down;
+    if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
+    if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
+    if (vkey.codepoint == vaxis.Key.tab) return if (vkey.mods.shift) .shift_tab else .tab;
+    if (vkey.codepoint == vaxis.Key.escape) return .escape;
+    if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
+    if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
+    if (vkey.codepoint >= 0x20 and vkey.codepoint < 0x7f) return .{ .char = @intCast(vkey.codepoint) };
+    return null;
+}
 
 fn defaultModeFor(candidate: *const templates.Candidate) templates.Mode {
     return if (candidate.kind == .template_dir) .override else .copy;
@@ -307,7 +321,7 @@ pub const Dialog = struct {
                 self.clearError();
                 return self.confirm(io);
             },
-            .up, .down, .page_up, .page_down, .tab => {},
+            .up, .down, .page_up, .page_down, .tab, .shift_tab => {},
         }
         return self.outcome;
     }
@@ -319,6 +333,7 @@ pub const Dialog = struct {
     }
 
     /// Processes one normalized key, returning the resulting dialog outcome.
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     pub fn handleKey(self: *Dialog, io: std.Io, key: Key) Error!Outcome {
         if (self.outcome != .active) return self.outcome;
         if (self.editing_agent) return self.handleEditingKey(io, key);
@@ -327,7 +342,7 @@ pub const Dialog = struct {
             .down => try self.moveSelection(1),
             .page_up => try self.moveSelectionClamped(-@as(isize, @intCast(self.pageSize()))),
             .page_down => try self.moveSelectionClamped(@intCast(self.pageSize())),
-            .tab => {
+            .tab, .shift_tab => {
                 self.clearError();
                 const candidate = self.selectedCandidate() orelse return self.outcome;
                 if (candidate.kind == .template_dir) {
@@ -582,7 +597,7 @@ pub const Dialog = struct {
             try drawText(win, arena, inner_x, status_row, error_clean, inner_w, theme.danger, bg, true);
         }
         if (split_rows or self.error_text == null) {
-            const hint = "Up/Down move  PgUp/PgDn  Tab mode  a agent  Enter select  Esc cancel";
+            const hint = "Up/Down move  PgUp/PgDn  Tab/Shift+Tab mode  a agent  Enter select  Esc cancel";
             try drawText(win, arena, inner_x, message_row, hint, inner_w, theme.text_secondary, bg, false);
         }
     }
@@ -652,6 +667,9 @@ const KeyParser = struct {
                         },
                         'B' => {
                             if (!self.csi_private) try emit(out, allocator, .down);
+                        },
+                        'Z' => {
+                            if (!self.csi_private) try emit(out, allocator, .shift_tab);
                         },
                         '~' => switch (first_param) {
                             5 => try emit(out, allocator, .page_up),
@@ -1959,4 +1977,61 @@ test "FLD-TPL-001.I3 e shortcut opens WYSIWYG editor pre-populated from highligh
     try std.testing.expect(std.mem.indexOf(u8, preview, "kits:") != null);
     try std.testing.expect(std.mem.indexOf(u8, preview, "- go") != null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "sbxenv.yaml", .{}));
+}
+
+test "FLD-TPL-001.I3 TUI-NAV-001.I8 template dialog parses CSI Z, maps vaxis Shift+Tab, and reverse-toggles mode" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var parser = KeyParser{};
+    var keys: std.ArrayList(Key) = .empty;
+    defer keys.deinit(allocator);
+    try parser.feed(allocator, "\x1b[Z", &keys);
+    try std.testing.expectEqual(@as(usize, 1), keys.items.len);
+    try std.testing.expectEqual(Key.shift_tab, keys.items[0]);
+    try std.testing.expectEqual(
+        Key.shift_tab,
+        mapVaxisKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?,
+    );
+    try std.testing.expectEqual(Key.tab, mapVaxisKey(.{ .codepoint = vaxis.Key.tab }).?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/alpha.yaml", .data = "agent: claude\n" });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try Dialog.init(allocator, std.testing.io, .{
+        .templates_dir = templates_dir,
+        .workdir_basename = "demo",
+        .local_path = local_path,
+    });
+    defer dialog.deinit();
+    try std.testing.expectEqual(templates.Mode.override, dialog.mode);
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(makeWindow(&screen));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "[Override]") != null);
+    }
+
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .shift_tab, .host_user_key);
+    try std.testing.expectEqual(templates.Mode.copy, dialog.mode);
+    try dialog.renderIntoWindow(makeWindow(&screen));
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "[Copy]") != null);
+    }
+    _ = try dialog.handleKeyAuthorized(std.testing.io, .shift_tab, .host_user_key);
+    try std.testing.expectEqual(templates.Mode.override, dialog.mode);
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKeyAuthorized(std.testing.io, .shift_tab, .daemon_event),
+    );
+    try std.testing.expectEqual(templates.Mode.override, dialog.mode);
 }

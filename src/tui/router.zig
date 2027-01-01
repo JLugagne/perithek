@@ -891,6 +891,7 @@ pub const Router = struct {
     }
 
     /// @implements(TUI-NAV-001.I1#8b86f976)
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     /// @implements(TUI-NAV-002.I1#032452be)
     /// @implements(TUI-NAV-002.I2#cd081616)
     /// @implements(TUI-NAV-002.I3#e3286364)
@@ -1968,6 +1969,7 @@ const FakeTerminal = struct {
 const FakeOverlay = struct {
     key_calls: usize = 0,
     last_key_code: u21 = 0,
+    last_key_mods: vaxis.Key.Modifiers = .{},
 
     paste_calls: usize = 0,
     paste_buf: [16384]u8 = @splat(0),
@@ -2001,6 +2003,7 @@ const FakeOverlay = struct {
         const self = from(ctx);
         self.key_calls += 1;
         self.last_key_code = key.codepoint;
+        self.last_key_mods = key.mods;
     }
 
     fn dialogPaste(ctx: ?*anyopaque, text: []const u8) void {
@@ -5080,4 +5083,49 @@ test "TUI-NAV-002 split shell lifecycle retargets overlays and returns focus to 
     try expectEqual(focus.PtyTarget.agent, r.returnTarget());
     try expectEqual(Outcome.host_menu_closed, try r.handleKey(charByteKey(vaxis.Key.escape)));
     try expectEqual(focus.Focus.agent, r.currentFocus());
+}
+
+test "TUI-NAV-001.I8 router forwards CSI Z and vaxis Shift+Tab to open modals unless configured shortcut" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+
+    _ = try r.feedHostBytes("\x1bm");
+    _ = try r.feedHostBytes("a");
+    try expectEqual(focus.Focus.dialog, r.currentFocus());
+    try expectEqual(@as(usize, 0), fo.key_calls);
+
+    _ = try r.feedHostBytes("\x1b[Z");
+    try expectEqual(@as(usize, 1), fo.key_calls);
+    try expectEqual(@as(u21, vaxis.Key.tab), fo.last_key_code);
+    try expect(fo.last_key_mods.shift);
+    try expectEqual(@as(usize, 0), ft.totalPtyWriteAttempts());
+
+    try expectEqual(
+        Outcome.dialog_key_consumed,
+        try r.handleKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }),
+    );
+    try expectEqual(@as(usize, 2), fo.key_calls);
+    try expectEqual(@as(u21, vaxis.Key.tab), fo.last_key_code);
+    try expect(fo.last_key_mods.shift);
+
+    // When Shift+Tab is configured as a custom host shortcut, it opens the menu instead of passing through.
+    const sh_tab = try Chord.parse("Shift+Tab");
+    var ft2 = FakeTerminal{};
+    var fo2 = FakeOverlay{};
+    var r2 = try Router.init(std.testing.allocator, .{
+        .host_shortcut = sh_tab,
+        .terminal = ft2.termPort(),
+        .overlay = fo2.sink(),
+    });
+    defer r2.deinit();
+    try expectEqual(
+        Outcome.host_menu_opened,
+        try r2.handleKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }),
+    );
+    try expectEqual(focus.Focus.menu, r2.currentFocus());
+    try expectEqual(@as(usize, 0), fo2.key_calls);
+    try expectEqual(@as(usize, 0), ft2.totalPtyWriteAttempts());
 }

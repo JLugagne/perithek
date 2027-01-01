@@ -147,7 +147,7 @@ pub const Decision = enum {
 };
 
 /// Pure, allocation-free focus state machine for TUI-NAV-001 and TUI-NAV-002.
-/// @implements(TUI-NAV-001#83abcb64)
+/// @implements(TUI-NAV-001#06ba5175)
 pub const FocusMachine = struct {
     mode: Focus = .agent,
     return_target: PtyTarget = .agent,
@@ -360,6 +360,7 @@ pub const FocusMachine = struct {
         }
     }
 
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     fn handleOther(self: *FocusMachine) Decision {
         if (self.exit_requested or self.session_ended) return .ignore;
         switch (self.mode) {
@@ -1322,4 +1323,19 @@ test "TUI-NAV-002 split toggle, directional focus edges, overlay return targets 
     try expectEqual(Decision.ignore, locked.toggleSplit());
     try expectEqual(Decision.ignore, locked.focusDirection(.down, .bottom));
     try expectEqual(Focus.agent, locked.mode);
+}
+
+test "TUI-NAV-001.I8 non-shortcut Shift+Tab (KeyClass.other) passes to open dialog in every layer" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const layers = [_]DialogLayer{ .root, .sub_form, .confirm, .nested };
+    for (layers) |layer| {
+        var f = FocusMachine{
+            .mode = .dialog,
+            .return_target = .agent,
+            .dialog = .{ .kind = .network, .layer = layer },
+        };
+        try expectEqual(Decision.pass_to_dialog, f.handleKey(.{ .class = .other }));
+        try expectEqual(Focus.dialog, f.mode);
+        try expectEqual(layer, f.dialog.?.layer);
+    }
 }

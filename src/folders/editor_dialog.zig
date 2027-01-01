@@ -578,7 +578,7 @@ pub const EditorDialog = struct {
             .page_down => {
                 if (discovery.items.len > 0) self.template_selected = discovery.items.len - 1;
             },
-            .tab => {
+            .tab, .backtab => {
                 if (self.selectedTemplate()) |cand| {
                     if (cand.kind == .template_dir) {
                         self.template_mode = if (self.template_mode == .override) .copy else .override;
@@ -727,6 +727,12 @@ pub const EditorDialog = struct {
                     'j' => {
                         self.model.moveSelection(1);
                     },
+                    'h' => {
+                        if (self.model.section == .runtime) self.model.selectRuntimeTab(self.model.runtime_tab.prev());
+                    },
+                    'l' => {
+                        if (self.model.section == .runtime) self.model.selectRuntimeTab(self.model.runtime_tab.next());
+                    },
                     ' ' => try self.activateCurrentRow(true),
                     't' => {
                         if (self.model.section == .identity and self.model.selected_row == 2) {
@@ -845,11 +851,14 @@ pub const EditorDialog = struct {
     }
 
     fn cycleCurrentSelector(self: *EditorDialog, forward: bool) Error!void {
-        _ = forward;
+        if (self.model.section == .runtime) {
+            self.model.selectRuntimeTab(if (forward) self.model.runtime_tab.next() else self.model.runtime_tab.prev());
+            return;
+        }
         if (self.model.section == .options) {
             switch (self.model.selected_row) {
-                2 => self.model.cycleSkillsMode() catch {},
-                5 => self.model.cyclePullPolicy() catch {},
+                2 => self.model.cycleSkillsModeDirection(forward) catch {},
+                5 => self.model.cyclePullPolicyDirection(forward) catch {},
                 7 => self.model.toggleFuse() catch {},
                 else => {},
             }
@@ -1137,6 +1146,7 @@ pub const EditorDialog = struct {
 
     /// Handles one normalized host-authorized key. Rejects non-host origins.
     /// @implements(FLD-EDT-001.I9#cf3ad5cb)
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     pub fn handleKey(
         self: *EditorDialog,
         key: Key,
@@ -1174,6 +1184,7 @@ pub const EditorDialog = struct {
             .page_up => .page_up,
             .page_down => .page_down,
             .tab => .tab,
+            .backtab => .shift_tab,
             .escape => .escape,
             .enter => .enter,
             .backspace => .backspace,
@@ -1809,7 +1820,11 @@ pub const EditorDialogRenderer = struct {
                 try drawFormSection(win, arena, &dialog.model, 2, body_top, win.width - 4, body_rows, theme, bg);
             }
             try drawStatusRow(win, arena, dialog, 2, status_row, win.width - 4, theme, bg);
-            _ = drawText(win, 2, footer_row, "Tab section \u{00B7} \u{2191}/\u{2193} field \u{00B7} PgUp/PgDn preview \u{00B7} Ctrl+S save \u{00B7} Esc close", win.width - 4, theme.text_secondary, bg, false, false);
+            const footer_text = if (dialog.model.section == .runtime)
+                "\u{2190}/\u{2192} or h/l sub-tab \u{00B7} Tab/Shift+Tab section \u{00B7} Ctrl+S save \u{00B7} Esc close"
+            else
+                "Tab/Shift+Tab section \u{00B7} \u{2191}/\u{2193} field \u{00B7} PgUp/PgDn preview \u{00B7} Ctrl+S save \u{00B7} Esc close";
+            _ = drawText(win, 2, footer_row, footer_text, win.width - 4, theme.text_secondary, bg, false, false);
             return;
         }
 
@@ -1828,7 +1843,11 @@ pub const EditorDialogRenderer = struct {
         const body_rows: usize = if (body_rows_i > 0) @intCast(body_rows_i) else 1;
         try drawFormSection(win, arena, &dialog.model, right_x + 2, body_top, right_w - 4, body_rows, theme, bg);
         try drawStatusRow(win, arena, dialog, right_x + 2, status_row, right_w - 4, theme, bg);
-        _ = drawText(win, right_x + 2, footer_row, "Tab section \u{00B7} \u{2191}/\u{2193} field \u{00B7} Ctrl+S save \u{00B7} Esc close", right_w - 4, theme.text_secondary, bg, false, false);
+        const footer_text = if (dialog.model.section == .runtime)
+            "\u{2190}/\u{2192} or h/l sub-tab \u{00B7} Tab/Shift+Tab section \u{00B7} Ctrl+S save \u{00B7} Esc close"
+        else
+            "Tab/Shift+Tab section \u{00B7} \u{2191}/\u{2193} field \u{00B7} Ctrl+S save \u{00B7} Esc close";
+        _ = drawText(win, right_x + 2, footer_row, footer_text, right_w - 4, theme.text_secondary, bg, false, false);
         _ = drawText(win, 2, footer_row, "YAML Preview (live \u{00B7} PgUp/PgDn)", left_w - 4, theme.text_secondary, bg, false, false);
     }
 
@@ -1910,7 +1929,7 @@ pub const EditorDialogRenderer = struct {
             const badge = std.fmt.allocPrint(arena, "{s}  agent: {s}", .{ mode_label, agent_text }) catch return error.OutOfMemory;
             _ = drawText(win, inner_x, status_row, badge, inner_w, theme.success, bg, true, false);
         }
-        _ = drawText(win, inner_x, footer_row, "Up/Down move  Tab override/copy  Enter select  Esc cancel (zero writes)", inner_w, theme.text_secondary, bg, false, false);
+        _ = drawText(win, inner_x, footer_row, "Up/Down move  Tab/Shift+Tab override/copy  Enter select  Esc cancel (zero writes)", inner_w, theme.text_secondary, bg, false, false);
     }
 
     fn drawInputForm(self: *EditorDialogRenderer, win: vaxis.Window, dialog: *EditorDialog, arena: std.mem.Allocator, theme: tui.tokens.Theme) Error!void {
@@ -2002,7 +2021,7 @@ pub const EditorDialogRenderer = struct {
             const ce = try clean(arena, err_text);
             _ = drawText(box, 2, box.height - 3, ce, box.width - 4, theme.danger, bg, true, false);
         }
-        _ = drawText(box, 2, box.height - 2, "Tab next field \u{00B7} Enter commit \u{00B7} Esc cancel", box.width - 4, theme.text_secondary, bg, false, false);
+        _ = drawText(box, 2, box.height - 2, "Tab/Shift+Tab field \u{00B7} Enter commit \u{00B7} Esc cancel", box.width - 4, theme.text_secondary, bg, false, false);
     }
 
     fn drawGuard(self: *EditorDialogRenderer, win: vaxis.Window, arena: std.mem.Allocator, theme: tui.tokens.Theme) Error!void {
@@ -3932,4 +3951,170 @@ test "TRM-CLI-004.E3 malformed target preload exits non-zero before alternate sc
     const after = try tmp.dir.readFileAlloc(std.testing.io, "bad.yaml", allocator, .limited(4096));
     defer allocator.free(after);
     try expectEqualStrings(malformed, after);
+}
+
+test "FLD-EDT-001.I3 TUI-NAV-001.I8 editor Tab/Shift+Tab sections, runtime arrows/h/l, and footer hint" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local });
+    defer dialog.deinit();
+
+    try expectEqual(editor_model.Section.identity, dialog.model.section);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try expectEqual(editor_model.Section.options, dialog.model.section);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try expectEqual(editor_model.Section.network, dialog.model.section);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try expectEqual(editor_model.Section.runtime, dialog.model.section);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try expectEqual(editor_model.Section.identity, dialog.model.section);
+
+    // Reverse cycle 1 -> 4 -> 3 -> 2 -> 1.
+    try dialog.handleKey(.backtab, .host_user_key, null);
+    try expectEqual(editor_model.Section.runtime, dialog.model.section);
+    try dialog.handleKey(.backtab, .host_user_key, null);
+    try expectEqual(editor_model.Section.network, dialog.model.section);
+    try dialog.handleKey(.backtab, .host_user_key, null);
+    try expectEqual(editor_model.Section.options, dialog.model.section);
+    try dialog.handleKey(.backtab, .host_user_key, null);
+    try expectEqual(editor_model.Section.identity, dialog.model.section);
+
+    // Runtime sub-tabs cycle with Left/Right, h/l, and [ / ].
+    try dialog.handleKey(.{ .char = '4' }, .host_user_key, null);
+    try expectEqual(editor_model.Section.runtime, dialog.model.section);
+    try expectEqual(editor_model.RuntimeTab.env, dialog.model.runtime_tab);
+    try dialog.handleKey(.right, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.ports, dialog.model.runtime_tab);
+    try dialog.handleKey(.{ .char = 'l' }, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.kits, dialog.model.runtime_tab);
+    try dialog.handleKey(.{ .char = ']' }, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.secrets, dialog.model.runtime_tab);
+    try dialog.handleKey(.{ .char = '[' }, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.kits, dialog.model.runtime_tab);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.ports, dialog.model.runtime_tab);
+    try dialog.handleKey(.{ .char = 'h' }, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.env, dialog.model.runtime_tab);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.mcp, dialog.model.runtime_tab);
+    try dialog.handleKey(.right, .host_user_key, null);
+    try expectEqual(editor_model.RuntimeTab.env, dialog.model.runtime_tab);
+
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 28, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.renderIntoWindow(rootWindow(&screen));
+    try expect(try screenContains(allocator, &screen, "\u{2190}/\u{2192} or h/l sub-tab"));
+    try expect(try screenContains(allocator, &screen, "[Env]"));
+}
+
+test "FLD-EDT-001.I3 TUI-NAV-001.I8 Left/Right reverse-cycle skills and pullPolicy selectors" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local });
+    defer dialog.deinit();
+    dialog.model.selectSection(.options);
+    dialog.model.selected_row = 2;
+
+    try expectEqualStrings("off", dialog.model.optionValue("skills") orelse "off");
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("readwrite", dialog.model.optionValue("skills").?);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("readonly", dialog.model.optionValue("skills").?);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("off", dialog.model.optionValue("skills").?);
+    try dialog.handleKey(.right, .host_user_key, null);
+    try expectEqualStrings("readonly", dialog.model.optionValue("skills").?);
+    try dialog.handleKey(.right, .host_user_key, null);
+    try expectEqualStrings("readwrite", dialog.model.optionValue("skills").?);
+    try dialog.handleKey(.right, .host_user_key, null);
+    try expectEqualStrings("off", dialog.model.optionValue("skills").?);
+
+    dialog.model.selected_row = 5;
+    try expectEqualStrings("default", dialog.model.optionValue("pullPolicy") orelse "default");
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("never", dialog.model.optionValue("pullPolicy").?);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("missing", dialog.model.optionValue("pullPolicy").?);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("always", dialog.model.optionValue("pullPolicy").?);
+    try dialog.handleKey(.left, .host_user_key, null);
+    try expectEqualStrings("default", dialog.model.optionValue("pullPolicy").?);
+    try dialog.handleKey(.right, .host_user_key, null);
+    try expectEqualStrings("always", dialog.model.optionValue("pullPolicy").?);
+}
+
+test "FLD-EDT-001.I3 TUI-NAV-001.I8 editor sub-forms retreat and raw/vaxis Shift+Tab mappings" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local });
+    defer dialog.deinit();
+
+    try expectEqual(Key.backtab, mapVaxisKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try expectEqual(Key.tab, mapVaxisKey(.{ .codepoint = vaxis.Key.tab }).?);
+    var raw = RawParsedKey{};
+    var raw_keys: std.ArrayList(Key) = .empty;
+    defer raw_keys.deinit(allocator);
+    try raw.feed(allocator, "\x1b[Z", &raw_keys);
+    try expectEqual(@as(usize, 1), raw_keys.items.len);
+    try expectEqual(Key.backtab, raw_keys.items[0]);
+
+    const kinds = [_]FormKind{ .env, .port, .kit, .secret_command, .secret_ref, .mcp, .mount };
+    for (kinds) |kind| {
+        dialog.openForm(kind);
+        const count = dialog.form.fieldCount();
+        try expect(count >= 1);
+        try expectEqual(@as(usize, 0), dialog.form.field);
+        try dialog.handleKey(.backtab, .host_user_key, null);
+        try expectEqual(if (count == 1) @as(usize, 0) else count - 1, dialog.form.field);
+        try dialog.handleKey(.backtab, .host_user_key, null);
+        try expectEqual(if (count <= 2) @as(usize, 0) else count - 2, dialog.form.field);
+        try dialog.handleKey(.tab, .host_user_key, null);
+        try expectEqual(if (count == 1) @as(usize, 0) else count - 1, dialog.form.field);
+        try dialog.handleKey(.tab, .host_user_key, null);
+        try expectEqual(@as(usize, 0), dialog.form.field);
+        dialog.layer = .editor;
+        dialog.form.reset();
+    }
+}
+
+test "FLD-EDT-001.I3 TUI-NAV-001.I8 template init Shift+Tab reverse-toggles override/copy" {
+    // @test(FLD-EDT-001.I3#899e9392)
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/go.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n" });
+    const local = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local);
+    const tdir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(tdir);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{ .io = std.testing.io, .local_path = local, .templates_dir = tdir });
+    defer dialog.deinit();
+    try expectEqual(Layer.template_init, dialog.layer);
+    try expectEqual(templates.Mode.override, dialog.template_mode);
+    try dialog.handleKey(.backtab, .host_user_key, null);
+    try expectEqual(templates.Mode.copy, dialog.template_mode);
+    try dialog.handleKey(.backtab, .host_user_key, null);
+    try expectEqual(templates.Mode.override, dialog.template_mode);
+    try dialog.handleKey(.tab, .host_user_key, null);
+    try expectEqual(templates.Mode.copy, dialog.template_mode);
 }

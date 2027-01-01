@@ -12,6 +12,8 @@ pub const Key = union(enum) {
     right,
     page_up,
     page_down,
+    tab,
+    shift_tab,
     escape,
     enter,
     space,
@@ -179,6 +181,12 @@ pub fn mapKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.right and noPlainMods(vkey)) return .right;
     if (vkey.codepoint == vaxis.Key.page_up and noPlainMods(vkey)) return .page_up;
     if (vkey.codepoint == vaxis.Key.page_down and noPlainMods(vkey)) return .page_down;
+    if (vkey.codepoint == vaxis.Key.tab) {
+        if (noPlainMods(vkey)) return .tab;
+        if (vkey.mods.shift and !vkey.mods.ctrl and !vkey.mods.alt and
+            !vkey.mods.super and !vkey.mods.hyper and !vkey.mods.meta) return .shift_tab;
+        return null;
+    }
     if (isPlainEscape(vkey)) return .escape;
     if ((vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) and noPlainMods(vkey)) return .enter;
     if (vkey.codepoint == vaxis.Key.space and noPlainMods(vkey)) return .space;
@@ -392,8 +400,9 @@ pub const SettingsDialog = struct {
         }
     }
 
-    /// Handle a normalized host-user key (`j`/`k`/arrows/PgUp/PgDn/Space/Enter/Esc/s).
+    /// Handle a normalized host-user key (`j`/`k`/arrows/PgUp/PgDn/Tab/Shift+Tab/Space/Enter/Esc/s).
     /// Every non-host-user origin is rejected before mutation.
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     pub fn handleKey(self: *SettingsDialog, key: Key, origin: security.authz.Origin) Error!void {
         if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
         if (self.recording) {
@@ -417,6 +426,8 @@ pub const SettingsDialog = struct {
             .right => self.adjustRight(),
             .page_up => self.moveBy(-@as(i64, @intCast(self.pageSize()))),
             .page_down => self.moveBy(@as(i64, @intCast(self.pageSize()))),
+            .tab => self.moveBy(1),
+            .shift_tab => self.moveBy(-1),
             .space => self.adjustSpace(),
             .enter => try self.activate(),
             .escape => {
@@ -1057,4 +1068,32 @@ test "Settings modal draw is OOM safe" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "TUI-NAV-001.I8 SettingsDialog Tab/Shift+Tab moves focus without advancing at bounds" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var dialog = SettingsDialog.init(allocator, null, null, testInitial());
+    defer dialog.deinit();
+
+    try expectEqual(Key.tab, mapKey(.{ .codepoint = vaxis.Key.tab }).?);
+    try expectEqual(Key.shift_tab, mapKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try expect(mapKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true, .alt = true } }) == null);
+
+    try expectEqual(@as(usize, 0), dialog.selectedIndex());
+    try dialog.handleKey(.shift_tab, .host_user_key);
+    try expectEqual(@as(usize, 0), dialog.selectedIndex());
+    try dialog.handleVaxisKey(.{ .codepoint = vaxis.Key.tab }, .host_user_key);
+    try expectEqual(@as(usize, 1), dialog.selectedIndex());
+    try dialog.handleVaxisKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .host_user_key);
+    try expectEqual(@as(usize, 0), dialog.selectedIndex());
+    try dialog.handleKey(.down, .host_user_key);
+    try dialog.handleKey(.down, .host_user_key);
+    try expectEqual(@as(usize, 2), dialog.selectedIndex());
+    try dialog.handleKey(.shift_tab, .host_user_key);
+    try expectEqual(@as(usize, 1), dialog.selectedIndex());
+
+    try expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.shift_tab, .daemon_event));
+    try expectError(error.ExplicitHostUserActionRequired, dialog.handleVaxisKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .daemon_event));
+    try expectEqual(@as(usize, 1), dialog.selectedIndex());
 }

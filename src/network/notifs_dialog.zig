@@ -18,6 +18,7 @@ pub const Key = union(enum) {
     left,
     right,
     tab,
+    shift_tab,
     escape,
     enter,
     backspace,
@@ -140,6 +141,7 @@ pub const NotifsDialog = struct {
     /// Handle one normalized key event. `Tab` switches sections; navigation and
     /// action keys apply to the focused section.
     /// @implements(TUI-NAV-001.I7#ac3ac8ac)
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     /// @implements(NET-APR-001.I3#c1d58a35)
     /// @implements(NET-APR-001.I5#48c99ef5)
     /// @implements(NET-NTF-001.I5#fb24092c)
@@ -151,7 +153,7 @@ pub const NotifsDialog = struct {
         allow_host_callback: AllowHostCallback,
     ) Error!void {
         if (origin != .host_user_key) return error.ExplicitHostUserActionRequired;
-        if (key == .tab) {
+        if (key == .tab or key == .shift_tab) {
             self.section = if (self.section == .approvals) .feed else .approvals;
             return;
         }
@@ -1655,4 +1657,27 @@ fn gatherScreenText(allocator: std.mem.Allocator, screen: *vaxis.Screen) ![]u8 {
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
+}
+
+test "NET-APR-001.I3 TUI-NAV-001.I8 NotifsDialog Shift+Tab toggles focus between approvals and feed with authz" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    const sx = fake.asBackend();
+    var dialog = try NotifsDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx, .{});
+    try std.testing.expectEqual(Section.feed, dialog.section);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx, .{});
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try dialog.handleKey(.tab, .host_user_key, sx, .{});
+    try std.testing.expectEqual(Section.feed, dialog.section);
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.shift_tab, .daemon_event, sx, .{}),
+    );
+    try std.testing.expectEqual(Section.feed, dialog.section);
 }

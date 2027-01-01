@@ -29,6 +29,7 @@ pub const Key = union(enum) {
     left,
     right,
     tab,
+    shift_tab,
     escape,
     enter,
     backspace,
@@ -89,6 +90,7 @@ fn validationMessage(err: anyerror) []const u8 {
 /// @implements(NET-POL-001.I8#e9c74b12)
 /// @implements(NET-POL-001.I9#24810f6b)
 /// @implements(TUI-NAV-001.I7#ac3ac8ac)
+/// @implements(TUI-NAV-001.I8#020bb9bb)
 /// @implements(NET-POL-001.I5#5f8c6eb9)
 /// @implements(NET-POL-001.I6#0650faca)
 /// @implements(NET-POL-001.I7#f2e474de)
@@ -603,6 +605,15 @@ pub const NetworkDialog = struct {
                 self.clearFeedback();
                 return;
             },
+            .shift_tab => {
+                self.section = switch (self.section) {
+                    .connections => .approvals,
+                    .approvals => .rules,
+                    .rules => .connections,
+                };
+                self.clearFeedback();
+                return;
+            },
             .escape, .left, .right, .backspace, .up, .down, .page_up, .page_down => {},
             .enter => {
                 if (self.section == .approvals) try self.approveSelected(backend, origin);
@@ -800,7 +811,7 @@ pub const NetworkDialog = struct {
         origin: security.authz.Origin,
     ) Error!void {
         switch (key) {
-            .tab => {
+            .tab, .shift_tab => {
                 self.manual_mode = if (self.manual_mode == .allow) .deny else .allow;
                 self.clearFeedback();
             },
@@ -3796,7 +3807,7 @@ pub const SessionDialogs = struct {
         if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
         if (vkey.codepoint == vaxis.Key.left) return .left;
         if (vkey.codepoint == vaxis.Key.right) return .right;
-        if (vkey.codepoint == vaxis.Key.tab) return .tab;
+        if (vkey.codepoint == vaxis.Key.tab) return if (vkey.mods.shift) .shift_tab else .tab;
         if (vkey.codepoint == vaxis.Key.escape) return .escape;
         if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
         if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
@@ -3812,7 +3823,7 @@ pub const SessionDialogs = struct {
         if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
         if (vkey.codepoint == vaxis.Key.left) return .left;
         if (vkey.codepoint == vaxis.Key.right) return .right;
-        if (vkey.codepoint == vaxis.Key.tab) return .tab;
+        if (vkey.codepoint == vaxis.Key.tab) return if (vkey.mods.shift) .shift_tab else .tab;
         if (vkey.codepoint == vaxis.Key.escape) return .escape;
         if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
         if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
@@ -7255,4 +7266,46 @@ test "NET-POL-001.I9 renderer I9 path passes checkAllAllocationFailures without 
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "NET-POL-001.I8 TUI-NAV-001.I8 NetworkDialog Shift+Tab reverse-cycles tabs and manual mode with authz" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    const sx = fake.asBackend();
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+
+    try std.testing.expectEqual(Key.shift_tab, SessionDialogs.mapKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try std.testing.expectEqual(notifs_dialog.Key.shift_tab, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try std.testing.expectEqual(Key.tab, SessionDialogs.mapKey(.{ .codepoint = vaxis.Key.tab }).?);
+    try std.testing.expectEqual(notifs_dialog.Key.tab, SessionDialogs.mapNotifsKey(.{ .codepoint = vaxis.Key.tab }).?);
+
+    try std.testing.expectEqual(Section.connections, dialog.section);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.approvals, dialog.section);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.rules, dialog.section);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.connections, dialog.section);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.rules, dialog.section);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(Section.connections, dialog.section);
+
+    try dialog.handleKey(.{ .char = 'm' }, .host_user_key, sx);
+    try std.testing.expectEqual(Layer.sub_form, dialog.layer);
+    try std.testing.expectEqual(sandbox.backend.Decision.allow, dialog.manual_mode);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(sandbox.backend.Decision.deny, dialog.manual_mode);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try std.testing.expectEqual(sandbox.backend.Decision.allow, dialog.manual_mode);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try std.testing.expectEqual(sandbox.backend.Decision.deny, dialog.manual_mode);
+
+    try std.testing.expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.shift_tab, .daemon_event, sx),
+    );
+    try std.testing.expectEqual(sandbox.backend.Decision.deny, dialog.manual_mode);
 }

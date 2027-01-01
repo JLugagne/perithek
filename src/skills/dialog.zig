@@ -14,6 +14,7 @@ pub const Key = union(enum) {
     page_up,
     page_down,
     tab,
+    shift_tab,
     escape,
     enter,
     backspace,
@@ -530,7 +531,7 @@ pub const SkillsDialog = struct {
                 },
                 else => {},
             },
-            .escape, .enter, .tab, .left, .right, .backspace => {},
+            .escape, .enter, .tab, .shift_tab, .left, .right, .backspace => {},
         }
     }
 
@@ -539,6 +540,7 @@ pub const SkillsDialog = struct {
             .escape => self.cancelSublayer(),
             .up => self.form.retreatField(),
             .tab, .down => self.form.advanceField(),
+            .shift_tab => self.form.retreatField(),
             .backspace => self.form.backspace(),
             .enter => try self.submitAdd(backend),
             .char => |ch| {
@@ -588,13 +590,14 @@ pub const SkillsDialog = struct {
                 'n', 'N' => self.cancelSublayer(),
                 else => {},
             },
-            .up, .down, .left, .right, .tab, .backspace, .page_up, .page_down => {},
+            .up, .down, .left, .right, .tab, .shift_tab, .backspace, .page_up, .page_down => {},
         }
     }
 
     /// Handle one normalized key. Rejects non-host origins before any mutation.
     /// @implements(SKL-MGT-001.I7#25809b26)
     /// @implements(SEC-AUT-001.I1#84559aa1)
+    /// @implements(TUI-NAV-001.I8#020bb9bb)
     pub fn handleKey(
         self: *SkillsDialog,
         key: Key,
@@ -984,7 +987,7 @@ pub const SkillsDialogRenderer = struct {
         const footer_text = if (dialog.loading.isActive())
             "Processing...  Esc cancel"
         else
-            "Tab next \u{00B7} Space overwrite \u{00B7} Enter add \u{00B7} Esc cancel";
+            "Tab/Shift+Tab field \u{00B7} Space overwrite \u{00B7} Enter add \u{00B7} Esc cancel";
         _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, secondary, bg, false);
     }
 
@@ -1085,7 +1088,7 @@ fn mapKey(vkey: vaxis.Key) ?Key {
     if (vkey.codepoint == vaxis.Key.down) return .down;
     if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
     if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
-    if (vkey.codepoint == vaxis.Key.tab) return .tab;
+    if (vkey.codepoint == vaxis.Key.tab) return if (vkey.mods.shift) .shift_tab else .tab;
     if (vkey.codepoint == vaxis.Key.escape) return .escape;
     if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
     if (vkey.codepoint == vaxis.Key.backspace) return .backspace;
@@ -3138,4 +3141,54 @@ test "SKL-MGT-001.I2 I6 detached import preview and async refresh update mode" {
     try expect(controller.dialog.?.pending_import_preview == null);
     try expect(controller.dialog.?.inlineError() == null);
     provider.vtable.shutdown.?(provider.ctx);
+}
+
+test "SKL-MGT-001.I8 TUI-NAV-001.I8 SkillsDialog Shift+Tab reverse-cycles add form fields with authz" {
+    // @test(TUI-NAV-001.I8#020bb9bb)
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\n" });
+    var backend = TestBackend.init(allocator);
+    const sx = backend.asBackend();
+    var dialog = try SkillsDialog.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer dialog.deinit();
+
+    try expectEqual(Key.shift_tab, mapKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }).?);
+    try expectEqual(Key.tab, mapKey(.{ .codepoint = vaxis.Key.tab }).?);
+
+    try dialog.handleKey(.{ .char = 'a' }, .host_user_key, sx);
+    try expectEqual(Layer.add_form, dialog.layer);
+    try expectEqual(AddField.repository, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try expectEqual(AddField.overwrite, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try expectEqual(AddField.skills_filter, dialog.form.field);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try expectEqual(AddField.repository, dialog.form.field);
+
+    var renderer = SkillsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try dialog.handleKey(.shift_tab, .host_user_key, sx);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    {
+        const text = try screenText(allocator, &screen);
+        defer allocator.free(text);
+        try expect(std.mem.indexOf(u8, text, "> [ ] Overwrite existing (--force)") != null);
+    }
+
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try expectEqual(AddField.repository, dialog.form.field);
+    try dialog.handleKey(.tab, .host_user_key, sx);
+    try expectEqual(AddField.skills_filter, dialog.form.field);
+
+    try expectError(
+        error.ExplicitHostUserActionRequired,
+        dialog.handleKey(.shift_tab, .daemon_event, sx),
+    );
+    try expectEqual(AddField.skills_filter, dialog.form.field);
 }
