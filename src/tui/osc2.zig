@@ -33,7 +33,7 @@ pub const Options = struct {
 };
 
 /// Formatting, lazy emission, unread reset, BEL gating and cleanup state for `TUI-OSC-001`.
-/// @implements(TUI-OSC-001#a4f50458)
+/// @implements(TUI-OSC-001#e155e832)
 pub const Osc2Controller = struct {
     allocator: std.mem.Allocator,
     writer: Writer,
@@ -50,8 +50,8 @@ pub const Osc2Controller = struct {
     seen_approval_ids: std.StringHashMapUnmanaged(u8) = .empty,
 
     /// Initialize controller state and sanitized labels.
-    /// @implements(TUI-OSC-001#a4f50458)
-    /// @implements(TUI-OSC-001.I2#86785700)
+    /// @implements(TUI-OSC-001#e155e832)
+    /// @implements(TUI-OSC-001.I2#6aaca3f2)
     /// @implements(TUI-OSC-001.I6#8573e8ed)
     pub fn init(allocator: std.mem.Allocator, options: Options) Error!Osc2Controller {
         const clean_agent = security.display.sanitizeWindowTitle(allocator, options.agent) catch return error.OutOfMemory;
@@ -166,7 +166,7 @@ pub const Osc2Controller = struct {
 
     /// Enter Notifications & Approvals: reset unread to 0 and immediately flush OSC 2.
     /// @implements(TUI-OSC-001.I4#b4f510a2)
-    /// @implements(TUI-OSC-001.S2#95ea0d71)
+    /// @implements(TUI-OSC-001.S2#c56a8191)
     pub fn enterApprovalsDialog(self: *Osc2Controller) Error!void {
         self.dialog_open = true;
         self.unread_count = 0;
@@ -184,19 +184,19 @@ pub const Osc2Controller = struct {
         if (total > 0) {
             return std.fmt.allocPrint(
                 allocator,
-                "[!{d}] perithek · {s} ({s})",
-                .{ total, self.agent_name, self.sandbox_name },
+                "[!{d}] perithek · {s}",
+                .{ total, self.sandbox_name },
             ) catch return error.OutOfMemory;
         }
         return std.fmt.allocPrint(
             allocator,
-            "perithek · {s} ({s})",
-            .{ self.agent_name, self.sandbox_name },
+            "perithek · {s}",
+            .{self.sandbox_name},
         ) catch return error.OutOfMemory;
     }
 
     /// Emit pending OSC 2 title and/or BEL, preserving dirty state on WouldBlock.
-    /// @implements(TUI-OSC-001.I2#86785700)
+    /// @implements(TUI-OSC-001.I2#6aaca3f2)
     /// @implements(TUI-OSC-001.I3#18f9f1d2)
     /// @implements(TUI-OSC-001.E1#c3db2c34)
     pub fn flush(self: *Osc2Controller) Error!void {
@@ -349,11 +349,11 @@ test "TUI-OSC-001.I1 saturating total equals open approvals plus unread alerts" 
     try ctl.flush();
     const out = try fw.take(allocator);
     defer allocator.free(out);
-    try expect(std.mem.startsWith(u8, out, "\x1b]2;[!18446744073709551615] perithek · opencode (my-box)\x07"));
+    try expect(std.mem.startsWith(u8, out, "\x1b]2;[!18446744073709551615] perithek · my-box\x07"));
 }
 
 test "TUI-OSC-001.I2 exact title format for positive and zero totals" {
-    // @test(TUI-OSC-001.I2#86785700)
+    // @test(TUI-OSC-001.I2#6aaca3f2)
     const allocator = std.testing.allocator;
     var fw = FakeWriter{};
     defer fw.deinit(allocator);
@@ -368,21 +368,21 @@ test "TUI-OSC-001.I2 exact title format for positive and zero totals" {
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;perithek · my-box\x07", out);
     }
     ctl.setCounters(1, 3);
     try ctl.flush();
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!4] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!4] perithek · my-box\x07", out);
     }
     ctl.setCounters(0, 0);
     try ctl.flush();
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;perithek · my-box\x07", out);
     }
 }
 
@@ -400,7 +400,7 @@ test "TUI-OSC-001.I3 lazy delta emission only writes when title changes" {
     try ctl.flush();
     const first = try fw.take(allocator);
     defer allocator.free(first);
-    try expect(std.mem.indexOf(u8, first, "perithek · claude (claude-demo)") != null);
+    try expect(std.mem.indexOf(u8, first, "perithek · claude-demo") != null);
     try expectEqual(@as(usize, 1), fw.attempts);
 
     try ctl.flush();
@@ -413,7 +413,7 @@ test "TUI-OSC-001.I3 lazy delta emission only writes when title changes" {
     try ctl.flush();
     const second = try fw.take(allocator);
     defer allocator.free(second);
-    try expectEqualStrings("\x1b]2;[!2] perithek · claude (claude-demo)\x07", second);
+    try expectEqualStrings("\x1b]2;[!2] perithek · claude-demo\x07", second);
     try expectEqual(@as(usize, 2), fw.attempts);
 
     try ctl.flush();
@@ -443,12 +443,12 @@ test "TUI-OSC-001.I4 entering dialog resets unread and immediately updates OSC 2
     try expectEqual(@as(u64, 1), ctl.totalAlerts());
     const out = try fw.take(allocator);
     defer allocator.free(out);
-    try expectEqualStrings("\x1b]2;[!1] perithek · opencode (my-box)\x07", out);
+    try expectEqualStrings("\x1b]2;[!1] perithek · my-box\x07", out);
     ctl.leaveApprovalsDialog();
 }
 
 test "TUI-OSC-001.S2 opening approvals resets unread from 3 to 0 and immediately updates OSC 2" {
-    // @test(TUI-OSC-001.S2#95ea0d71)
+    // @test(TUI-OSC-001.S2#c56a8191)
     // @test(TUI-OSC-001.I4#b4f510a2)
     const allocator = std.testing.allocator;
     var fw = FakeWriter{};
@@ -464,12 +464,12 @@ test "TUI-OSC-001.S2 opening approvals resets unread from 3 to 0 and immediately
     {
         const initial = try fw.take(allocator);
         defer allocator.free(initial);
-        try expectEqualStrings("\x1b]2;[!4] perithek · opencode (my-box)\x07", initial);
+        try expectEqualStrings("\x1b]2;[!4] perithek · my-box\x07", initial);
     }
     try ctl.enterApprovalsDialog();
     const updated = try fw.take(allocator);
     defer allocator.free(updated);
-    try expectEqualStrings("\x1b]2;[!1] perithek · opencode (my-box)\x07", updated);
+    try expectEqualStrings("\x1b]2;[!1] perithek · my-box\x07", updated);
 }
 
 test "TUI-OSC-001.I4 setCounters enforces zero unread while approvals dialog is open" {
@@ -488,7 +488,7 @@ test "TUI-OSC-001.I4 setCounters enforces zero unread while approvals dialog is 
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!4] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!4] perithek · my-box\x07", out);
     }
 
     try ctl.enterApprovalsDialog();
@@ -496,7 +496,7 @@ test "TUI-OSC-001.I4 setCounters enforces zero unread while approvals dialog is 
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;perithek · my-box\x07", out);
     }
     // Standalone caller cannot re-inflate unread while dialog remains open.
     ctl.setCounters(2, 9);
@@ -506,7 +506,7 @@ test "TUI-OSC-001.I4 setCounters enforces zero unread while approvals dialog is 
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!2] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!2] perithek · my-box\x07", out);
     }
     // Leaving the dialog allows unread counts again.
     ctl.leaveApprovalsDialog();
@@ -517,7 +517,7 @@ test "TUI-OSC-001.I4 setCounters enforces zero unread while approvals dialog is 
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!11] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!11] perithek · my-box\x07", out);
     }
 }
 
@@ -549,7 +549,7 @@ test "TUI-OSC-001.I4 ResyncState integration suppresses unread while dialog open
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;perithek · my-box\x07", out);
     }
 
     // Live blocked alerts increment unread (2).
@@ -562,7 +562,7 @@ test "TUI-OSC-001.I4 ResyncState integration suppresses unread while dialog open
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expect(std.mem.indexOf(u8, out, "[!2] perithek · opencode (my-box)") != null);
+        try expect(std.mem.indexOf(u8, out, "[!2] perithek · my-box") != null);
     }
 
     // Entering dialog clears unread and suppresses alerts while open.
@@ -571,7 +571,7 @@ test "TUI-OSC-001.I4 ResyncState integration suppresses unread while dialog open
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;perithek · my-box\x07", out);
     }
     try state.applyLiveBlocked("a.example.com");
     sum = state.summary();
@@ -598,7 +598,7 @@ test "TUI-OSC-001.I4 ResyncState integration suppresses unread while dialog open
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!3] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!3] perithek · my-box\x07", out);
     }
 }
 
@@ -617,7 +617,7 @@ fn applyResync(
 
 test "TUI-OSC-001.I5 S1 BEL only for unseen post-startup approvals and never for blocked alerts" {
     // @test(TUI-OSC-001.I5#d241b464)
-    // @test(TUI-OSC-001.S1#c2653d56)
+    // @test(TUI-OSC-001.S1#da40c220)
     const allocator = std.testing.allocator;
     var fw = FakeWriter{};
     defer fw.deinit(allocator);
@@ -638,7 +638,7 @@ test "TUI-OSC-001.I5 S1 BEL only for unseen post-startup approvals and never for
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expect(std.mem.indexOf(u8, out, "[!1] perithek · opencode (my-box)") != null);
+        try expect(std.mem.indexOf(u8, out, "[!1] perithek · my-box") != null);
         try expect(std.mem.indexOfScalar(u8, out, 0x07) != null); // only OSC terminator
         try expectEqual(@as(usize, 1), std.mem.count(u8, out, &[_]u8{0x07}));
     }
@@ -667,7 +667,7 @@ test "TUI-OSC-001.I5 S1 BEL only for unseen post-startup approvals and never for
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expect(std.mem.startsWith(u8, out, "\x1b]2;[!2] perithek · opencode (my-box)\x07"));
+        try expect(std.mem.startsWith(u8, out, "\x1b]2;[!2] perithek · my-box\x07"));
         try expect(std.mem.endsWith(u8, out, "\x07"));
         try expect(std.mem.count(u8, out, &[_]u8{0x07}) == 2);
     }
@@ -682,7 +682,7 @@ test "TUI-OSC-001.I5 S1 BEL only for unseen post-startup approvals and never for
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!3] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!3] perithek · my-box\x07", out);
         try expect(std.mem.indexOfScalar(u8, out, 0x07) != null);
         try expectEqual(@as(usize, 1), std.mem.count(u8, out, &[_]u8{0x07}));
     }
@@ -841,7 +841,7 @@ test "TUI-OSC-001.E1 WouldBlock keeps counters and retries dirty title and BEL c
     {
         const out = try fw.take(allocator);
         defer allocator.free(out);
-        try expectEqualStrings("\x1b]2;[!3] perithek · opencode (my-box)\x07", out);
+        try expectEqualStrings("\x1b]2;[!3] perithek · my-box\x07", out);
     }
 
     // BEL write would-block: title already emitted, BEL retried alone next cycle.
@@ -867,14 +867,14 @@ test "TUI-OSC-001.E1 WouldBlock keeps counters and retries dirty title and BEL c
     {
         const out = try fw2.take(allocator);
         defer allocator.free(out);
-        try expect(std.mem.startsWith(u8, out, "\x1b]2;[!1] perithek · opencode (my-box)\x07"));
+        try expect(std.mem.startsWith(u8, out, "\x1b]2;[!1] perithek · my-box\x07"));
         try expect(std.mem.endsWith(u8, out, "\x07"));
         try expectEqual(@as(usize, 2), std.mem.count(u8, out, &[_]u8{0x07}));
     }
 }
 
 test "TUI-OSC-001 setLabels updates sanitized labels and suppresses unchanged emission" {
-    // @test(TUI-OSC-001.I2#86785700)
+    // @test(TUI-OSC-001.I2#6aaca3f2)
     // @test(TUI-OSC-001.I6#8573e8ed)
     const allocator = std.testing.allocator;
     var fw = FakeWriter{};
@@ -894,7 +894,7 @@ test "TUI-OSC-001 setLabels updates sanitized labels and suppresses unchanged em
     try ctl.flush();
     const out = try fw.take(allocator);
     defer allocator.free(out);
-    try expectEqualStrings("\x1b]2;perithek · opencode (box-b)\x07", out);
+    try expectEqualStrings("\x1b]2;perithek · box-b\x07", out);
     try ctl.flush();
     try expectEqual(@as(usize, 0), fw.bytes.items.len);
 }

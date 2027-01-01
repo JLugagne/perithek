@@ -2,11 +2,11 @@ id: TUI-OSC-001
 domain: tui
 title: Host window title OSC 2 updates and optional approval bell
 status: validated
-rev: 2
-validated_hash: a4f50458
+rev: 3
+validated_hash: e155e832
 glossary_hash: 9f6cba67
 statement: |
-  Perithek must update the host terminal window title via OSC 2 with total open alerts, agent name, and sandbox name.
+  Perithek must update the host terminal window title via OSC 2 with total open alerts and sandbox name.
   When host configuration sets bell alert to true, perithek must emit ASCII BEL only when a new approval request arrives.
 terms:
   - window title
@@ -15,7 +15,7 @@ invariants:
   - id: TUI-OSC-001.I1
     text: Total window alert count equals open_approvals plus unread_count.
   - id: TUI-OSC-001.I2
-    text: When total alert count is positive, OSC 2 is "[!<total>] perithek · <agent> (<sandbox>)"; when zero, it is "perithek · <agent> (<sandbox>)".
+    text: When total alert count is positive, OSC 2 is "[!<total>] perithek · <sandbox>"; when zero, it is "perithek · <sandbox>".
   - id: TUI-OSC-001.I3
     text: Perithek emits OSC 2 only when the computed window title changes.
   - id: TUI-OSC-001.I4
@@ -30,11 +30,11 @@ scenarios:
   - id: TUI-OSC-001.S1
     given: Sandbox my-box runs opencode with bell alert set to true, zero unread alerts, and zero open approvals.
     when: Two new approval requests arrive from sbx events.
-    then: Perithek updates the OSC 2 window title to "[!2] perithek · opencode (my-box)" and emits ASCII BEL.
+    then: Perithek updates the OSC 2 window title to "[!2] perithek · my-box" and emits ASCII BEL.
   - id: TUI-OSC-001.S2
     given: The unread counter is 3 and open approvals is 1 (total 4).
     when: The host-user opens the Notifications and Approvals dialog via Alt+H then a.
-    then: Perithek resets the unread counter to 0 and updates the OSC 2 window title to "[!1] perithek · opencode (my-box)".
+    then: Perithek resets the unread counter to 0 and updates the OSC 2 window title to "[!1] perithek · my-box".
 errors:
   - id: TUI-OSC-001.E1
     when: The host terminal output stream returns a transient EAGAIN on OSC 2 write.

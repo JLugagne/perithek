@@ -102,8 +102,8 @@ Perithek renders every panel through an active `Theme` palette (`src/tui/tokens.
 
 ## 5. Window Title (`OSC 2`) and Optional `BEL` (`TUI-OSC-001`)
 - **Total count**: `total = open_approvals + unread_count`.
-- **When `total > 0`**: `[!<total>] perithek · <agent> (<sandbox>)`.
-- **When `total == 0`**: `perithek · <agent> (<sandbox>)`.
+- **When `total > 0`**: `[!<total>] perithek · <sandbox>`.
+- **When `total == 0`**: `perithek · <sandbox>`.
 - **Lazy emission**: emit `OSC 2` only when the formatted title changes.
 - **Reset on view**: opening Notifications and Approvals (`a`) resets `unread_count` to `0` and updates `OSC 2` immediately; historical startup log entries and events arriving while the dialog is open do not increment `unread_count`, live blocked events advance per-host baselines, reconnect resync counts only positive block deltas above observed baselines, and hot recreation resets baselines and clears stale approvals.
 - **Optional `BEL` (`0x07`)**: emitted only when `bell_alert` is `true` in `config.json` and a previously unseen open approval ID arrives after initial startup resynchronization; blocked connections never emit `BEL`.

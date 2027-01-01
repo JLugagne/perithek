@@ -137,7 +137,7 @@ The single bottom row displays live session state:
 - **Counters:** `▲ <N> apr` shows open network approval requests; `✕ <N> unread` shows newly blocked host notifications since you last opened `[a]` Approvals & Notifs.
 - **`OFFLINE` badge:** Shown in red whenever `sandboxd` is unreachable; Perithek automatically reconnects and resynchronizes state with exponential backoff.
 - **Narrow terminals (`< 80` columns):** Automatically hides agent name, template label, and shortcut hints while keeping the focus badge, `OFFLINE` indicator, and approval/unread counters visible.
-- **Terminal window title (`OSC 2`):** Updates lazily to `[!<total>] perithek · <agent> (<sandbox>)` when `open_approvals + unread_count > 0` (and omits `[!<total>]` when `0`), then clears/restores the title on exit. If `bell_alert` is `true` in `config.json`, Perithek emits an ASCII `BEL` (`0x07`) when a new approval request arrives after startup sync.
+- **Terminal window title (`OSC 2`):** Updates lazily to `[!<total>] perithek · <sandbox>` when `open_approvals + unread_count > 0` (and omits `[!<total>]` when `0`), then clears/restores the title on exit. If `bell_alert` is `true` in `config.json`, Perithek emits an ASCII `BEL` (`0x07`) when a new approval request arrives after startup sync.
 
 ### Instant VM Console (`Alt+I` / `Alt+H`)
 

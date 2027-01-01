@@ -1582,7 +1582,7 @@ fn runAgentSession(
     templates_dir: ?[]const u8,
 ) u8 {
     var session = TerminalSession.init(ctx.streams);
-    const title_label = std.fmt.allocPrint(allocator, "perithek · {s}", .{plan.resolved_agent}) catch {
+    const title_label = std.fmt.allocPrint(allocator, "perithek · {s}", .{plan.resolved_name.slice()}) catch {
         writeDiag(ctx.streams.stderr_fd, "perithek: out of memory preparing window title\n");
         return 1;
     };

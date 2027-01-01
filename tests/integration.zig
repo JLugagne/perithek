@@ -845,7 +845,7 @@ test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals,
     try expect(std.mem.indexOf(u8, status_text, "▲ 2 apr") != null);
     try expect(std.mem.indexOf(u8, status_text, "✕ 2 unread") != null);
     try expect(std.mem.indexOf(u8, status_text, "AGENT") != null);
-    try expect(std.mem.indexOf(u8, osc_rec.bytes(), "\x1b]2;[!4] perithek · claude (opencode-perithek)\x07") != null);
+    try expect(std.mem.indexOf(u8, osc_rec.bytes(), "\x1b]2;[!4] perithek · opencode-perithek\x07") != null);
     osc_rec.clear();
 
     // Open Host Menu with real Ctrl+G byte and enter [a] through feedHostBytes.
@@ -897,7 +897,7 @@ test "integration E2E SBX-IN-001 TUI-IN-001 NET-IN-001 live events to approvals,
     try expectEqual(@as(usize, 1), worker.summary().open_approvals);
     try expectEqual(@as(u32, 1), bar.open_approvals);
     try osc.flush();
-    try expect(std.mem.indexOf(u8, osc_rec.bytes(), "perithek · claude (opencode-perithek)") != null);
+    try expect(std.mem.indexOf(u8, osc_rec.bytes(), "perithek · opencode-perithek") != null);
     osc_rec.clear();
 
     // Feed quick-allow blocked host through conflict confirmation.

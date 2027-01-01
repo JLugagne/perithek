@@ -2332,7 +2332,7 @@ test "session OverlayState.notice filters non-approvals dialogs and suppresses o
     try expect(ctl.dialog_open);
     try expectEqual(@as(u64, 0), worker.summary().unread_count);
     const emitted = rec.take(&out_buf);
-    try expect(std.mem.indexOf(u8, emitted, "perithek · opencode (my-box)\x07") != null);
+    try expect(std.mem.indexOf(u8, emitted, "perithek · my-box\x07") != null);
     try expect(std.mem.indexOf(u8, emitted, "[!") == null);
 
     // Alerts arriving while approvals is open update baselines but stay suppressed.
@@ -2481,7 +2481,7 @@ fn fillPipeToEagain(fd: c_int) !usize {
 }
 
 test "session OscWriter returns WouldBlock on offset 0 and completes partial sequences" {
-    const osc = "\x1b]2;[!2] perithek · opencode (my-box)\x07";
+    const osc = "\x1b]2;[!2] perithek · my-box\x07";
     {
         var fds: [2]c_int = .{ -1, -1 };
         try expectEqual(@as(c_int, 0), std.c.pipe(&fds));
