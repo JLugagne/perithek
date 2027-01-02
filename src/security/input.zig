@@ -50,6 +50,35 @@ fn checkCommon(value: []const u8) ValidationError!void {
     }
 }
 
+fn hasC1ControlOrRawC1(value: []const u8) bool {
+    var i: usize = 0;
+    while (i < value.len) {
+        const b = value[i];
+        if (b < 0x80) {
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            if (b >= 0x80 and b <= 0x9F) return true;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > value.len) {
+            if (b >= 0x80 and b <= 0x9F) return true;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(value[i .. i + seq_len]) catch {
+            if (b >= 0x80 and b <= 0x9F) return true;
+            i += 1;
+            continue;
+        };
+        if (cp >= 0x80 and cp <= 0x9F) return true;
+        i += seq_len;
+    }
+    return false;
+}
+
 fn scanPathControls(value: []const u8) ValidationError!void {
     if (value.len == 0) return error.Empty;
     if (value[0] == '-') return error.InitialHyphen;
@@ -57,9 +86,9 @@ fn scanPathControls(value: []const u8) ValidationError!void {
     while (i < value.len) {
         const b = value[i];
         if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
-        if (b == 0xC2 and i + 1 < value.len) {
-            const next = value[i + 1];
-            if (next >= 0x80 and next <= 0x9F) return error.ControlCharacter;
+        if (b >= 0x80) {
+            if (hasC1ControlOrRawC1(value[i..])) return error.ControlCharacter;
+            break;
         }
         i += 1;
     }
@@ -214,11 +243,15 @@ pub fn validateHostname(value: []const u8) ValidationError!void {
     if (host.len == 0) return error.InvalidHostname;
     if (std.mem.eql(u8, host, "*")) return error.InvalidHostname;
     if (isValidIpv4(host)) return;
-    const final_label = if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot|
-        host[dot + 1 ..]
-    else
-        host;
-    if (isAllAsciiDigits(final_label)) return error.InvalidHostname;
+    if (isAllAsciiDigits(host)) return error.InvalidHostname;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    var numeric_labels: usize = 0;
+    var label_count: usize = 0;
+    while (labels.next()) |label| {
+        label_count += 1;
+        if (isAllAsciiDigits(label)) numeric_labels += 1;
+    }
+    if (label_count > 1 and numeric_labels == label_count) return error.InvalidHostname;
     if (!isValidDomainPattern(host)) return error.InvalidHostname;
 }
 
@@ -354,12 +387,14 @@ fn splitRepoHostPort(authority: []const u8) ?HostPort {
 
 fn isValidRepoHost(host: []const u8) bool {
     if (host.len == 0) return false;
-    if (host[0] == '-' or host[0] == '.') return false;
-    if (host[host.len - 1] == '-' or host[host.len - 1] == '.') return false;
-    if (std.mem.indexOf(u8, host, "..") != null) return false;
-    for (host) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-') continue;
-        return false;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0) return false;
+        if (label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |ch| {
+            if (std.ascii.isAlphanumeric(ch) or ch == '-') continue;
+            return false;
+        }
     }
     return true;
 }
@@ -475,11 +510,12 @@ pub fn validateSkillRepo(value: []const u8) ValidationError!void {
 
 /// @implements(SEC-INP-001.I2#ab91e2ed)
 pub fn invokeProgramIsShell(program: []const u8) bool {
-    const base = std.fs.path.basename(program);
+    var base = std.fs.path.basename(program);
+    if (std.ascii.endsWithIgnoreCase(base, ".exe")) base = base[0 .. base.len - 4];
     const shells = [_][]const u8{
-        "sh",         "bash",           "dash", "zsh",      "ksh", "mksh",
-        "ash",        "csh",            "tcsh", "fish",     "cmd", "cmd.exe",
-        "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "sh",   "bash", "dash", "zsh",  "ksh", "mksh",
+        "ash",  "csh",  "tcsh", "fish", "cmd", "powershell",
+        "pwsh",
     };
     for (shells) |shell| {
         if (std.ascii.eqlIgnoreCase(base, shell)) return true;
@@ -492,7 +528,7 @@ pub fn invokeProgramIsShell(program: []const u8) bool {
 pub fn validateDirectArgv(program: []const u8, args: []const []const u8) ValidationError!void {
     try validateExecutable(program);
     for (args) |arg| {
-        if (containsUtf8C1(arg)) return error.ControlCharacter;
+        if (hasC1ControlOrRawC1(arg)) return error.ControlCharacter;
         for (arg) |b| {
             if (b < 0x20 or b == 0x7F) return error.ControlCharacter;
         }
@@ -846,4 +882,27 @@ test "SEC-INP-001.E1 rejects invalid values with a validation error" {
     try std.testing.expectError(error.InitialHyphen, validateExecutable("-bin"));
     try std.testing.expectError(error.InvalidTargetPath, validateContainerTargetPath("relative"));
     try std.testing.expectError(error.Whitespace, validateDaemonIdentifier("bad id"));
+}
+
+test "REVIEW-BUG security raw 8-bit C1 bytes bypass path and argv validators" {
+    try std.testing.expectError(error.ControlCharacter, validateHostPath("a\x9bb"));
+    try std.testing.expectError(error.ControlCharacter, validateExecutable("a\x9bb"));
+    try std.testing.expectError(error.ControlCharacter, validateContainerTargetPath("/a\x9bb"));
+    try std.testing.expectError(error.ControlCharacter, validateDirectArgv("sbx", &.{"a\x9db"}));
+}
+
+test "REVIEW-BUG security hostname validator rejects valid numeric final label" {
+    try validateHostname("example.123");
+    try validateHostname("*.123");
+}
+
+test "REVIEW-BUG security invokeProgramIsShell misses .exe POSIX shell variants" {
+    try std.testing.expect(invokeProgramIsShell("bash.exe"));
+    try std.testing.expectError(error.ShellWrapperForbidden, validateExecutable("/usr/bin/bash.exe"));
+}
+
+test "REVIEW-BUG security skill repo host accepts invalid DNS labels" {
+    try std.testing.expectError(error.InvalidSkillRepo, validateSkillRepo("https://git-.example.com/org/repo.git"));
+    try std.testing.expectError(error.InvalidSkillRepo, validateSkillRepo("https://git.-example.com/org/repo.git"));
+    try std.testing.expectError(error.InvalidSkillRepo, validateSkillRepo("git@git-.example.com:org/repo"));
 }

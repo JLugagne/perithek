@@ -749,6 +749,42 @@ fn validateEffectiveConfig(object: *const std.json.ObjectMap) Error!void {
         };
         if (!isValidThemeName(text)) return error.InvalidThemeName;
     }
+    if (object.get("vm_shell")) |value| {
+        const text = switch (value) {
+            .string => |s| s,
+            else => return error.WrongType,
+        };
+        try validateVmShell(text);
+    }
+    if (object.get("templates_dir")) |value| {
+        const text = switch (value) {
+            .string => |s| s,
+            else => return error.WrongType,
+        };
+        try validateTemplatesDir(text);
+    }
+    if (object.get("bell_alert")) |value| {
+        switch (value) {
+            .bool => {},
+            else => return error.WrongType,
+        }
+    }
+    if (object.get("agents")) |value| {
+        const array = switch (value) {
+            .array => |arr| arr,
+            else => return error.WrongType,
+        };
+        for (array.items, 0..) |item, i| {
+            const name = switch (item) {
+                .string => |s| s,
+                else => return error.WrongType,
+            };
+            if (!isValidShellWrapperAgent(name)) return error.InvalidAgentName;
+            for (array.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.string, name)) return error.DuplicateAgentName;
+            }
+        }
+    }
 }
 
 fn saveMutationAtomic(
@@ -794,6 +830,7 @@ fn saveMutationAtomic(
     switch (mutation) {
         .theme => |theme_name| {
             try setStringField(object, arena_alloc, "theme", theme_name);
+            try validateEffectiveConfig(object);
         },
         .settings => |update| {
             try applySettingsUpdate(object, arena_alloc, update);
@@ -805,6 +842,7 @@ fn saveMutationAtomic(
     std.json.Stringify.value(value, .{ .whitespace = .indent_2 }, &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll("\n") catch return error.OutOfMemory;
     const bytes = out.written();
+    if (bytes.len > max_config_bytes) return error.ConfigWriteFailed;
 
     const dirname_raw = std.fs.path.dirname(path) orelse ".";
     const dirname = if (dirname_raw.len == 0) "." else dirname_raw;
@@ -1973,4 +2011,64 @@ test "CFG-HST-001 OOM: parse with agents frees allocations on failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{env});
+}
+
+test "REVIEW-BUG config atomic save persists invalid vm_shell field" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "config.json",
+        .data = "{\"vm_shell\":\"bash -c\"}",
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(path);
+    try std.testing.expectError(
+        error.InvalidVmShell,
+        saveSettings(std.testing.io, allocator, path, .{ .split_position = .top }),
+    );
+}
+
+test "REVIEW-BUG config saveTheme persists duplicate shortcuts" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "config.json",
+        .data = "{\"host_shortcut\":\"Alt+H\"}",
+    });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(path);
+    try std.testing.expectError(
+        error.DuplicateShortcut,
+        saveTheme(std.testing.io, allocator, path, "dark"),
+    );
+}
+
+test "REVIEW-BUG config saveMutationAtomic can write file larger than loader limit" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const shell_len = 1024 * 1024 - 32;
+    const big_shell = try allocator.alloc(u8, shell_len);
+    defer allocator.free(big_shell);
+    big_shell[0] = '/';
+    @memset(big_shell[1..], 'a');
+    const json = try allocator.alloc(u8, shell_len + 32);
+    defer allocator.free(json);
+    const content = try std.fmt.bufPrint(json, "{{\"vm_shell\":\"{s}\"}}", .{big_shell});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = content });
+    const base = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(path);
+    var initial = try loadFromPath(std.testing.io, allocator, path, .{ .xdg_config_home = base });
+    initial.deinit(allocator);
+    saveTheme(std.testing.io, allocator, path, "dark") catch return;
+    var reloaded = try loadFromPath(std.testing.io, allocator, path, .{ .xdg_config_home = base });
+    reloaded.deinit(allocator);
 }

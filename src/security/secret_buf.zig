@@ -107,6 +107,15 @@ pub fn secretLeaked(haystack: []const u8, secret: []const u8) bool {
 pub fn redactSecret(allocator: std.mem.Allocator, text: []const u8, secret: []const u8) ![]u8 {
     if (secret.len == 0) return allocator.dupe(u8, text);
 
+    const marker: []const u8 = if (std.mem.indexOf(u8, redacted_marker, secret) == null)
+        redacted_marker
+    else if (std.mem.indexOf(u8, "<redacted>", secret) == null)
+        "<redacted>"
+    else if (std.mem.indexOf(u8, "***", secret) == null)
+        "***"
+    else
+        "";
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -114,7 +123,7 @@ pub fn redactSecret(allocator: std.mem.Allocator, text: []const u8, secret: []co
     while (i < text.len) {
         if (std.mem.indexOfPos(u8, text, i, secret)) |found| {
             try out.appendSlice(allocator, text[i..found]);
-            try out.appendSlice(allocator, redacted_marker);
+            try out.appendSlice(allocator, marker);
             i = found + secret.len;
         } else {
             try out.appendSlice(allocator, text[i..]);
@@ -282,4 +291,10 @@ test "SEC-MEM-001.E1 failed stdin write still wipes and reports sanitized error"
     const msg = failureMessage(error.SecretSubmissionFailed);
     try std.testing.expectEqualStrings("secret submission failed", msg);
     try std.testing.expect(std.mem.indexOf(u8, msg, "sk-should") == null);
+}
+
+test "REVIEW-BUG security redactSecret re-introduces secret contained in replacement marker" {
+    const out = try redactSecret(std.testing.allocator, "token RED leaked", "RED");
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(!secretLeaked(out, "RED"));
 }

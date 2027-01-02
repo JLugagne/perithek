@@ -6,8 +6,9 @@ fn skipCsiBytes(input: []const u8, start: usize) usize {
     var j = start;
     while (j < input.len) : (j += 1) {
         const c = input[j];
+        if (c < 0x20 or c == 0x7F) continue;
         if (c >= 0x40 and c <= 0x7E) return j + 1;
-        if (c < 0x20 or c > 0x7E) return j;
+        if (c > 0x7E) return j;
     }
     return input.len;
 }
@@ -401,4 +402,15 @@ test "SEC-DSP-001.I1 property: ANSI-embedded sentinel payloads are completely st
         }
     };
     try testutil.forAll(testutil.default_seed, Runner.check);
+}
+
+test "REVIEW-BUG security CSI sanitization leaks tail after embedded control bytes" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "\x07", "\x7f" }) |ctrl| {
+        const input = try std.fmt.allocPrint(allocator, "safe\x1b[31{s};123456mSUFFIX", .{ctrl});
+        defer allocator.free(input);
+        const out = try sanitizeUiText(allocator, input);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings("safeSUFFIX", out);
+    }
 }

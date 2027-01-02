@@ -44,7 +44,11 @@ pub const CliInvocation = struct {
 /// @implements(SEC-AUT-001.I3#c0b11997)
 pub fn verifyCliInvocation(invocation: CliInvocation) PrivilegeError!void {
     if (invocation.privilege != .host_user) return error.PrivilegeElevationForbidden;
-    const base = std.fs.path.basename(invocation.program);
+    for (invocation.program) |b| {
+        if (b < 0x20 or b == 0x7F) return error.PrivilegeElevationForbidden;
+    }
+    var base = std.fs.path.basename(invocation.program);
+    if (std.ascii.endsWithIgnoreCase(base, ".exe")) base = base[0 .. base.len - 4];
     const elevation_programs = [_][]const u8{ "sudo", "su", "doas", "pkexec", "runuser" };
     for (elevation_programs) |program| {
         if (std.ascii.eqlIgnoreCase(base, program)) return error.PrivilegeElevationForbidden;
@@ -80,11 +84,11 @@ pub const EventState = struct {
     /// @implements(SEC-AUT-001.I2#8e554ff3)
     /// @implements(SEC-AUT-001.S1#9b5e485b)
     pub fn ingest(self: *EventState, allocator: std.mem.Allocator, kind: EventKind, detail: []const u8) !IngestSummary {
+        try self.notifications.append(allocator, .{ .kind = kind, .detail = detail });
         switch (kind) {
             .blocked_connection => self.blocked_connections += 1,
             .approval_request => self.approval_requests += 1,
         }
-        try self.notifications.append(allocator, .{ .kind = kind, .detail = detail });
         return .{
             .policy_mutations = 0,
             .approval_responses = 0,
@@ -230,4 +234,27 @@ test "SEC-AUT-001.E1 approval request keeps PTY focus until explicit dialog open
     try std.testing.expectEqual(@as(usize, 1), modal.approval_responses);
     try std.testing.expect(!modal.dialog_open);
     try std.testing.expectEqual(Focus.pty, modal.focus);
+}
+
+test "REVIEW-BUG security EventState increments counters before failed notification append" {
+    var state = EventState{};
+    defer state.deinit(std.testing.allocator);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        state.ingest(failing.allocator(), .blocked_connection, "x"),
+    );
+    try std.testing.expectEqual(@as(usize, 0), state.blocked_connections);
+    try std.testing.expectEqual(@as(usize, 0), state.notifications.items.len);
+}
+
+test "REVIEW-BUG security verifyCliInvocation bypassed by NUL and .exe spellings" {
+    try std.testing.expectError(
+        error.PrivilegeElevationForbidden,
+        verifyCliInvocation(.{ .program = "sudo\x00" }),
+    );
+    try std.testing.expectError(
+        error.PrivilegeElevationForbidden,
+        verifyCliInvocation(.{ .program = "sudo.exe" }),
+    );
 }
