@@ -1236,7 +1236,7 @@ test "SBX-BCK-001.I5 interactive env commands omit --no-input and --force on run
     // @test(SBX-BCK-001.I4#87cdf54f)
     // @test(SBX-BCK-001.I8#13fa1d7a)
     const allocator = std.testing.allocator;
-    try expectHelpContainsAll(allocator, "env-run", &.{ "sbx env run", "-- ARG" });
+    try expectHelpContainsAll(allocator, "env-run", &.{ "sbx env run", "-- ARG", "--force", "--no-input", "--skip-host-commands" });
     try expectHelpContainsAll(allocator, "env-exec", &.{ "sbx env exec", "-it" });
     try expectHelpContainsAll(allocator, "env-rm", &.{ "sbx env rm", "--no-input", "--force" });
 
@@ -1250,6 +1250,7 @@ test "SBX-BCK-001.I5 interactive env commands omit --no-input and --force on run
     for (run) |arg| {
         try std.testing.expect(!std.mem.eql(u8, arg, "--no-input"));
         try std.testing.expect(!std.mem.eql(u8, arg, "--force"));
+        try std.testing.expect(!std.mem.eql(u8, arg, "--skip-host-commands"));
     }
 
     const exec = try buildEnvExecArgv(allocator, "sbx", &.{"./sbxenv.yaml"}, &.{ "bash", "-l" });

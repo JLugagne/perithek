@@ -1552,7 +1552,7 @@ pub const SessionSecretsDialog = struct {
                     dialog.manager.replaceEntries(items);
                     dialog.clampSelected();
                 } else if (r.err_msg) |msg| {
-                    dialog.setError(msg) catch {};
+                    dialog.setError(msg) catch |log_err| security.log.warn("failed to show secrets error", log_err);
                 }
                 self.updateCount(host);
             },
@@ -1574,18 +1574,18 @@ pub const SessionSecretsDialog = struct {
                             dialog.form.wipeSecret();
                         }
                     }
-                    dialog.setError(msg) catch {};
+                    dialog.setError(msg) catch |log_err| security.log.warn("failed to show secrets error", log_err);
                 } else if (r.outcome) |outcome| {
                     dialog.form.reset();
                     dialog.clearPendingDelete();
                     dialog.layer = .root;
                     if (outcome.local_persistence_failed) {
-                        dialog.setNotice("warning: daemon state changed while local file persistence failed") catch {};
+                        dialog.setNotice("warning: daemon state changed while local file persistence failed") catch |log_err| security.log.warn("failed to show secrets notice", log_err);
                     } else if (outcome.template_still_declares) {
-                        dialog.setNoticeFmt("warning: inherited template still declares secret '{s}'", .{r.service}) catch {};
+                        dialog.setNoticeFmt("warning: inherited template still declares secret '{s}'", .{r.service}) catch |log_err| security.log.warn("failed to show secrets notice", log_err);
                     } else {
                         const verb = if (r.kind == .set) "Saved" else "Deleted";
-                        dialog.setSuccessFmt("\u{2713} {s} secret '{s}'", .{ verb, r.service }) catch {};
+                        dialog.setSuccessFmt("\u{2713} {s} secret '{s}'", .{ verb, r.service }) catch |log_err| security.log.warn("failed to show secrets success", log_err);
                     }
                 }
                 self.updateCount(host);
@@ -1602,14 +1602,14 @@ pub const SessionSecretsDialog = struct {
 
         security.input.validateServiceName(service) catch {
             dialog.form.wipeSecret();
-            dialog.setError(manager.Manager.errorMessage(error.InvalidService)) catch {};
+            dialog.setError(manager.Manager.errorMessage(error.InvalidService)) catch |log_err| security.log.warn("failed to show secrets error", log_err);
             return;
         };
 
         if (mode == .static) {
             if (dialog.form.secret.slice().len == 0) {
                 dialog.form.wipeSecret();
-                dialog.setError(manager.Manager.errorMessage(error.EmptySecret)) catch {};
+                dialog.setError(manager.Manager.errorMessage(error.EmptySecret)) catch |log_err| security.log.warn("failed to show secrets error", log_err);
                 return;
             }
             if (dialog.manager.hasService(service) and !confirmed_overwrite) {
@@ -1625,7 +1625,7 @@ pub const SessionSecretsDialog = struct {
                 secret_copy.wipe();
                 dialog.form.wipeSecret();
                 alloc.free(service_copy);
-                dialog.setError("secret value exceeds maximum capacity") catch {};
+                dialog.setError("secret value exceeds maximum capacity") catch |log_err| security.log.warn("failed to show secrets error", log_err);
                 return;
             };
             // Wipe the form buffer immediately once transferred to the job (`SEC-MEM-001`).
@@ -1642,12 +1642,12 @@ pub const SessionSecretsDialog = struct {
 
         dialog.manager.validateCommand(dialog.form.command()) catch |err| {
             dialog.form.wipeSecret();
-            dialog.setError(manager.Manager.errorMessage(err)) catch {};
+            dialog.setError(manager.Manager.errorMessage(err)) catch |log_err| security.log.warn("failed to show secrets error", log_err);
             return;
         };
         const refresh = manager.Manager.resolveRefreshPolicy(dialog.form.refresh()) catch |err| {
             dialog.form.wipeSecret();
-            dialog.setError(manager.Manager.errorMessage(err)) catch {};
+            dialog.setError(manager.Manager.errorMessage(err)) catch |log_err| security.log.warn("failed to show secrets error", log_err);
             return;
         };
         if (dialog.manager.hasService(service) and !confirmed_overwrite) {
@@ -1699,7 +1699,7 @@ pub const SessionSecretsDialog = struct {
                     self.spawnJob(host, .load, "Loading sandbox secrets...");
                 }
             } else {
-                dialog.loadFromBackend(host.backend) catch {};
+                dialog.loadFromBackend(host.backend) catch |log_err| security.log.warn("failed to refresh secrets dialog", log_err);
                 self.updateCount(host);
             }
         }
@@ -1750,7 +1750,7 @@ pub const SessionSecretsDialog = struct {
                     .root => {},
                 }
             }
-            dialog.handleKey(mapped, .host_user_key, host.backend) catch {};
+            dialog.handleKey(mapped, .host_user_key, host.backend) catch |log_err| security.log.warn("failed to handle secrets dialog key", log_err);
             self.updateCount(host);
         }
     }
@@ -1760,7 +1760,7 @@ pub const SessionSecretsDialog = struct {
         if (self.job != null) return;
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.handlePaste(text, .host_user_key) catch {};
+            dialog.handlePaste(text, .host_user_key) catch |log_err| security.log.warn("failed to handle secrets dialog paste", log_err);
         }
     }
 
@@ -1790,7 +1790,7 @@ pub const SessionSecretsDialog = struct {
         }
         if (self.renderer) |*renderer| {
             if (self.dialog) |*dialog| {
-                renderer.drawIntoWindow(win, dialog) catch {};
+                renderer.drawIntoWindow(win, dialog) catch |log_err| security.log.warn("failed to draw secrets dialog", log_err);
                 return true;
             }
         }

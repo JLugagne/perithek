@@ -253,7 +253,7 @@ pub const Manager = struct {
         if (self.overlay_return == .split) self.overlay_return = .agent;
         if (self.vm_return_to == .split) self.vm_return_to = .agent;
         self.pending_split_events.clearRetainingCapacity();
-        self.resizeAll() catch {};
+        self.resizeAll() catch |log_err| security.log.warn("failed to resize PTYs after closing split", log_err);
     }
 
     /// Step 2 of hot recreation: detach and reap the agent PTY in the same
@@ -356,7 +356,7 @@ pub const Manager = struct {
             self.split_visible = true;
             self.resizeAll() catch |err| {
                 self.split_visible = false;
-                self.resizeAll() catch {};
+                self.resizeAll() catch |log_err| security.log.warn("failed to restore PTY layout after split open failure", log_err);
                 return err;
             };
         }
@@ -397,7 +397,7 @@ pub const Manager = struct {
             self.resizeAll() catch |err| {
                 self.split_visible = false;
                 self.focus = .agent;
-                self.resizeAll() catch {};
+                self.resizeAll() catch |log_err| security.log.warn("failed to restore PTY layout after split toggle failure", log_err);
                 return err;
             };
         }
@@ -416,7 +416,7 @@ pub const Manager = struct {
             handle.deinit();
             self.split_vm = null;
             self.split_visible = false;
-            self.resizeAll() catch {};
+            self.resizeAll() catch |log_err| security.log.warn("failed to restore PTY layout after split spawn failure", log_err);
             return err;
         };
     }
@@ -642,7 +642,7 @@ pub const Manager = struct {
 
     pub fn tick(self: *Manager) ?Event {
         if (self.pollSplitInternal()) |ev| {
-            self.pending_split_events.append(self.allocator, ev) catch {};
+            self.pending_split_events.append(self.allocator, ev) catch |log_err| security.log.warn("failed to queue split exit event", log_err);
         }
         if (self.vm) |vm_handle| {
             if (!self.vm_has_output) {
@@ -780,7 +780,7 @@ pub const Manager = struct {
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
-        self.resizeAll() catch {};
+        self.resizeAll() catch |log_err| security.log.warn("failed to resize PTYs after split exit", log_err);
     }
 
     /// @implements(TRM-PTY-001.I5#d0e4be71)

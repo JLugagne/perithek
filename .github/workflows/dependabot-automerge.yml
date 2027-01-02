@@ -3,6 +3,12 @@ name: Dependency Auto-Merge
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number created with GITHUB_TOKEN"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,7 +17,7 @@ permissions:
 jobs:
   dependabot:
     name: Auto-merge Dependabot PRs
-    if: github.actor == 'dependabot[bot]'
+    if: github.event_name == 'pull_request_target' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Fetch Dependabot metadata
@@ -44,13 +50,35 @@ jobs:
   zig-deps:
     name: Auto-merge Zig dependency PRs
     if: >
-      github.actor == 'github-actions[bot]' &&
-      contains(github.event.pull_request.labels.*.name, 'zig-deps')
+      (github.event_name == 'pull_request_target' &&
+       github.actor == 'github-actions[bot]' &&
+       contains(github.event.pull_request.labels.*.name, 'zig-deps')) ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve pull request
+        id: pr
+        env:
+          EVENT_PR_URL: ${{ github.event.pull_request.html_url }}
+          DISPATCH_PR: ${{ github.event.inputs.pr }}
+        run: |
+          if [ -n "${EVENT_PR_URL}" ]; then
+            PR_URL="${EVENT_PR_URL}"
+          else
+            PR_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${DISPATCH_PR}"
+          fi
+          echo "url=${PR_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Zig dependency label
+        env:
+          PR_URL: ${{ steps.pr.outputs.url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr view "$PR_URL" --json labels --jq '.labels[].name' | grep -qx 'zig-deps'
+
       - name: Approve and enable auto-merge
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_URL: ${{ steps.pr.outputs.url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh pr review --approve "$PR_URL"

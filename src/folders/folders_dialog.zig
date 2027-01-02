@@ -999,7 +999,7 @@ pub const FoldersDialog = struct {
 
     fn finishRecreationAttempt(self: *FoldersDialog, host: *tui.session.DialogHost, succeeded: bool) Error!void {
         if (succeeded) {
-            host.router.finishRecreation(.succeeded) catch {};
+            host.router.finishRecreation(.succeeded) catch |log_err| security.log.warn("failed to update recreation state", log_err);
             const completed = self.recreate_state.last_completed_step;
             self.freePending();
             self.form.reset();
@@ -1014,7 +1014,7 @@ pub const FoldersDialog = struct {
             return;
         }
         self.layer = .recovery_error;
-        host.router.finishRecreation(.failed) catch {};
+        host.router.finishRecreation(.failed) catch |log_err| security.log.warn("failed to update recreation state", log_err);
     }
 
     fn beginRecreation(self: *FoldersDialog, host: *tui.session.DialogHost) Error!void {
@@ -1023,7 +1023,7 @@ pub const FoldersDialog = struct {
             return;
         }
         self.recreate_state.reset();
-        host.router.beginRecreation(.host_user_key) catch {};
+        host.router.beginRecreation(.host_user_key) catch |log_err| security.log.warn("failed to begin recreation", log_err);
         self.layer = .recreating;
     }
 
@@ -1071,7 +1071,7 @@ pub const FoldersDialog = struct {
         if (self.pending_mounts == null) return;
         if (host.router.focus.dialog) |dlg| {
             if (dlg.layer != .recreating) {
-                host.router.beginRecreation(.host_user_key) catch {};
+                host.router.beginRecreation(.host_user_key) catch |log_err| security.log.warn("failed to begin recreation", log_err);
             }
         }
         self.layer = .recreating;
@@ -1746,7 +1746,7 @@ pub const SessionFoldersDialog = struct {
         if (kind != .folders) return;
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.refresh() catch {};
+            dialog.refresh() catch |log_err| security.log.warn("failed to refresh folders dialog", log_err);
             self.updateCount(host);
         }
     }
@@ -1761,7 +1761,7 @@ pub const SessionFoldersDialog = struct {
         self.ensureDialog(host) catch return;
         const mapped = mapKey(vkey) orelse return;
         if (self.dialog) |*dialog| {
-            dialog.handleKey(mapped, .host_user_key, host) catch {};
+            dialog.handleKey(mapped, .host_user_key, host) catch |log_err| security.log.warn("failed to handle folders dialog key", log_err);
             self.updateCount(host);
         }
     }
@@ -1770,7 +1770,7 @@ pub const SessionFoldersDialog = struct {
         if (kind != .folders) return;
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.handlePaste(text, .host_user_key) catch {};
+            dialog.handlePaste(text, .host_user_key) catch |log_err| security.log.warn("failed to handle folders dialog paste", log_err);
         }
     }
 
@@ -1783,7 +1783,7 @@ pub const SessionFoldersDialog = struct {
             if (self.dialog) |*dialog| {
                 dialog.spinner_frame = tui.loader.frameForMs(host.now_ms);
                 if (dialog.layer == .recreating) host.dialog_busy = true;
-                renderer.drawIntoWindow(win, dialog) catch {};
+                renderer.drawIntoWindow(win, dialog) catch |log_err| security.log.warn("failed to draw folders dialog", log_err);
                 return true;
             }
         }
@@ -1815,7 +1815,7 @@ pub const SessionFoldersDialog = struct {
         }
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.beginRetry(host) catch {};
+            dialog.beginRetry(host) catch |log_err| security.log.warn("failed to retry recreation", log_err);
             self.updateCount(host);
         }
     }
@@ -1824,7 +1824,7 @@ pub const SessionFoldersDialog = struct {
         if (kind != .folders) return;
         const dialog = if (self.dialog) |*d| d else return;
         if (dialog.layer != .recreating) return;
-        _ = dialog.stepRecreation(host) catch {};
+        _ = dialog.stepRecreation(host) catch |log_err| security.log.warn("failed to advance recreation", log_err);
         self.updateCount(host);
     }
 

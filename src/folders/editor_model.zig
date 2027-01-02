@@ -657,9 +657,9 @@ pub const EditorModel = struct {
             else => {
                 // Roll back local file so a failed sidecar save leaves existing files intact.
                 if (old_local) |old| {
-                    store_mod.atomicWrite(self.io, self.allocator, self.local_path, old, .{}) catch {};
+                    store_mod.atomicWrite(self.io, self.allocator, self.local_path, old, .{}) catch |log_err| security.log.warn("failed to restore local sbxenv after save failure", log_err);
                 } else {
-                    std.Io.Dir.cwd().deleteFile(self.io, self.local_path) catch {};
+                    std.Io.Dir.cwd().deleteFile(self.io, self.local_path) catch |log_err| security.log.warn("failed to remove local sbxenv after save failure", log_err);
                 }
                 self.setErrorMessage("failed to write .perithek.yaml atomically; previous files kept");
                 return error.WriteFailed;
@@ -2146,7 +2146,7 @@ pub const EditorModel = struct {
             defer self.allocator.free(host);
             try self.removePolicyAt(.allow, index);
             self.sidecar.policies.addRule(self.allocator, .deny, host) catch |err| {
-                self.sidecar.policies.addRule(self.allocator, .allow, host) catch {};
+                self.sidecar.policies.addRule(self.allocator, .allow, host) catch |log_err| security.log.warn("failed to apply live allow policy rule", log_err);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.InvalidHost,
@@ -2158,7 +2158,7 @@ pub const EditorModel = struct {
             defer self.allocator.free(host);
             try self.removePolicyAt(.deny, di);
             self.sidecar.policies.addRule(self.allocator, .allow, host) catch |err| {
-                self.sidecar.policies.addRule(self.allocator, .deny, host) catch {};
+                self.sidecar.policies.addRule(self.allocator, .deny, host) catch |log_err| security.log.warn("failed to apply live deny policy rule", log_err);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.InvalidHost,

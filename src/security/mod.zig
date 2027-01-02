@@ -8,12 +8,14 @@ pub const input = @import("input.zig");
 pub const display = @import("display.zig");
 pub const secret_buf = @import("secret_buf.zig");
 pub const authz = @import("authz.zig");
+pub const log = @import("log.zig");
 
 test {
     _ = input;
     _ = display;
     _ = secret_buf;
     _ = authz;
+    _ = log;
 }
 
 test "security: module bootstrap smoke test" {

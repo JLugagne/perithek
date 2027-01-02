@@ -26,6 +26,9 @@ test {
     _ = notifs_dialog;
     _ = policy;
     _ = network_dialog;
+    _ = @import("network_dialog_tests.zig");
+    _ = @import("network_dialog_session_tests.zig");
+    _ = @import("network_dialog_overlay_tests.zig");
 }
 
 test "network: module bootstrap smoke test" {

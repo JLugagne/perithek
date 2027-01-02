@@ -1578,7 +1578,7 @@ test "REVIEW-BUG terminal PtyHandle.write spins forever on EAGAIN" {
 
     const Worker = struct {
         fn run(h: *PtyHandle, bytes: []const u8, done: *std.atomic.Value(bool)) void {
-            h.write(bytes) catch {};
+            h.write(bytes) catch |err| std.log.warn("test PTY write failed: {s}", .{@errorName(err)});
             done.store(true, .release);
         }
     };

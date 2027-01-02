@@ -671,9 +671,9 @@ pub const OverlayState = struct {
             .focus_down_shortcut = draft.focus_down_shortcut,
             .focus_left_shortcut = draft.focus_left_shortcut,
             .focus_right_shortcut = draft.focus_right_shortcut,
-        }, draft.split_position) catch {};
+        }, draft.split_position) catch |log_err| security.log.warn("failed to apply live shortcut settings", log_err);
         if (host.manager) |mgr| {
-            mgr.setSplitSettings(draft.split_position, draft.split_size_percent) catch {};
+            mgr.setSplitSettings(draft.split_position, draft.split_size_percent) catch |log_err| security.log.warn("failed to apply split settings", log_err);
         }
         host.status_bar.host_shortcut = draft.host_shortcut;
         host.status_bar.guest_shortcut = draft.guest_shortcut;
@@ -720,7 +720,7 @@ pub const OverlayState = struct {
         if (kind != .theme) return false;
         self.ensureThemeDialog(host);
         if (self.theme_dialog) |*dialog| {
-            dialog.drawIntoWindow(win) catch {};
+            dialog.drawIntoWindow(win) catch |log_err| security.log.warn("failed to draw theme dialog", log_err);
             return true;
         }
         return false;
@@ -736,7 +736,7 @@ pub const OverlayState = struct {
         if (kind != .settings) return false;
         self.ensureSettingsDialog(host);
         if (self.settings_dialog) |*dialog| {
-            dialog.drawIntoWindow(win) catch {};
+            dialog.drawIntoWindow(win) catch |log_err| security.log.warn("failed to draw settings dialog", log_err);
             return true;
         }
         return false;
@@ -782,14 +782,14 @@ pub const OverlayState = struct {
         switch (desired) {
             .sub_form => {
                 if (dlg.layer == .root) {
-                    host.router.enterSubForm() catch {};
+                    host.router.enterSubForm() catch |log_err| security.log.warn("failed to change dialog layer", log_err);
                 } else if (dlg.layer == .nested) {
                     host.router.focus.dialog.?.layer = .sub_form;
                 }
             },
             .confirm => {
                 if (dlg.layer == .root or dlg.layer == .sub_form) {
-                    host.router.enterConfirm() catch {};
+                    host.router.enterConfirm() catch |log_err| security.log.warn("failed to change dialog layer", log_err);
                 } else if (dlg.layer == .nested) {
                     host.router.focus.dialog.?.layer = .confirm;
                 }
@@ -816,10 +816,10 @@ pub const OverlayState = struct {
         if (kind == .theme) {
             self.ensureThemeDialog(host);
             if (self.theme_dialog) |*dialog| {
-                dialog.handleVaxisKey(key, .host_user_key) catch {};
+                dialog.handleVaxisKey(key, .host_user_key) catch |log_err| security.log.warn("failed to handle theme dialog key", log_err);
                 if (dialog.close_requested) {
                     if (dialog.committed) self.configured_theme = dialog.selectedId();
-                    host.router.closeDialog() catch {};
+                    host.router.closeDialog() catch |log_err| security.log.warn("failed to close theme dialog", log_err);
                 }
             }
             return;
@@ -827,11 +827,11 @@ pub const OverlayState = struct {
         if (kind == .settings) {
             self.ensureSettingsDialog(host);
             if (self.settings_dialog) |*dialog| {
-                dialog.handleVaxisKey(key, .host_user_key) catch {};
+                dialog.handleVaxisKey(key, .host_user_key) catch |log_err| security.log.warn("failed to handle settings dialog key", log_err);
                 if (dialog.takeChanged()) applyLiveSettings(host, dialog.currentDraft());
                 self.syncDialogLayer();
                 if (dialog.close_requested) {
-                    host.router.closeDialog() catch {};
+                    host.router.closeDialog() catch |log_err| security.log.warn("failed to close settings dialog", log_err);
                 }
             }
             return;
@@ -879,7 +879,7 @@ pub const OverlayState = struct {
                         if (self.toast_stack) |stack| stack.clearBlockedOnApprovalsOpen();
                         self.worker.setDialogOpen(true);
                         self.worker.clearUnread();
-                        self.osc2_ctl.enterApprovalsDialog() catch {};
+                        self.osc2_ctl.enterApprovalsDialog() catch |log_err| security.log.warn("failed to update window title", log_err);
                     }
                     if (kind == .theme) {
                         if (self.dialog_host) |host| self.ensureThemeDialog(host);
@@ -938,7 +938,7 @@ pub const OverlayState = struct {
                     if (kind == .settings) {
                         if (self.settings_dialog) |*dialog| {
                             if (dialog.isRecording()) {
-                                dialog.handleKey(.escape, .host_user_key) catch {};
+                                dialog.handleKey(.escape, .host_user_key) catch |log_err| security.log.warn("failed to handle settings escape", log_err);
                                 if (dialog.takeChanged()) {
                                     if (self.dialog_host) |host| applyLiveSettings(host, dialog.currentDraft());
                                 }
@@ -1011,7 +1011,7 @@ const SessionTerminal = struct {
         const info = handle.pollExit() orelse return;
         if (info.code == 0) return;
         if (self.mgr.agentVt()) |vt_state| {
-            captureExitTail(self.allocator, vt_state, self.tail) catch {};
+            captureExitTail(self.allocator, vt_state, self.tail) catch |log_err| security.log.warn("failed to capture agent exit tail", log_err);
             self.tail_captured.* = true;
         }
     }
@@ -1384,8 +1384,8 @@ fn runSessionLoop(
     // terminal background as the initial auto light/dark fallback. Write via
     // `frame_aw` so `writeFrameAll` handles EAGAIN/EINTR, and unsubscribe Mode
     // 2031 on teardown so the host terminal never leaks reports after exit.
-    vx.subscribeToColorSchemeUpdates(&frame_aw.writer) catch {};
-    vx.queryColor(&frame_aw.writer, .bg) catch {};
+    vx.subscribeToColorSchemeUpdates(&frame_aw.writer) catch |log_err| security.log.warn("failed to subscribe to color scheme updates", log_err);
+    vx.queryColor(&frame_aw.writer, .bg) catch |log_err| security.log.warn("failed to query terminal background color", log_err);
     defer if (vx.state.color_scheme_updates) {
         writeFdBestEffort(request.streams.stdout_fd, vaxis.ctlseqs.color_scheme_reset);
         vx.state.color_scheme_updates = false;
@@ -1599,7 +1599,7 @@ fn runSessionLoop(
             if (startup_ready) {
                 if (worker.cloneApprovals(allocator)) |items| {
                     defer sandbox.backend.freeItems(sandbox.backend.ApprovalRequest, allocator, items);
-                    osc2_ctl.completeStartupResync(items) catch {};
+                    osc2_ctl.completeStartupResync(items) catch |log_err| security.log.warn("failed to update window title after startup resync", log_err);
                     last_approval_epoch = sum.approval_epoch;
                     seen_approvals.clear();
                     for (items) |item| seen_approvals.add(item.id);
@@ -1625,7 +1625,7 @@ fn runSessionLoop(
                     }
                     seen_i += 1;
                 }
-                osc2_ctl.observeApprovals(items) catch {};
+                osc2_ctl.observeApprovals(items) catch |log_err| security.log.warn("failed to update window title for approvals", log_err);
                 last_approval_epoch = sum.approval_epoch;
             } else |_| {}
         }
@@ -1829,7 +1829,7 @@ fn flushSelectionClipboard(
         frame_aw.writer.end = 0;
         return;
     };
-    writeFrameAll(stdout_fd, frame_aw.written()) catch {};
+    writeFrameAll(stdout_fd, frame_aw.written()) catch |log_err| security.log.warn("failed to write clipboard escape sequence", log_err);
     frame_aw.writer.end = 0;
 }
 

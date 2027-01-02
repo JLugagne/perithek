@@ -10,7 +10,7 @@ watches:
   - ".githooks/**"
   - ".github/workflows/**"
 hash_mode: raw
-code_hash: sha256:15da03a93de3670284c1a056fc266d0e3cce8a1c73ad8832252ff1269cf67f35
+code_hash: sha256:6841d2a797896dba1b066cceaefe11dc54321467017fc0de5db7b6b9cacb8aa9
 ---
 
 # Perithek — Tooling, Docker, Shared Cache, CI & Hooks
@@ -33,8 +33,9 @@ Build, test, lint, coverage, release, and hook checks share one persistent Zig c
 
 ## CI, Releases & One-Line Install
 
-- `.github/workflows/ci.yml`: restores `zig-global` and `zig-local` via `actions/cache@v6`, verifies `install.sh`, runs `scripts/lint-zig.sh`, `scripts/test.sh`, and `scripts/test.sh --release-check`.
-- `.github/workflows/release.yml`: on `v*` tags, runs uncached tests, cross-compiles `ReleaseSafe` binaries (`-Dversion=<tag>`) for Linux (`x86_64`/`aarch64` musl) and macOS (`x86_64`/`aarch64`), generates `SHA256SUMS`, and publishes a GitHub Release.
+- `.github/workflows/ci.yml`: restores `zig-global` and `zig-local` via `actions/cache@v6`, verifies `install.sh`, runs `scripts/lint-zig.sh`, `scripts/test.sh`, and `scripts/test.sh --release-check`; supports `workflow_dispatch` for bot-created dependency PRs.
+- `.github/workflows/release.yml`: on `v*` tags, runs uncached tests, cross-compiles `ReleaseSafe` binaries (`-Dversion=<tag>`) for Linux (`x86_64`/`aarch64` musl) and macOS (`x86_64`/`aarch64`), attaches GitHub build provenance attestations (`actions/attest-build-provenance`), generates `SHA256SUMS`, and publishes a GitHub Release.
+- `.github/workflows/zig-deps-update.yml` & `dependabot-automerge.yml`: match published advisories against the pinned semver range before allowing a major jump or security label; prefer the optional `ZIG_DEPS_TOKEN` for PR creation and otherwise dispatch CI auto-merge via `workflow_dispatch`.
 - `install.sh`: POSIX `sh` installer (`curl -fsSL https://raw.githubusercontent.com/JLugagne/perithek/main/install.sh | sh`) with SHA-256 verification and atomic binary replacement.
 
 ## Scripts, Hooks & Quality Gates

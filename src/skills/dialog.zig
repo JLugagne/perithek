@@ -354,10 +354,10 @@ pub const SkillsDialog = struct {
     pub fn validateAddInputs(self: *SkillsDialog) bool {
         self.manager.validateAddInputs(self.form.repository(), self.form.skillsFilter()) catch |err| {
             switch (err) {
-                error.InvalidRepository => self.setError("invalid repository") catch {},
-                error.InvalidSkillName => self.setError("invalid skill name") catch {},
-                error.InvalidFilter => self.setError("invalid filter") catch {},
-                else => self.setManagerError(err) catch {},
+                error.InvalidRepository => self.setError("invalid repository") catch |log_err| security.log.warn("failed to show skills error", log_err),
+                error.InvalidSkillName => self.setError("invalid skill name") catch |log_err| security.log.warn("failed to show skills error", log_err),
+                error.InvalidFilter => self.setError("invalid filter") catch |log_err| security.log.warn("failed to show skills error", log_err),
+                else => self.setManagerError(err) catch |log_err| security.log.warn("failed to show skills error", log_err),
             }
             return false;
         };
@@ -1509,7 +1509,7 @@ pub const SessionSkillsDialog = struct {
                 }
                 if (!detached) {
                     if (r.err_msg) |msg| {
-                        dialog.setError(msg) catch {};
+                        dialog.setError(msg) catch |log_err| security.log.warn("failed to show skills error", log_err);
                     }
                 }
             },
@@ -1523,7 +1523,7 @@ pub const SessionSkillsDialog = struct {
                         dialog.layer = .confirm_import;
                     } else if (r.err_msg) |msg| {
                         dialog.layer = .root;
-                        dialog.setError(msg) catch {};
+                        dialog.setError(msg) catch |log_err| security.log.warn("failed to show skills error", log_err);
                     }
                 }
             },
@@ -1553,7 +1553,7 @@ pub const SessionSkillsDialog = struct {
                             dialog.layer = .root;
                         },
                     }
-                    dialog.setError(msg) catch {};
+                    dialog.setError(msg) catch |log_err| security.log.warn("failed to show skills error", log_err);
                 } else {
                     const refresh_err = r.refresh_err_msg;
                     switch (r.kind) {
@@ -1565,13 +1565,13 @@ pub const SessionSkillsDialog = struct {
                             dialog.form.reset();
                             dialog.clearPendingImport();
                             dialog.layer = .root;
-                            if (refresh_err == null) dialog.emitAddSuccess(repo) catch {};
+                            if (refresh_err == null) dialog.emitAddSuccess(repo) catch |log_err| security.log.warn("failed to show skills add success", log_err);
                         },
                         .import_local => {
                             dialog.clearPendingImport();
                             dialog.clearPendingDelete();
                             dialog.layer = .root;
-                            if (refresh_err == null) dialog.emitImportSuccess() catch {};
+                            if (refresh_err == null) dialog.emitImportSuccess() catch |log_err| security.log.warn("failed to show skills import success", log_err);
                         },
                         .update => {
                             dialog.layer = .root;
@@ -1579,9 +1579,9 @@ pub const SessionSkillsDialog = struct {
                                 switch (job.task) {
                                     .update => |maybe_skill| {
                                         if (maybe_skill) |skill| {
-                                            dialog.setSuccessFmt("\u{2713} Updated skill '{s}'", .{skill}) catch {};
+                                            dialog.setSuccessFmt("\u{2713} Updated skill '{s}'", .{skill}) catch |log_err| security.log.warn("failed to show skills update success", log_err);
                                         } else {
-                                            dialog.setSuccess("\u{2713} Updated repository skills") catch {};
+                                            dialog.setSuccess("\u{2713} Updated repository skills") catch |log_err| security.log.warn("failed to show skills update success", log_err);
                                         }
                                     },
                                     else => {},
@@ -1595,10 +1595,10 @@ pub const SessionSkillsDialog = struct {
                             };
                             dialog.clearPendingDelete();
                             dialog.layer = .root;
-                            if (refresh_err == null) dialog.setSuccessFmt("\u{2713} Removed skill '{s}'; removal is immediate", .{skill}) catch {};
+                            if (refresh_err == null) dialog.setSuccessFmt("\u{2713} Removed skill '{s}'; removal is immediate", .{skill}) catch |log_err| security.log.warn("failed to show skills removal success", log_err);
                         },
                     }
-                    if (refresh_err) |msg| dialog.setError(msg) catch {};
+                    if (refresh_err) |msg| dialog.setError(msg) catch |log_err| security.log.warn("failed to show skills error", log_err);
                 }
             },
         }
@@ -1641,7 +1641,7 @@ pub const SessionSkillsDialog = struct {
         dialog.clearError();
         if (skill) |value| {
             security.input.validateSkillName(value) catch {
-                dialog.setError("invalid skill name") catch {};
+                dialog.setError("invalid skill name") catch |log_err| security.log.warn("failed to show skills error", log_err);
                 return;
             };
         }
@@ -1683,7 +1683,7 @@ pub const SessionSkillsDialog = struct {
                     self.startAsyncLoad(host, "Loading shared skills...");
                 }
             } else {
-                dialog.loadFromBackend(host.backend) catch {};
+                dialog.loadFromBackend(host.backend) catch |log_err| security.log.warn("failed to refresh skills dialog", log_err);
                 self.updateMenuCount(host);
             }
         }
@@ -1761,7 +1761,7 @@ pub const SessionSkillsDialog = struct {
                     },
                 }
             }
-            dialog.handleKey(mapped, .host_user_key, host.backend) catch {};
+            dialog.handleKey(mapped, .host_user_key, host.backend) catch |log_err| security.log.warn("failed to handle skills dialog key", log_err);
         }
     }
 
@@ -1770,7 +1770,7 @@ pub const SessionSkillsDialog = struct {
         if (self.job != null) return;
         self.ensureDialog(host) catch return;
         if (self.dialog) |*dialog| {
-            dialog.handlePaste(text, .host_user_key) catch {};
+            dialog.handlePaste(text, .host_user_key) catch |log_err| security.log.warn("failed to handle skills dialog paste", log_err);
         }
     }
 
@@ -1800,7 +1800,7 @@ pub const SessionSkillsDialog = struct {
         }
         if (self.renderer) |*renderer| {
             if (self.dialog) |*dialog| {
-                renderer.drawIntoWindow(win, dialog) catch {};
+                renderer.drawIntoWindow(win, dialog) catch |log_err| security.log.warn("failed to draw skills dialog", log_err);
                 return true;
             }
         }

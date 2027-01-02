@@ -804,7 +804,7 @@ pub const ApprovalStore = struct {
         switch (backend.listApprovals(self.allocator)) {
             .ok => |items| {
                 const filtered = sandbox.resync.filterActiveApprovals(self.allocator, items, self.sandbox_name) catch return;
-                self.adoptFiltered(filtered) catch {};
+                self.adoptFiltered(filtered) catch |log_err| security.log.warn("failed to adopt filtered approvals", log_err);
             },
             .err => |be_val| {
                 var be = be_val;

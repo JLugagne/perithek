@@ -71,6 +71,12 @@ fish_add_path "$HOME/.local/bin"
    # macOS
    shasum -a 256 -c --ignore-missing SHA256SUMS
    ```
+   `SHA256SUMS` comes from the same release as the archive, so it detects
+   corruption but does not prove release origin. If you have the GitHub CLI,
+   verify the GitHub build provenance attestation as well:
+   ```sh
+   gh attestation verify perithek-<TAG>-<ARCH>-<OS>.tar.gz --repo JLugagne/perithek
+   ```
 3. Extract and place the binary on your `PATH`:
    ```sh
    tar -xzf perithek-<TAG>-<ARCH>-<OS>.tar.gz

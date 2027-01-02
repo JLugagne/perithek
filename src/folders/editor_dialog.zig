@@ -277,7 +277,7 @@ pub const EditorDialog = struct {
         self.sandbox_name = allocator.dupe(u8, resolved_sandbox_name) catch return error.OutOfMemory;
         if (self.model.needs_initialization) {
             self.layer = .template_init;
-            self.loadTemplateDiscovery() catch {};
+            self.loadTemplateDiscovery() catch |log_err| security.log.warn("failed to load templates", log_err);
         } else {
             self.layer = .editor;
         }
@@ -459,7 +459,7 @@ pub const EditorDialog = struct {
         if (self.skills_renderer == null) self.skills_renderer = skills.dialog.SkillsDialogRenderer.init(self.allocator);
         if (self.skills_dialog) |*dialog| {
             const be = self.effectiveBackend();
-            dialog.loadFromBackend(be) catch {};
+            dialog.loadFromBackend(be) catch |log_err| security.log.warn("failed to load editor data", log_err);
         }
         self.layer = .skills_overlay;
     }
@@ -927,7 +927,7 @@ pub const EditorDialog = struct {
                     ' ' => try self.activateCurrentRow(true),
                     't' => {
                         if (self.model.section == .identity and self.model.selected_row == 2) {
-                            self.model.toggleTemplateMode() catch {};
+                            self.model.toggleTemplateMode() catch |log_err| security.log.warn("failed to toggle template mode", log_err);
                         }
                     },
                     'a' => try self.handleContextChar('a'),
@@ -966,9 +966,9 @@ pub const EditorDialog = struct {
                 } else if (ch == 'e') {
                     if (self.selectedLocalMountIndex()) |idx| self.openMountForm(idx) else self.model.failExternal("refused: inherited mount is read-only");
                 } else if (ch == 'r') {
-                    if (self.selectedLocalMountIndex()) |idx| self.model.toggleMountReadOnly(idx) catch {};
+                    if (self.selectedLocalMountIndex()) |idx| self.model.toggleMountReadOnly(idx) catch |log_err| security.log.warn("failed to toggle mount mode", log_err);
                 } else if (ch == 'd') {
-                    if (self.selectedLocalMountIndex()) |idx| self.model.removeMount(idx) catch {};
+                    if (self.selectedLocalMountIndex()) |idx| self.model.removeMount(idx) catch |log_err| security.log.warn("failed to remove mount", log_err);
                 }
             },
             .options => {
@@ -995,7 +995,7 @@ pub const EditorDialog = struct {
                     try self.refreshNetworkPolicies();
                 } else if (ch == 'r' or ch == 'e') {
                     if (self.selectedPolicyIndex()) |idx| {
-                        self.model.togglePolicy(idx) catch {};
+                        self.model.togglePolicy(idx) catch |log_err| security.log.warn("failed to toggle policy", log_err);
                     } else if (self.selectedInheritedPolicyIndex() != null) {
                         self.model.failExternal("inherited template policy is read-only");
                     } else if (self.selectedEffectivePolicyIndex() != null) {
@@ -1053,16 +1053,16 @@ pub const EditorDialog = struct {
         }
         if (self.model.section == .options) {
             switch (self.model.selected_row) {
-                2 => self.model.cycleSkillsModeDirection(forward) catch {},
-                5 => self.model.cyclePullPolicyDirection(forward) catch {},
-                7 => self.model.toggleFuse() catch {},
+                2 => self.model.cycleSkillsModeDirection(forward) catch |log_err| security.log.warn("failed to change skills mode", log_err),
+                5 => self.model.cyclePullPolicyDirection(forward) catch |log_err| security.log.warn("failed to change pull policy", log_err),
+                7 => self.model.toggleFuse() catch |log_err| security.log.warn("failed to toggle fuse", log_err),
                 else => {},
             }
         } else if (self.model.section == .identity and self.model.selected_row == 4) {
-            self.model.toggleWorkspaceClone() catch {};
+            self.model.toggleWorkspaceClone() catch |log_err| security.log.warn("failed to toggle workspace clone", log_err);
         } else if (self.model.section == .network) {
             if (self.selectedPolicyIndex()) |idx| {
-                self.model.togglePolicy(idx) catch {};
+                self.model.togglePolicy(idx) catch |log_err| security.log.warn("failed to toggle policy", log_err);
             } else if (self.selectedInheritedPolicyIndex() != null) {
                 self.model.failExternal("inherited template policy is read-only");
             } else if (self.selectedEffectivePolicyIndex() != null) {
@@ -1080,11 +1080,11 @@ pub const EditorDialog = struct {
                 } else if (row == 1) {
                     if (!space_only) self.openTextForm(.agent, self.model.agent());
                 } else if (row == 2) {
-                    if (!space_only) self.model.toggleTemplateMode() catch {};
+                    if (!space_only) self.model.toggleTemplateMode() catch |log_err| security.log.warn("failed to toggle template mode", log_err);
                 } else if (row == 3) {
                     if (!space_only) self.openTextForm(.workspace_path, self.model.workspacePath());
                 } else if (row == 4) {
-                    self.model.toggleWorkspaceClone() catch {};
+                    self.model.toggleWorkspaceClone() catch |log_err| security.log.warn("failed to toggle workspace clone", log_err);
                 } else if (self.selectedLocalMountIndex()) |idx| {
                     if (!space_only) self.openMountForm(idx);
                 } else {
@@ -1094,12 +1094,12 @@ pub const EditorDialog = struct {
             .options => switch (row) {
                 0 => if (!space_only) self.openTextForm(.cpus, self.model.optionValue("cpus") orelse "0"),
                 1 => if (!space_only) self.openTextForm(.memory, self.model.optionValue("memory") orelse ""),
-                2 => self.model.cycleSkillsMode() catch {},
+                2 => self.model.cycleSkillsMode() catch |log_err| security.log.warn("failed to change skills mode", log_err),
                 3 => try self.openSkillsOverlay(),
                 4 => try self.openProfilePicker(),
-                5 => self.model.cyclePullPolicy() catch {},
+                5 => self.model.cyclePullPolicy() catch |log_err| security.log.warn("failed to change pull policy", log_err),
                 6 => if (!space_only) self.openTextForm(.template_image, self.model.optionValue("template") orelse ""),
-                7 => self.model.toggleFuse() catch {},
+                7 => self.model.toggleFuse() catch |log_err| security.log.warn("failed to toggle fuse", log_err),
                 8 => self.model.failExternal("writableEnvFiles is locked to false"),
                 else => {},
             },
@@ -1107,7 +1107,7 @@ pub const EditorDialog = struct {
                 if (row == 0) {
                     if (!space_only) try self.openProfilePicker();
                 } else if (self.selectedPolicyIndex()) |idx| {
-                    self.model.togglePolicy(idx) catch {};
+                    self.model.togglePolicy(idx) catch |log_err| security.log.warn("failed to toggle policy", log_err);
                 } else if (self.selectedInheritedPolicyIndex() != null) {
                     self.model.failExternal("inherited template policy is read-only");
                 } else if (self.selectedEffectivePolicyIndex() != null) {
@@ -1211,7 +1211,7 @@ pub const EditorDialog = struct {
             self.layer = .editor;
             return;
         }
-        self.model.setNoticeOwned("Saved sbxenv.yaml and .perithek.yaml; changes apply on next launch") catch {};
+        self.model.setNoticeOwned("Saved sbxenv.yaml and .perithek.yaml; changes apply on next launch") catch |log_err| security.log.warn("failed to set editor notice", log_err);
         self.layer = .editor;
         if (self.close_after_save) {
             self.close_requested = true;
@@ -1276,7 +1276,7 @@ pub const EditorDialog = struct {
         };
         const summary = sidecar_mod.summaryAlloc(self.allocator, result) catch "";
         defer if (summary.len > 0) self.allocator.free(summary);
-        self.model.setNoticeOwned(summary) catch {};
+        self.model.setNoticeOwned(summary) catch |log_err| security.log.warn("failed to set editor notice", log_err);
     }
 
     fn handlePolicyConfirm(self: *EditorDialog, key: Key, host: ?*tui.session.DialogHost) Error!void {
@@ -1333,7 +1333,7 @@ pub const EditorDialog = struct {
         };
         const summary = sidecar_mod.summaryAlloc(self.allocator, result) catch "";
         defer if (summary.len > 0) self.allocator.free(summary);
-        self.model.setNoticeOwned(summary) catch {};
+        self.model.setNoticeOwned(summary) catch |log_err| security.log.warn("failed to set editor notice", log_err);
         self.layer = .editor;
         if (self.close_after_save) {
             self.close_requested = true;
@@ -1446,10 +1446,10 @@ pub const EditorDialog = struct {
             for (text) |ch| {
                 if (ch < 0x20 or ch > 0x7e) continue;
                 if (self.form.kind == .mount and self.form.field == 2) continue;
-                self.form.appendChar(ch) catch {};
+                self.form.appendChar(ch) catch |log_err| security.log.warn("failed to append form character", log_err);
             }
         } else if (self.layer == .skills_overlay) {
-            if (self.skills_dialog) |*sd| sd.handlePaste(text, .host_user_key) catch {};
+            if (self.skills_dialog) |*sd| sd.handlePaste(text, .host_user_key) catch |log_err| security.log.warn("failed to handle skills paste", log_err);
         }
     }
 
@@ -1492,7 +1492,7 @@ pub const EditorDialog = struct {
     pub fn stepRecreation(self: *EditorDialog, host: *tui.session.DialogHost) Error!bool {
         if (self.layer != .recreating) return false;
         if (self.recreate_state.isComplete()) {
-            host.router.finishRecreation(.succeeded) catch {};
+            host.router.finishRecreation(.succeeded) catch |log_err| security.log.warn("failed to update recreation state", log_err);
             self.layer = .editor;
             self.close_requested = true;
             return true;
@@ -1518,13 +1518,13 @@ pub const EditorDialog = struct {
         };
         const ok = recreate.runOneStep(&ctx, &self.recreate_state);
         if (!ok) {
-            host.router.finishRecreation(.failed) catch {};
+            host.router.finishRecreation(.failed) catch |log_err| security.log.warn("failed to update recreation state", log_err);
             self.layer = .recovery_error;
             return false;
         }
         if (self.recreate_state.isComplete()) {
             self.syncPoliciesAfterRecreation(host);
-            host.router.finishRecreation(.succeeded) catch {};
+            host.router.finishRecreation(.succeeded) catch |log_err| security.log.warn("failed to update recreation state", log_err);
             self.layer = .editor;
             self.close_requested = true;
         }
@@ -1534,7 +1534,7 @@ pub const EditorDialog = struct {
     pub fn beginRetry(self: *EditorDialog, host: *tui.session.DialogHost) Error!void {
         if (self.layer != .recovery_error) return;
         if (host.router.focus.dialog) |dlg| {
-            if (dlg.layer != .recreating) host.router.beginRecreation(.host_user_key) catch {};
+            if (dlg.layer != .recreating) host.router.beginRecreation(.host_user_key) catch |log_err| security.log.warn("failed to begin recreation", log_err);
         }
         self.layer = .recreating;
     }
@@ -2405,7 +2405,7 @@ pub const EditorDialogRenderer = struct {
         const bx: u16 = (win.width - bw) / 2;
         const by: u16 = (win.height - bh) / 2;
         const child = win.child(.{ .x_off = @intCast(bx), .y_off = @intCast(by), .width = bw, .height = bh });
-        dialog.skills_renderer.?.drawIntoWindow(child, &dialog.skills_dialog.?) catch {};
+        dialog.skills_renderer.?.drawIntoWindow(child, &dialog.skills_dialog.?) catch |log_err| security.log.warn("failed to draw skills dialog", log_err);
         _ = theme;
     }
 
@@ -2789,7 +2789,7 @@ pub fn runEditorModel(allocator: std.mem.Allocator, options: StandaloneOptions, 
         } else if (parser.pendingEscape()) {
             parser.finishEscape(allocator, &keys) catch return .exit_nonzero;
             for (keys.items) |key| {
-                dialog.handleKey(key, .host_user_key, null) catch {};
+                dialog.handleKey(key, .host_user_key, null) catch |log_err| security.log.warn("failed to handle editor key", log_err);
                 if (dialog.close_requested) break;
             }
             keys.clearRetainingCapacity();
@@ -2973,8 +2973,8 @@ pub const SessionEditorDialog = struct {
         if (self.load_error_len > 0) {
             const mapped = mapVaxisKey(vkey) orelse return;
             switch (mapped) {
-                .escape, .enter => host.router.closeDialog() catch {},
-                .char => |ch| if (ch == 'q' or ch == 'Q') host.router.closeDialog() catch {},
+                .escape, .enter => host.router.closeDialog() catch |log_err| security.log.warn("failed to close editor dialog", log_err),
+                .char => |ch| if (ch == 'q' or ch == 'Q') host.router.closeDialog() catch |log_err| security.log.warn("failed to close editor dialog", log_err),
                 else => {},
             }
             return;
@@ -2988,7 +2988,7 @@ pub const SessionEditorDialog = struct {
             };
             if (dialog.close_requested) {
                 dialog.close_requested = false;
-                host.router.closeDialog() catch {};
+                host.router.closeDialog() catch |log_err| security.log.warn("failed to close editor dialog", log_err);
             }
         }
     }
@@ -2996,7 +2996,7 @@ pub const SessionEditorDialog = struct {
     fn paste(self: *SessionEditorDialog, host: *tui.session.DialogHost, kind: tui.focus.DialogKind, text: []const u8) void {
         if (kind != .editor) return;
         self.ensureDialog(host) catch return;
-        if (self.dialog) |*dialog| dialog.handlePaste(text, .host_user_key) catch {};
+        if (self.dialog) |*dialog| dialog.handlePaste(text, .host_user_key) catch |log_err| security.log.warn("failed to handle editor paste", log_err);
     }
 
     fn event(_: *SessionEditorDialog, _: *tui.session.DialogHost, _: *const sandbox.backend.Event) void {}
@@ -3006,7 +3006,7 @@ pub const SessionEditorDialog = struct {
         if (self.load_error_len > 0) {
             if (self.renderer == null) self.renderer = EditorDialogRenderer.init(host.allocator);
             if (self.renderer) |*renderer| {
-                renderer.drawLoadError(win, self.loadError()) catch {};
+                renderer.drawLoadError(win, self.loadError()) catch |log_err| security.log.warn("failed to draw editor load error", log_err);
                 return true;
             }
             return false;
@@ -3014,14 +3014,14 @@ pub const SessionEditorDialog = struct {
         self.ensureDialog(host) catch {
             if (self.renderer == null) self.renderer = EditorDialogRenderer.init(host.allocator);
             if (self.renderer) |*renderer| {
-                renderer.drawLoadError(win, self.loadError()) catch {};
+                renderer.drawLoadError(win, self.loadError()) catch |log_err| security.log.warn("failed to draw editor load error", log_err);
                 return true;
             }
             return false;
         };
         if (self.renderer) |*renderer| {
             if (self.dialog) |*dialog| {
-                renderer.drawIntoWindow(win, dialog) catch {};
+                renderer.drawIntoWindow(win, dialog) catch |log_err| security.log.warn("failed to draw editor dialog", log_err);
                 return true;
             }
         }
@@ -3055,7 +3055,7 @@ pub const SessionEditorDialog = struct {
         if (self.dialog == null) return;
         const dialog = &self.dialog.?;
         switch (note.kind) {
-            .recreation_retry => dialog.beginRetry(host) catch {},
+            .recreation_retry => dialog.beginRetry(host) catch |log_err| security.log.warn("failed to retry recreation", log_err),
             else => {},
         }
     }
@@ -3063,7 +3063,7 @@ pub const SessionEditorDialog = struct {
     fn tick(self: *SessionEditorDialog, host: *tui.session.DialogHost) void {
         const dialog = if (self.dialog) |*d| d else return;
         if (dialog.layer != .recreating) return;
-        _ = dialog.stepRecreation(host) catch {};
+        _ = dialog.stepRecreation(host) catch |log_err| security.log.warn("failed to advance recreation", log_err);
         if (dialog.layer != .recreating and dialog.close_requested) {
             dialog.close();
         }

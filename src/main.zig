@@ -150,14 +150,17 @@ const FreshPolicySyncer = struct {
             request.local_path,
             request.templates_dir,
             null,
-        ) catch return;
+        ) catch |err| {
+            security.log.warn("failed to load effective policies for sync", err);
+            return;
+        };
         defer effective.deinit(allocator);
         _ = folders.sidecar.syncDeclaredPolicies(
             allocator,
             request.backend,
             request.sandbox_name,
             &effective,
-        ) catch {};
+        ) catch |err| security.log.warn("failed to sync fresh sandbox policies", err);
     }
 
     fn syncer() terminal.cli.PolicySyncer {

@@ -39,6 +39,8 @@ test {
     _ = focus;
     _ = menu;
     _ = router;
+    _ = @import("router_tests.zig");
+    _ = @import("router_tests_oversized.zig");
     _ = selection;
     _ = status_bar;
     _ = toast;

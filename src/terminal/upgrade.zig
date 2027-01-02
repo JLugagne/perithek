@@ -641,7 +641,7 @@ pub fn installBinary(
         var temp_exists = true;
         errdefer {
             if (file_open) file.close(io);
-            if (temp_exists) std.Io.Dir.cwd().deleteFile(io, temp_path) catch {};
+            if (temp_exists) std.Io.Dir.cwd().deleteFile(io, temp_path) catch |log_err| security.log.warn("failed to remove upgrade temp file", log_err);
         }
 
         if (hooks.fault == .write) return error.WriteFailed;
@@ -846,12 +846,12 @@ const TestCapture = struct {
 
     fn writeOut(ctx: *anyopaque, bytes: []const u8) void {
         const self: *TestCapture = @ptrCast(@alignCast(ctx));
-        self.out.appendSlice(std.testing.allocator, bytes) catch {};
+        self.out.appendSlice(std.testing.allocator, bytes) catch |err| security.log.warn("test capture append failed", err);
     }
 
     fn writeErr(ctx: *anyopaque, bytes: []const u8) void {
         const self: *TestCapture = @ptrCast(@alignCast(ctx));
-        self.err.appendSlice(std.testing.allocator, bytes) catch {};
+        self.err.appendSlice(std.testing.allocator, bytes) catch |err| security.log.warn("test capture append failed", err);
     }
 };
 

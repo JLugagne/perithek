@@ -34,6 +34,8 @@ test {
     _ = splash;
     _ = shell_init;
     _ = cli;
+    _ = @import("cli_parse_tests.zig");
+    _ = @import("cli_runtime_tests.zig");
     _ = upgrade;
 }
 

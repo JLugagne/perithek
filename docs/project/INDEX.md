@@ -11,7 +11,7 @@ watches:
   - "build.zig.zon"
   - "Makefile"
 hash_mode: paths
-code_hash: sha256:494bbf175b086e236c9815937658ea99bc285285473824ebae0143df7fe39072
+code_hash: sha256:fdfd5086ddb2f01f913742cabeb56c7f454bec40f0170200b883b0aabb3ff640
 ---
 
 # Perithek — Project Index

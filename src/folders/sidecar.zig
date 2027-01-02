@@ -797,7 +797,7 @@ pub fn atomicWrite(io: std.Io, allocator: std.mem.Allocator, target_path: []cons
     var temp_exists = true;
     errdefer {
         if (file_open) file.close(io);
-        if (temp_exists) std.Io.Dir.cwd().deleteFile(io, temp_path) catch {};
+        if (temp_exists) std.Io.Dir.cwd().deleteFile(io, temp_path) catch |log_err| security.log.warn("failed to remove sidecar temp file", log_err);
     }
 
     if (hooks.fault == .write) return error.WriteFailed;
