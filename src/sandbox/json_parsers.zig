@@ -211,6 +211,7 @@ pub fn parseLs(allocator: Allocator, input: []const u8) ParseError![]backend.San
         }
         const owned_ports: []backend.PublishedPort = if (parsed_ports.items.len == 0) blk: {
             parsed_ports.deinit(allocator);
+            parsed_ports = .empty;
             break :blk &.{};
         } else parsed_ports.toOwnedSlice(allocator) catch return error.OutOfMemory;
         errdefer {
@@ -455,6 +456,7 @@ pub fn parseApprovalLs(allocator: Allocator, input: []const u8) ParseError![]bac
         }
         const owned_options: []backend.ApprovalOption = if (options.items.len == 0) blk: {
             options.deinit(allocator);
+            options = .empty;
             break :blk &.{};
         } else options.toOwnedSlice(allocator) catch return error.OutOfMemory;
         errdefer {
@@ -724,11 +726,12 @@ pub fn parseProcStats(input: []const u8) ProcStatsError!backend.VmProcSample {
             var index: usize = 0;
             var seen: usize = 0;
             while (tokens.next()) |tok| : (index += 1) {
-                if (index >= 8) break;
                 const value = try parseProcNumber(tok);
-                seen += 1;
-                cpu_total +|= value;
-                if (index == 3 or index == 4) cpu_idle +|= value;
+                if (index < 8) {
+                    seen += 1;
+                    cpu_total +|= value;
+                    if (index == 3 or index == 4) cpu_idle +|= value;
+                }
             }
             if (seen < 4) return error.MalformedProcStats;
             have_cpu = true;
@@ -736,21 +739,26 @@ pub fn parseProcStats(input: []const u8) ProcStatsError!backend.VmProcSample {
         }
         if (std.mem.startsWith(u8, line, "MemTotal:")) {
             var tokens = std.mem.tokenizeAny(u8, line, " \t");
-            _ = tokens.next();
+            const label = tokens.next() orelse return error.MalformedProcStats;
+            if (!std.mem.eql(u8, label, "MemTotal:")) return error.MalformedProcStats;
             const value_text = tokens.next() orelse return error.MalformedProcStats;
             const unit = tokens.next() orelse return error.MalformedProcStats;
             if (!std.mem.eql(u8, unit, "kB")) return error.MalformedProcStats;
+            if (tokens.next() != null) return error.MalformedProcStats;
             mem_total_kb = try parseProcNumber(value_text);
             have_mem_total = true;
             continue;
         }
         if (std.mem.startsWith(u8, line, "MemAvailable:") or std.mem.startsWith(u8, line, "MemFree:")) {
-            const is_available = std.mem.startsWith(u8, line, "MemAvailable:");
             var tokens = std.mem.tokenizeAny(u8, line, " \t");
-            _ = tokens.next();
+            const label = tokens.next() orelse return error.MalformedProcStats;
+            const is_available = std.mem.eql(u8, label, "MemAvailable:");
+            const is_free = std.mem.eql(u8, label, "MemFree:");
+            if (!is_available and !is_free) return error.MalformedProcStats;
             const value_text = tokens.next() orelse return error.MalformedProcStats;
             const unit = tokens.next() orelse return error.MalformedProcStats;
             if (!std.mem.eql(u8, unit, "kB")) return error.MalformedProcStats;
+            if (tokens.next() != null) return error.MalformedProcStats;
             const parsed_value = try parseProcNumber(value_text);
             if (is_available) {
                 mem_available_kb = parsed_value;
@@ -1466,4 +1474,35 @@ test "SBX-BCK-001.E2 parsers free partial allocations on OOM" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG sandbox parseLs/parseApprovalLs use deinitialized list in OOM errdefer" {
+    const ls = "[{\"name\":\"a\",\"agent\":\"b\",\"status\":\"c\"},{\"name\":\"d\",\"agent\":\"e\",\"status\":\"f\"}]";
+    const ap = "[{\"id\":\"a\",\"title\":\"t\",\"options\":[]},{\"id\":\"b\",\"title\":\"u\",\"options\":[]}]";
+    const Impl = struct {
+        fn run(a: Allocator, ls_json: []const u8, ap_json: []const u8) !void {
+            if (parseLs(a, ls_json)) |items| {
+                backend.freeItems(backend.SandboxInfo, a, items);
+            } else |e| {
+                return e;
+            }
+            if (parseApprovalLs(a, ap_json)) |items| {
+                backend.freeItems(backend.ApprovalRequest, a, items);
+            } else |e| {
+                return e;
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{ ls, ap });
+}
+
+test "REVIEW-BUG sandbox parseProcStats accepts malformed keys and trailing tokens" {
+    try std.testing.expectError(
+        error.MalformedProcStats,
+        parseProcStats("cpu 1 2 3 4\nMemTotal:junk 1000 kB\nMemAvailable:junk 500 kB\n"),
+    );
+    try std.testing.expectError(
+        error.MalformedProcStats,
+        parseProcStats("cpu 1 2 3 4\nMemTotal: 1000 kB junk\nMemAvailable: 500 kB\n"),
+    );
 }

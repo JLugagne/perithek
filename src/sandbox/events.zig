@@ -29,6 +29,7 @@ pub const known_event_types = [_][]const u8{
     "approval.opened",
     "approval.resolved",
     "approval.dismissed",
+    "approval.closed",
     "approval.created",
     "sandbox.lifecycle",
     "sandbox.ports",
@@ -4029,4 +4030,8 @@ test "SBX-EVT-001.I3 CoW baselines and RC snapshot swaps pass checkAllAllocation
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Impl.run, .{&base_snap});
+}
+
+test "REVIEW-BUG sandbox known_event_types omits approval.closed handled by TUI" {
+    try std.testing.expect(isKnownEventType("approval.closed"));
 }

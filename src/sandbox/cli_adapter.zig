@@ -3,11 +3,13 @@ const security = @import("security");
 const secret_buf = security.secret_buf;
 const backend = @import("backend.zig");
 const parsers = @import("json_parsers.zig");
+const naming = @import("naming.zig");
 
 const Allocator = std.mem.Allocator;
 
 const max_captured_output: usize = 4 * 1024 * 1024;
 const max_event_stderr: usize = 65536;
+const max_event_line_bytes: usize = 64 * 1024;
 
 pub const SpawnFailure = enum {
     missing_executable,
@@ -175,7 +177,7 @@ pub const CliSbxBackend = struct {
 
     fn loadNetworkLog(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.NetworkLogEntry) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         const argv = buildPolicyLogArgv(allocator, self.options.program, sandbox) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
@@ -189,7 +191,7 @@ pub const CliSbxBackend = struct {
 
     fn listPolicies(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.PolicyRule) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         const argv = buildPolicyLsArgv(allocator, self.options.program, sandbox) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
@@ -230,7 +232,7 @@ pub const CliSbxBackend = struct {
 
     fn listSecrets(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome([]backend.SecretEntry) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         const argv = buildSecretLsArgv(allocator, self.options.program, sandbox) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
@@ -247,7 +249,7 @@ pub const CliSbxBackend = struct {
         // Never leak a submitted secret on validation or backend failure.
         defer if (secret) |buffer| buffer.wipe();
         security.input.validateServiceName(service) catch return .{ .err = invalidArgument() };
-        security.input.validateSandboxName(options.sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(options.sandbox) catch return .{ .err = invalidArgument() };
         if (options.command) |command| {
             if (command.len == 0 or secret != null or !validSecretCommand(command)) return .{ .err = invalidArgument() };
         } else if (secret == null) {
@@ -272,7 +274,7 @@ pub const CliSbxBackend = struct {
     fn removeSecret(ctx: *anyopaque, allocator: Allocator, service: []const u8, sandbox: []const u8) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
         security.input.validateServiceName(service) catch return .{ .err = invalidArgument() };
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         const argv = buildSecretRmArgv(allocator, self.options.program, service, sandbox) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
@@ -295,7 +297,7 @@ pub const CliSbxBackend = struct {
 
     fn policyMutation(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8, host: []const u8, decision: NetworkDecision) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         security.input.validateHostname(host) catch return .{ .err = invalidArgument() };
         const argv = switch (decision) {
             .allow => buildPolicyAllowNetworkArgv(allocator, self.options.program, sandbox, host) catch return .{ .err = ioFailed() },
@@ -312,7 +314,7 @@ pub const CliSbxBackend = struct {
 
     fn removeNetworkRule(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8, selector: backend.RemoveRuleSelector) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         switch (selector) {
             .id => |id| security.input.validatePolicyRuleId(id) catch return .{ .err = invalidArgument() },
             .resource => |resource| security.input.validateHostname(resource) catch return .{ .err = invalidArgument() },
@@ -338,7 +340,7 @@ pub const CliSbxBackend = struct {
     fn removeEnvironmentImpl(ctx: *anyopaque, allocator: Allocator, paths: []const []const u8, name: ?[]const u8) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
         for (paths) |path| security.input.validateHostPath(path) catch return .{ .err = invalidArgument() };
-        if (name) |value| security.input.validateSandboxName(value) catch return .{ .err = invalidArgument() };
+        if (name) |value| naming.validate(value) catch return .{ .err = invalidArgument() };
         const argv = buildEnvRmNamedArgv(allocator, self.options.program, paths, name) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
@@ -366,7 +368,7 @@ pub const CliSbxBackend = struct {
     ) backend.Outcome(void) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
         for (paths) |path| security.input.validateHostPath(path) catch return .{ .err = invalidArgument() };
-        if (name) |value| security.input.validateSandboxName(value) catch return .{ .err = invalidArgument() };
+        if (name) |value| naming.validate(value) catch return .{ .err = invalidArgument() };
         const argv = buildEnvRunNamedArgv(allocator, self.options.program, paths, args, name) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv, .interactive = true })) {
@@ -405,6 +407,7 @@ pub const CliSbxBackend = struct {
             defer output.deinit(allocator);
             var lines = std.mem.splitScalar(u8, output.stdoutText(), '\n');
             while (lines.next()) |line| {
+                if (line.len > max_event_line_bytes) return .{ .err = ioFailed() };
                 const trimmed = std.mem.trim(u8, line, " \t\r");
                 if (trimmed.len == 0) continue;
                 var event = parsers.parseEventLine(allocator, trimmed) catch |err| {
@@ -448,11 +451,12 @@ pub const CliSbxBackend = struct {
             error.ConcurrencyUnavailable => {},
         }
 
-        var line_buffer: [65536]u8 = undefined;
+        var line_buffer: [max_event_line_bytes + 1]u8 = undefined;
         var stdout_reader = child.stdout.?.readerStreaming(self.io, &line_buffer);
         while (true) {
             const maybe_line = stdout_reader.interface.takeDelimiter('\n') catch return .{ .err = ioFailed() };
             const line = maybe_line orelse break;
+            if (line.len > max_event_line_bytes) return .{ .err = ioFailed() };
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
             var event = parsers.parseEventLine(allocator, trimmed) catch |err| {
@@ -571,7 +575,7 @@ pub const CliSbxBackend = struct {
 
     fn fetchVmStats(ctx: *anyopaque, allocator: Allocator, sandbox: []const u8) backend.Outcome(backend.VmProcSample) {
         const self: *CliSbxBackend = @ptrCast(@alignCast(ctx));
-        security.input.validateSandboxName(sandbox) catch return .{ .err = invalidArgument() };
+        naming.validate(sandbox) catch return .{ .err = invalidArgument() };
         const argv = buildFetchVmStatsArgv(allocator, self.options.program, sandbox) catch return .{ .err = ioFailed() };
         defer allocator.free(argv);
         var output = switch (self.executeRaw(allocator, .{ .argv = argv })) {
@@ -2081,4 +2085,52 @@ test "SBX-BCK-001.I8 live streamEvents drains stderr, caps it, skips blank lines
         .ok => return error.TestUnexpectedResult,
         .err => |err| try std.testing.expectEqual(backend.ErrorKind.io_failed, err.kind),
     }
+}
+
+test "REVIEW-BUG sandbox streamEvents runner path accepts oversized event line" {
+    const allocator = std.testing.allocator;
+    const prefix = "{\"type\":\"network.blocked\",\"sandbox_name\":\"claude-demo\",\"data\":{\"host\":\"pad.example.com\"},\"pad\":\"";
+    const suffix = "\"}\n";
+    const total = 70000;
+    const pad_len = total - prefix.len - suffix.len - 1;
+    const pad = try allocator.alloc(u8, pad_len);
+    defer allocator.free(pad);
+    @memset(pad, 'a');
+    const line = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, pad, suffix });
+    defer allocator.free(line);
+    var capture = TestCapture{ .response_stdout = line };
+    var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
+    const Collector = struct {
+        events: usize = 0,
+        malformed: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, _: *const backend.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.events += 1;
+        }
+        fn onMalformed(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.malformed += 1;
+        }
+    };
+    var collector = Collector{};
+    const outcome = cli.asBackend().streamEvents(allocator, .{
+        .ctx = &collector,
+        .on_event = Collector.onEvent,
+        .on_malformed = Collector.onMalformed,
+    });
+    switch (outcome) {
+        .err => {},
+        .ok => try std.testing.expectEqual(@as(usize, 0), collector.events),
+    }
+}
+
+test "REVIEW-BUG sandbox CliSbxBackend accepts invalid sandbox names" {
+    const allocator = std.testing.allocator;
+    var capture = TestCapture{};
+    var cli = CliSbxBackend.init(std.testing.io, .{ .runner = testRunner(&capture) });
+    switch (cli.asBackend().listSecrets(allocator, "Upper")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |err| try std.testing.expectEqual(backend.ErrorKind.invalid_argument, err.kind),
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.calls);
 }

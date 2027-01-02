@@ -576,7 +576,7 @@ pub const ResyncState = struct {
 
     /// Initializes empty boxed state for `sandbox_name`. Caller calls `deinit` outside locks.
     pub fn init(allocator: Allocator, sandbox_name: []const u8) error{ OutOfMemory, InvalidSandboxName }!ResyncState {
-        if (sandbox_name.len == 0 or sandbox_name.len > max_sandbox_name_len) return error.InvalidSandboxName;
+        naming.validate(sandbox_name) catch return error.InvalidSandboxName;
         const active = try allocator.dupe(u8, sandbox_name);
         errdefer allocator.free(active);
 
@@ -1385,4 +1385,14 @@ test "SBX-EVT-001.I3 allocating resync and state methods pass checkAllAllocation
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Impl.run, .{ &rich_state, &rich_snap });
+}
+
+test "REVIEW-BUG sandbox ResyncState.init accepts invalid sandbox names" {
+    if (ResyncState.init(std.testing.allocator, "a")) |state| {
+        var owned = state;
+        owned.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidSandboxName, err);
+    }
 }
