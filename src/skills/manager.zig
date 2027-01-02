@@ -40,9 +40,155 @@ pub const Options = struct {
     templates_dir: ?[]const u8 = null,
 };
 
-fn parseSkillsModeFromYaml(content: []const u8) ?SkillsMode {
+const SkillsModeLookup = struct {
+    present: bool = false,
+    mode: ?SkillsMode = null,
+};
+
+const YamlKeyValue = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+fn stripUtf8Bom(content: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, content, "\xEF\xBB\xBF")) return content[3..];
+    return content;
+}
+
+fn stripQuotes(value: []const u8) []const u8 {
+    if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or
+        (value[0] == '\'' and value[value.len - 1] == '\'')))
+    {
+        return value[1 .. value.len - 1];
+    }
+    return value;
+}
+
+fn trimYamlScalar(value_in: []const u8) []const u8 {
+    var value = std.mem.trim(u8, value_in, " \t\r");
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        const c = value[i];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '#' and (i == 0 or value[i - 1] == ' ' or value[i - 1] == '\t')) {
+            value = std.mem.trimEnd(u8, value[0..i], " \t");
+            break;
+        }
+    }
+    return stripQuotes(value);
+}
+
+fn splitYamlKeyValue(line: []const u8) ?YamlKeyValue {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '#' and (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t')) break;
+        if (c == ':') {
+            const key = stripQuotes(std.mem.trim(u8, line[0..i], " \t\r"));
+            if (key.len == 0) return null;
+            return .{ .key = key, .value = std.mem.trim(u8, line[i + 1 ..], " \t\r") };
+        }
+    }
+    return null;
+}
+
+fn findFlowMappingValue(content: []const u8, wanted_key: []const u8) ?[]const u8 {
+    const body = std.mem.trim(u8, stripUtf8Bom(content), " \t\r\n");
+    if (body.len < 2 or body[0] != '{') return null;
+    var close = body.len;
+    while (close > 0 and (body[close - 1] == ' ' or body[close - 1] == '\t' or
+        body[close - 1] == '\r' or body[close - 1] == '\n'))
+    {
+        close -= 1;
+    }
+    if (close == 0 or body[close - 1] != '}') return null;
+    const inner = body[1 .. close - 1];
+    var i: usize = 0;
+    while (i < inner.len) {
+        while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t' or
+            inner[i] == '\r' or inner[i] == '\n' or inner[i] == ','))
+        {
+            i += 1;
+        }
+        if (i >= inner.len) break;
+        const key_start = i;
+        var quote: u8 = 0;
+        var colon: ?usize = null;
+        while (i < inner.len) : (i += 1) {
+            const c = inner[i];
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                quote = c;
+                continue;
+            }
+            if (c == ':') {
+                colon = i;
+                break;
+            }
+            if (c == ',') break;
+        }
+        const colon_idx = colon orelse {
+            if (i < inner.len) i += 1;
+            continue;
+        };
+        const key = stripQuotes(std.mem.trim(u8, inner[key_start..colon_idx], " \t\r\n"));
+        i = colon_idx + 1;
+        const value_start = i;
+        var value_quote: u8 = 0;
+        var depth: usize = 0;
+        while (i < inner.len) : (i += 1) {
+            const c = inner[i];
+            if (value_quote != 0) {
+                if (c == value_quote) value_quote = 0;
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                value_quote = c;
+                continue;
+            }
+            if (c == '{' or c == '[') {
+                depth += 1;
+                continue;
+            }
+            if (c == '}' or c == ']') {
+                if (depth > 0) depth -= 1;
+                continue;
+            }
+            if (c == ',' and depth == 0) break;
+        }
+        const raw_value = std.mem.trim(u8, inner[value_start..i], " \t\r\n");
+        if (std.mem.eql(u8, key, wanted_key)) return raw_value;
+        if (i < inner.len and inner[i] == ',') i += 1;
+    }
+    return null;
+}
+
+fn parseSkillsModeFromYaml(content: []const u8) SkillsModeLookup {
+    const body = stripUtf8Bom(content);
     var in_sandbox = false;
-    var lines = std.mem.splitScalar(u8, content, '\n');
+    var sandbox_indent: usize = 0;
+    var child_indent: ?usize = null;
+    var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
@@ -50,24 +196,39 @@ fn parseSkillsModeFromYaml(content: []const u8) ?SkillsMode {
         while (indent < line.len and line[indent] == ' ') indent += 1;
         const trimmed = std.mem.trimStart(u8, line[indent..], " \t");
         if (trimmed.len == 0 or trimmed[0] == '#') continue;
-        if (indent == 0) {
-            in_sandbox = std.mem.startsWith(u8, trimmed, "sandboxOptions:");
+        if (!in_sandbox) {
+            if (indent != 0) continue;
+            const kv = splitYamlKeyValue(trimmed) orelse continue;
+            if (!std.mem.eql(u8, kv.key, "sandboxOptions")) continue;
+            const rest = std.mem.trim(u8, kv.value, " \t");
+            if (rest.len > 0 and rest[0] == '{') {
+                if (findFlowMappingValue(rest, "skills")) |raw_value| {
+                    const value = trimYamlScalar(raw_value);
+                    return .{ .present = true, .mode = SkillsMode.parse(value) };
+                }
+                continue;
+            }
+            if (rest.len > 0 and rest[0] != '#') continue;
+            in_sandbox = true;
+            sandbox_indent = indent;
+            child_indent = null;
             continue;
         }
-        if (!in_sandbox) continue;
-        if (!std.mem.startsWith(u8, trimmed, "skills:")) continue;
-        var value = std.mem.trim(u8, trimmed["skills:".len..], " \t");
-        if (std.mem.indexOfScalar(u8, value, '#')) |hash| {
-            value = std.mem.trimEnd(u8, value[0..hash], " \t");
+        if (indent <= sandbox_indent) {
+            in_sandbox = false;
+            continue;
         }
-        if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or
-            (value[0] == '\'' and value[value.len - 1] == '\'')))
-        {
-            value = value[1 .. value.len - 1];
+        if (child_indent) |ci| {
+            if (indent != ci) continue;
+        } else {
+            child_indent = indent;
         }
-        return SkillsMode.parse(value);
+        const kv = splitYamlKeyValue(trimmed) orelse continue;
+        if (!std.mem.eql(u8, kv.key, "skills")) continue;
+        const value = trimYamlScalar(kv.value);
+        return .{ .present = true, .mode = SkillsMode.parse(value) };
     }
-    return null;
+    return .{};
 }
 
 fn isSafeTemplateFilename(value: []const u8) bool {
@@ -83,39 +244,41 @@ fn isSafeTemplateFilename(value: []const u8) bool {
 }
 
 fn stripInlineComment(value_in: []const u8) []const u8 {
-    var value = value_in;
-    if (std.mem.indexOfScalar(u8, value, '#')) |hash| {
-        value = std.mem.trimEnd(u8, value[0..hash], " \t");
-    }
-    if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or
-        (value[0] == '\'' and value[value.len - 1] == '\'')))
-    {
-        value = value[1 .. value.len - 1];
-    }
-    return value;
+    return trimYamlScalar(value_in);
 }
 
 fn parseTemplateFilename(content: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, content, '\n');
+    const body = stripUtf8Bom(content);
+    const marker = "# perithek-template:";
+    var found: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
-        const marker = "# perithek-template:";
+        if (line.len == 0) continue;
+        if (line[0] != '#') break;
         if (!std.mem.startsWith(u8, line, marker)) continue;
-        const value = stripInlineComment(std.mem.trim(u8, line[marker.len..], " \t"));
+        const value = trimYamlScalar(line[marker.len..]);
         if (!isSafeTemplateFilename(value)) return null;
-        return value;
+        if (found != null) return null;
+        found = value;
     }
-    return null;
+    return found;
 }
 
 fn parseSidecarTemplate(content: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, content, '\n');
+    if (findFlowMappingValue(content, "template")) |raw_value| {
+        const value = trimYamlScalar(raw_value);
+        if (!isSafeTemplateFilename(value)) return null;
+        return value;
+    }
+    const body = stripUtf8Bom(content);
+    var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
-        const marker = "template:";
-        if (!std.mem.startsWith(u8, line, marker)) continue;
-        const value = stripInlineComment(std.mem.trim(u8, line[marker.len..], " \t"));
+        const kv = splitYamlKeyValue(line) orelse continue;
+        if (!std.mem.eql(u8, kv.key, "template")) continue;
+        const value = trimYamlScalar(kv.value);
         if (!isSafeTemplateFilename(value)) return null;
         return value;
     }
@@ -263,11 +426,15 @@ pub const Manager = struct {
                 defer self.allocator.free(path);
                 const tpl_content = try self.readOptionalFile(path);
                 defer if (tpl_content) |bytes| self.allocator.free(bytes);
-                if (tpl_content) |tpl_bytes| resolved = parseSkillsModeFromYaml(tpl_bytes);
+                if (tpl_content) |tpl_bytes| {
+                    const lookup = parseSkillsModeFromYaml(tpl_bytes);
+                    if (lookup.present) resolved = lookup.mode;
+                }
             }
         }
         if (local_content) |local| {
-            if (parseSkillsModeFromYaml(local)) |local_mode| resolved = local_mode;
+            const lookup = parseSkillsModeFromYaml(local);
+            if (lookup.present) resolved = lookup.mode;
         }
         self.skills_mode = resolved orelse .readonly;
     }
@@ -347,8 +514,8 @@ pub const Manager = struct {
         freeSkillStrings(allocator, filters);
     }
 
-    pub fn validateAddInputs(self: *const Manager, repository: []const u8, filter_raw: []const u8) Error!void {
-        _ = self;
+    pub fn validateAddInputs(self: *Manager, repository: []const u8, filter_raw: []const u8) Error!void {
+        self.clearError();
         security.input.validateSkillRepo(repository) catch return error.InvalidRepository;
         const trimmed = std.mem.trim(u8, filter_raw, " \t");
         if (trimmed.len == 0) return;
@@ -390,7 +557,7 @@ pub const Manager = struct {
         switch (backend.importSkills(self.allocator, .{ .dry_run = true, .force = false })) {
             .ok => |bytes| {
                 defer self.allocator.free(bytes);
-                return security.display.sanitizeUiText(self.allocator, bytes) catch return error.OutOfMemory;
+                return sanitizePreviewText(self.allocator, bytes, null) catch return error.OutOfMemory;
             },
             .err => |be_val| {
                 var be = be_val;
@@ -462,10 +629,35 @@ pub const Manager = struct {
         var raw_buf: [max_preview_bytes]u8 = undefined;
         const raw = std.Io.Dir.cwd().readFile(self.io, path, &raw_buf) catch return null;
         if (raw.len == 0) return null;
-        const sanitized = security.display.sanitizeUiText(allocator, raw) catch return error.OutOfMemory;
-        return sanitized;
+        return sanitizePreviewText(allocator, raw, max_preview_bytes) catch return error.OutOfMemory;
     }
 };
+
+fn sanitizePreviewText(allocator: std.mem.Allocator, raw: []const u8, max_bytes: ?usize) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    var first = true;
+    while (lines.next()) |raw_line| {
+        if (!first) out.append(allocator, '\n') catch return error.OutOfMemory;
+        first = false;
+        const clean = security.display.sanitizeUiText(allocator, raw_line) catch return error.OutOfMemory;
+        defer allocator.free(clean);
+        out.appendSlice(allocator, clean) catch return error.OutOfMemory;
+    }
+    if (max_bytes) |limit| {
+        if (out.items.len > limit) {
+            var keep: usize = 0;
+            while (keep < out.items.len) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(out.items[keep]) catch 1;
+                if (keep + seq_len > limit) break;
+                keep += seq_len;
+            }
+            out.shrinkRetainingCapacity(keep);
+        }
+    }
+    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
 
 // ============================================================================
 // Tests
@@ -895,4 +1087,111 @@ test "SKL-MGT-001.I4 I7 manager is OOM safe on parse, refresh and mutations" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG skills mode parser ignores YAML flow mappings and invalid local fallback" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nagent: claude\nworkspace: .\nsandboxOptions:\n  skills: readwrite\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nsandboxOptions: {skills: readwrite}\n",
+    });
+    var flow_mgr = try Manager.init(allocator, std.testing.io, .{ .local_path = local_path, .templates_dir = templates_dir });
+    defer flow_mgr.deinit();
+    try std.testing.expectEqual(SkillsMode.readwrite, flow_mgr.mode());
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"team.yaml\"\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nsandboxOptions:\n  skills: bogus\n",
+    });
+    var invalid_mgr = try Manager.init(allocator, std.testing.io, .{ .local_path = local_path, .templates_dir = templates_dir });
+    defer invalid_mgr.deinit();
+    try std.testing.expectEqual(SkillsMode.readonly, invalid_mgr.mode());
+}
+
+test "REVIEW-BUG skills template marker parser accepts trailing marker and ignores flow sidecar" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/readwrite.yaml",
+        .data = "schemaVersion: 1\nsandboxOptions:\n  skills: readwrite\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n# perithek-template: readwrite.yaml\n",
+    });
+    var trailing_mgr = try Manager.init(allocator, std.testing.io, .{ .local_path = local_path, .templates_dir = templates_dir });
+    defer trailing_mgr.deinit();
+    try std.testing.expectEqual(SkillsMode.readonly, trailing_mgr.mode());
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "{schemaVersion: \"1\", template: \"readwrite.yaml\"}\n",
+    });
+    var flow_mgr = try Manager.init(allocator, std.testing.io, .{ .local_path = local_path, .templates_dir = templates_dir });
+    defer flow_mgr.deinit();
+    try std.testing.expectEqual(SkillsMode.readwrite, flow_mgr.mode());
+}
+
+test "REVIEW-BUG skills preview sanitization strips newlines and exceeds max bytes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "store/pdf");
+    try tmp.dir.createDirPath(std.testing.io, "store/huge");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "store/pdf/SKILL.md",
+        .data = "name: pdf\ndescription: Work with PDFs\n",
+    });
+    var bad: [4096]u8 = @splat(0xFF);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "store/huge/SKILL.md", .data = &bad });
+    const store = try testAbsPath(&tmp, allocator, "store");
+    defer allocator.free(store);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var backend = TestBackend.init(allocator);
+    backend.skills_json = try std.fmt.allocPrint(allocator, "{{\"store\":\"{s}\",\"skills\":[\"pdf\",\"huge\"]}}", .{store});
+    defer allocator.free(backend.skills_json);
+    var mgr = try Manager.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer mgr.deinit();
+    try mgr.refreshFromBackend(backend.asBackend());
+
+    const preview = (try mgr.readPreview(allocator, "pdf")) orelse return error.TestUnexpectedResult;
+    defer allocator.free(preview);
+    try std.testing.expect(std.mem.indexOfScalar(u8, preview, '\n') != null);
+
+    const huge = (try mgr.readPreview(allocator, "huge")) orelse return error.TestUnexpectedResult;
+    defer allocator.free(huge);
+    try std.testing.expect(huge.len <= Manager.max_preview_bytes);
+
+    backend.import_output = "line1\nline2\n";
+    const import_preview = try mgr.importPreview(backend.asBackend());
+    defer allocator.free(import_preview);
+    try std.testing.expect(std.mem.indexOfScalar(u8, import_preview, '\n') != null);
 }

@@ -38,6 +38,7 @@ pub const AddForm = struct {
     filter_buf: [512]u8 = @splat(0),
     filter_len: usize = 0,
     overwrite: bool = false,
+    overflowed_field: ?AddField = null,
 
     pub fn repository(self: *const AddForm) []const u8 {
         return self.repo_buf[0..self.repo_len];
@@ -54,6 +55,7 @@ pub const AddForm = struct {
         @memset(&self.filter_buf, 0);
         self.filter_len = 0;
         self.overwrite = false;
+        self.overflowed_field = null;
     }
 
     pub fn advanceField(self: *AddForm) void {
@@ -80,12 +82,18 @@ pub const AddForm = struct {
         if (ch < 0x20 or ch > 0x7e) return;
         switch (self.field) {
             .repository => {
-                if (self.repo_len >= self.repo_buf.len) return error.TooLong;
+                if (self.repo_len >= self.repo_buf.len) {
+                    self.overflowed_field = .repository;
+                    return error.TooLong;
+                }
                 self.repo_buf[self.repo_len] = ch;
                 self.repo_len += 1;
             },
             .skills_filter => {
-                if (self.filter_len >= self.filter_buf.len) return error.TooLong;
+                if (self.filter_len >= self.filter_buf.len) {
+                    self.overflowed_field = .skills_filter;
+                    return error.TooLong;
+                }
                 self.filter_buf[self.filter_len] = ch;
                 self.filter_len += 1;
             },
@@ -94,6 +102,7 @@ pub const AddForm = struct {
     }
 
     pub fn backspace(self: *AddForm) void {
+        if (self.overflowed_field == self.field) self.overflowed_field = null;
         switch (self.field) {
             .repository => if (self.repo_len > 0) {
                 self.repo_len -= 1;
@@ -323,11 +332,15 @@ pub const SkillsDialog = struct {
         try self.refreshFromBackend(backend);
     }
 
-    fn reloadAfterMutation(self: *SkillsDialog, backend: sandbox.backend.SbxBackend) Error!void {
+    fn reloadAfterMutation(self: *SkillsDialog, backend: sandbox.backend.SbxBackend) Error!bool {
         self.manager.refreshFromBackend(backend) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const mapped = mapManagerError(err);
+            if (mapped == error.OutOfMemory) return error.OutOfMemory;
+            try self.setManagerError(err);
+            return false;
         };
         self.clampSelected();
+        return true;
     }
 
     pub fn openAddForm(self: *SkillsDialog) void {
@@ -340,7 +353,12 @@ pub const SkillsDialog = struct {
 
     pub fn validateAddInputs(self: *SkillsDialog) bool {
         self.manager.validateAddInputs(self.form.repository(), self.form.skillsFilter()) catch |err| {
-            self.setManagerError(err) catch {};
+            switch (err) {
+                error.InvalidRepository => self.setError("invalid repository") catch {},
+                error.InvalidSkillName => self.setError("invalid skill name") catch {},
+                error.InvalidFilter => self.setError("invalid filter") catch {},
+                else => self.setManagerError(err) catch {},
+            }
             return false;
         };
         return true;
@@ -391,6 +409,10 @@ pub const SkillsDialog = struct {
     }
 
     fn submitAdd(self: *SkillsDialog, backend: sandbox.backend.SbxBackend) Error!void {
+        if (self.form.overflowed_field != null) {
+            try self.setError("input exceeds maximum length");
+            return;
+        }
         self.clearError();
         self.clearNotice();
         const repository = self.form.repository();
@@ -407,7 +429,7 @@ pub const SkillsDialog = struct {
         self.form.reset();
         self.clearPendingDelete();
         self.layer = .root;
-        self.reloadAfterMutation(backend) catch |err| return err;
+        if (!try self.reloadAfterMutation(backend)) return;
         try self.emitAddSuccess(repo_copy);
     }
 
@@ -424,7 +446,7 @@ pub const SkillsDialog = struct {
         };
         self.clearPendingImport();
         self.layer = .root;
-        self.reloadAfterMutation(backend) catch |err| return err;
+        if (!try self.reloadAfterMutation(backend)) return;
         try self.emitImportSuccess();
     }
 
@@ -439,7 +461,7 @@ pub const SkillsDialog = struct {
             try self.setManagerError(err);
             return;
         };
-        self.reloadAfterMutation(backend) catch |err| return err;
+        if (!try self.reloadAfterMutation(backend)) return;
         try self.setSuccessFmt("\u{2713} Updated skill '{s}'", .{owned});
     }
 
@@ -452,7 +474,7 @@ pub const SkillsDialog = struct {
             try self.setManagerError(err);
             return;
         };
-        self.reloadAfterMutation(backend) catch |err| return err;
+        if (!try self.reloadAfterMutation(backend)) return;
         try self.setSuccess("\u{2713} Updated repository skills");
     }
 
@@ -475,7 +497,7 @@ pub const SkillsDialog = struct {
         };
         self.clearPendingDelete();
         self.layer = .root;
-        self.reloadAfterMutation(backend) catch |err| return err;
+        if (!try self.reloadAfterMutation(backend)) return;
         try self.setSuccessFmt("\u{2713} Removed skill '{s}'; removal is immediate", .{owned});
     }
 
@@ -1167,6 +1189,7 @@ const SkillsJob = struct {
             kind: SkillJobKind,
             list: ?sandbox.backend.SkillsList = null,
             err_msg: ?[]u8 = null,
+            refresh_err_msg: ?[]u8 = null,
             skills_mode: ?manager.SkillsMode = null,
         },
 
@@ -1184,6 +1207,7 @@ const SkillsJob = struct {
                 .mutated => |*r| {
                     if (r.list) |*list| list.deinit(allocator);
                     if (r.err_msg) |m| allocator.free(m);
+                    if (r.refresh_err_msg) |m| allocator.free(m);
                 },
             }
             self.* = .none;
@@ -1252,8 +1276,13 @@ const SkillsJob = struct {
                 if (mgr.addFromGit(self.backend, a.repo, a.filter, a.force)) |_| {
                     self.progress.set("Refreshing skills...");
                     var list: ?sandbox.backend.SkillsList = null;
-                    if (mgr.refreshFromBackend(self.backend)) |_| list = mgr.takeList() else |_| {}
-                    self.result = .{ .mutated = .{ .kind = .add, .list = list } };
+                    var refresh_err_msg: ?[]u8 = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        list = mgr.takeList();
+                    } else |err| {
+                        refresh_err_msg = extractError(self.allocator, &mgr, err);
+                    }
+                    self.result = .{ .mutated = .{ .kind = .add, .list = list, .refresh_err_msg = refresh_err_msg } };
                 } else |err| {
                     self.result = .{ .mutated = .{ .kind = .add, .err_msg = extractError(self.allocator, &mgr, err) } };
                 }
@@ -1271,8 +1300,13 @@ const SkillsJob = struct {
                 if (mgr.importLocal(self.backend, force)) |_| {
                     self.progress.set("Refreshing skills...");
                     var list: ?sandbox.backend.SkillsList = null;
-                    if (mgr.refreshFromBackend(self.backend)) |_| list = mgr.takeList() else |_| {}
-                    self.result = .{ .mutated = .{ .kind = .import_local, .list = list } };
+                    var refresh_err_msg: ?[]u8 = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        list = mgr.takeList();
+                    } else |err| {
+                        refresh_err_msg = extractError(self.allocator, &mgr, err);
+                    }
+                    self.result = .{ .mutated = .{ .kind = .import_local, .list = list, .refresh_err_msg = refresh_err_msg } };
                 } else |err| {
                     self.result = .{ .mutated = .{ .kind = .import_local, .err_msg = extractError(self.allocator, &mgr, err) } };
                 }
@@ -1286,8 +1320,13 @@ const SkillsJob = struct {
                 if (mgr.updateSkills(self.backend, maybe_skill)) |_| {
                     self.progress.set("Refreshing skills...");
                     var list: ?sandbox.backend.SkillsList = null;
-                    if (mgr.refreshFromBackend(self.backend)) |_| list = mgr.takeList() else |_| {}
-                    self.result = .{ .mutated = .{ .kind = .update, .list = list } };
+                    var refresh_err_msg: ?[]u8 = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        list = mgr.takeList();
+                    } else |err| {
+                        refresh_err_msg = extractError(self.allocator, &mgr, err);
+                    }
+                    self.result = .{ .mutated = .{ .kind = .update, .list = list, .refresh_err_msg = refresh_err_msg } };
                 } else |err| {
                     self.result = .{ .mutated = .{ .kind = .update, .err_msg = extractError(self.allocator, &mgr, err) } };
                 }
@@ -1297,8 +1336,13 @@ const SkillsJob = struct {
                 if (mgr.removeSkill(self.backend, skill)) |_| {
                     self.progress.set("Refreshing skills...");
                     var list: ?sandbox.backend.SkillsList = null;
-                    if (mgr.refreshFromBackend(self.backend)) |_| list = mgr.takeList() else |_| {}
-                    self.result = .{ .mutated = .{ .kind = .remove, .list = list } };
+                    var refresh_err_msg: ?[]u8 = null;
+                    if (mgr.refreshFromBackend(self.backend)) |_| {
+                        list = mgr.takeList();
+                    } else |err| {
+                        refresh_err_msg = extractError(self.allocator, &mgr, err);
+                    }
+                    self.result = .{ .mutated = .{ .kind = .remove, .list = list, .refresh_err_msg = refresh_err_msg } };
                 } else |err| {
                     self.result = .{ .mutated = .{ .kind = .remove, .err_msg = extractError(self.allocator, &mgr, err) } };
                 }
@@ -1511,6 +1555,7 @@ pub const SessionSkillsDialog = struct {
                     }
                     dialog.setError(msg) catch {};
                 } else {
+                    const refresh_err = r.refresh_err_msg;
                     switch (r.kind) {
                         .add => {
                             const repo = switch (job.task) {
@@ -1520,25 +1565,27 @@ pub const SessionSkillsDialog = struct {
                             dialog.form.reset();
                             dialog.clearPendingImport();
                             dialog.layer = .root;
-                            dialog.emitAddSuccess(repo) catch {};
+                            if (refresh_err == null) dialog.emitAddSuccess(repo) catch {};
                         },
                         .import_local => {
                             dialog.clearPendingImport();
                             dialog.clearPendingDelete();
                             dialog.layer = .root;
-                            dialog.emitImportSuccess() catch {};
+                            if (refresh_err == null) dialog.emitImportSuccess() catch {};
                         },
                         .update => {
                             dialog.layer = .root;
-                            switch (job.task) {
-                                .update => |maybe_skill| {
-                                    if (maybe_skill) |skill| {
-                                        dialog.setSuccessFmt("\u{2713} Updated skill '{s}'", .{skill}) catch {};
-                                    } else {
-                                        dialog.setSuccess("\u{2713} Updated repository skills") catch {};
-                                    }
-                                },
-                                else => {},
+                            if (refresh_err == null) {
+                                switch (job.task) {
+                                    .update => |maybe_skill| {
+                                        if (maybe_skill) |skill| {
+                                            dialog.setSuccessFmt("\u{2713} Updated skill '{s}'", .{skill}) catch {};
+                                        } else {
+                                            dialog.setSuccess("\u{2713} Updated repository skills") catch {};
+                                        }
+                                    },
+                                    else => {},
+                                }
                             }
                         },
                         .remove => {
@@ -1548,9 +1595,10 @@ pub const SessionSkillsDialog = struct {
                             };
                             dialog.clearPendingDelete();
                             dialog.layer = .root;
-                            dialog.setSuccessFmt("\u{2713} Removed skill '{s}'; removal is immediate", .{skill}) catch {};
+                            if (refresh_err == null) dialog.setSuccessFmt("\u{2713} Removed skill '{s}'; removal is immediate", .{skill}) catch {};
                         },
                     }
+                    if (refresh_err) |msg| dialog.setError(msg) catch {};
                 }
             },
         }
@@ -3191,4 +3239,61 @@ test "SKL-MGT-001.I8 TUI-NAV-001.I8 SkillsDialog Shift+Tab reverse-cycles add fo
         dialog.handleKey(.shift_tab, .daemon_event, sx),
     );
     try expectEqual(AddField.skills_filter, dialog.form.field);
+}
+
+test "REVIEW-BUG skills dialog validateAddInputs shows stale backend error" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var backend = TestBackend.init(allocator);
+    backend.fail = true;
+    backend.error_stderr = "old backend failure";
+    var dialog = try SkillsDialog.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer dialog.deinit();
+    try std.testing.expectError(error.BackendFailed, dialog.loadFromBackend(backend.asBackend()));
+    dialog.openAddForm();
+    try dialog.handlePaste("-bad/repo", .host_user_key);
+    try std.testing.expect(!dialog.validateAddInputs());
+    const msg = dialog.inlineError() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "old backend failure") == null);
+    try std.testing.expectEqualStrings("invalid repository", msg);
+}
+
+test "REVIEW-BUG skills dialog shows success after post-mutation refresh failure" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var backend = TestBackend.init(allocator);
+    backend.skills_json = "{bad";
+    var dialog = try SkillsDialog.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer dialog.deinit();
+    dialog.openAddForm();
+    try dialog.handlePaste("anthropics/skills", .host_user_key);
+    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), backend.add_calls);
+    try std.testing.expect(dialog.inlineError() != null);
+    try std.testing.expect(dialog.success() == null);
+}
+
+test "REVIEW-BUG skills dialog submits truncated overlong repository after overflow" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var backend = TestBackend.init(allocator);
+    var dialog = try SkillsDialog.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer dialog.deinit();
+    dialog.openAddForm();
+    var long_repo: [600]u8 = undefined;
+    @memcpy(long_repo[0..6], "owner/");
+    @memset(long_repo[6..], 'a');
+    try dialog.handlePaste(&long_repo, .host_user_key);
+    try std.testing.expect(dialog.inlineError() != null);
+    try dialog.handleKey(.enter, .host_user_key, backend.asBackend());
+    try std.testing.expectEqual(@as(usize, 0), backend.add_calls);
 }

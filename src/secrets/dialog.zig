@@ -45,6 +45,7 @@ pub const AddForm = struct {
     command_len: usize = 0,
     refresh_buf: [32]u8 = @splat(0),
     refresh_len: usize = 0,
+    overflowed_field: ?AddField = null,
     secret: security.secret_buf.DefaultSecretBuffer = .{},
 
     pub fn service(self: *const AddForm) []const u8 {
@@ -74,6 +75,7 @@ pub const AddForm = struct {
         self.command_len = 0;
         @memset(&self.refresh_buf, 0);
         self.refresh_len = 0;
+        self.overflowed_field = null;
     }
 
     pub fn setService(self: *AddForm, value: []const u8) bool {
@@ -81,6 +83,7 @@ pub const AddForm = struct {
         @memset(&self.service_buf, 0);
         @memcpy(self.service_buf[0..value.len], value);
         self.service_len = value.len;
+        if (self.overflowed_field == .service) self.overflowed_field = null;
         return true;
     }
 
@@ -89,6 +92,7 @@ pub const AddForm = struct {
         @memset(&self.command_buf, 0);
         @memcpy(self.command_buf[0..value.len], value);
         self.command_len = value.len;
+        if (self.overflowed_field == .command) self.overflowed_field = null;
         return true;
     }
 
@@ -97,29 +101,36 @@ pub const AddForm = struct {
         @memset(&self.refresh_buf, 0);
         @memcpy(self.refresh_buf[0..value.len], value);
         self.refresh_len = value.len;
+        if (self.overflowed_field == .refresh) self.overflowed_field = null;
         return true;
     }
 
-    pub fn appendChar(self: *AddForm, ch: u8) error{SecretTooLong}!void {
+    pub fn appendChar(self: *AddForm, ch: u8) error{ SecretTooLong, InputTooLong }!void {
         if (ch < 0x20 or ch > 0x7e) return;
         switch (self.field) {
             .service => {
-                if (self.service_len < self.service_buf.len) {
-                    self.service_buf[self.service_len] = ch;
-                    self.service_len += 1;
+                if (self.service_len >= self.service_buf.len) {
+                    self.overflowed_field = .service;
+                    return error.InputTooLong;
                 }
+                self.service_buf[self.service_len] = ch;
+                self.service_len += 1;
             },
             .command => {
-                if (self.command_len < self.command_buf.len) {
-                    self.command_buf[self.command_len] = ch;
-                    self.command_len += 1;
+                if (self.command_len >= self.command_buf.len) {
+                    self.overflowed_field = .command;
+                    return error.InputTooLong;
                 }
+                self.command_buf[self.command_len] = ch;
+                self.command_len += 1;
             },
             .refresh => {
-                if (self.refresh_len < self.refresh_buf.len) {
-                    self.refresh_buf[self.refresh_len] = ch;
-                    self.refresh_len += 1;
+                if (self.refresh_len >= self.refresh_buf.len) {
+                    self.overflowed_field = .refresh;
+                    return error.InputTooLong;
                 }
+                self.refresh_buf[self.refresh_len] = ch;
+                self.refresh_len += 1;
             },
             .secret => {
                 if (self.secret.len >= self.secret.bytes.len) {
@@ -134,6 +145,7 @@ pub const AddForm = struct {
     }
 
     pub fn backspace(self: *AddForm) void {
+        if (self.overflowed_field == self.field) self.overflowed_field = null;
         switch (self.field) {
             .service => if (self.service_len > 0) {
                 self.service_len -= 1;
@@ -161,6 +173,7 @@ pub const AddForm = struct {
             .static => .command,
             .command => .static,
         };
+        if (self.mode == .static and self.overflowed_field == .refresh) self.overflowed_field = null;
         self.field = if (self.editing)
             (if (self.mode == .static) .secret else .command)
         else
@@ -479,6 +492,9 @@ pub const SecretsDialog = struct {
                         error.SecretTooLong => {
                             try self.setError("secret value exceeds maximum capacity");
                         },
+                        error.InputTooLong => {
+                            try self.setError("input exceeds maximum length");
+                        },
                     };
                 }
             },
@@ -488,6 +504,11 @@ pub const SecretsDialog = struct {
     }
 
     fn submitAdd(self: *SecretsDialog, backend: sandbox.backend.SbxBackend, confirmed_overwrite: bool) Error!void {
+        if (self.form.overflowed_field != null) {
+            self.form.wipeSecret();
+            try self.setError("input exceeds maximum length");
+            return;
+        }
         self.clearError();
         self.clearNotice();
         const service = self.form.service();
@@ -705,6 +726,10 @@ pub const SecretsDialog = struct {
                     try self.setError("secret value exceeds maximum capacity");
                     return;
                 },
+                error.InputTooLong => {
+                    try self.setError("input exceeds maximum length");
+                    return;
+                },
             };
         }
     }
@@ -869,7 +894,8 @@ pub const SecretsDialogRenderer = struct {
         if (content_top >= content_bottom) return;
         if (total == 0) {
             if (dialog.loading.message()) |msg| {
-                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), msg }) catch return error.OutOfMemory;
+                const clean_msg = try cleanField(arena, msg);
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_msg }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, content_top, line, inner_w, theme.border_dialog, bg, true);
             } else {
                 _ = drawCleanText(win, inner_x, content_top, "(no sandbox secrets)", inner_w, theme.text_secondary, bg, false);
@@ -934,7 +960,8 @@ pub const SecretsDialogRenderer = struct {
         if (has_status) {
             const status_row: u16 = win.height - 3;
             if (dialog.loading.message()) |text| {
-                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, text);
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, status_row, line, inner_w, theme.border_dialog, bg, true);
             } else if (dialog.inlineError()) |text| {
                 const clean = try cleanField(arena, text);
@@ -950,7 +977,8 @@ pub const SecretsDialogRenderer = struct {
         if (has_footer) {
             const footer_row: u16 = win.height - 2;
             if (!has_status and dialog.loading.message() != null) {
-                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, dialog.loading.message().?);
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
                 const footer_text = if (dialog.loading.isActive()) "Processing...  Esc close" else "j/k PgUp/PgDn move  a add  e edit  d delete  Esc close";
@@ -1043,7 +1071,8 @@ pub const SecretsDialogRenderer = struct {
             if (win.height >= 7) {
                 const status_row: u16 = win.height - 3;
                 if (dialog.loading.message()) |text| {
-                    const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                    const clean_text = try cleanField(arena, text);
+                    const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                     _ = drawCleanText(win, inner_x, status_row, line, inner_w, theme.border_dialog, bg, true);
                 } else if (dialog.inlineError()) |text| {
                     const clean = try cleanField(arena, text);
@@ -1051,7 +1080,8 @@ pub const SecretsDialogRenderer = struct {
                 }
             }
             if (win.height == 6 and dialog.loading.message() != null) {
-                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), dialog.loading.message().? }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, dialog.loading.message().?);
+                const line = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, footer_row, line, inner_w, theme.border_dialog, bg, true);
             } else {
                 const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Tab next  Space/Left/Right mode  Enter submit  Esc cancel";
@@ -1087,7 +1117,8 @@ pub const SecretsDialogRenderer = struct {
         _ = drawCleanText(win, inner_x, 2, line, inner_w, theme.text_primary, bg, false);
         if (win.height >= 7) {
             if (dialog.loading.message()) |text| {
-                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, text);
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, theme.border_dialog, bg, true);
             }
             const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
@@ -1095,7 +1126,8 @@ pub const SecretsDialogRenderer = struct {
             _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
         } else if (win.height >= 6) {
             if (dialog.loading.message()) |text| {
-                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, text);
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, theme.border_dialog, bg, true);
             } else {
                 _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, theme.danger, bg, true);
@@ -1122,7 +1154,8 @@ pub const SecretsDialogRenderer = struct {
         _ = drawCleanText(win, inner_x, 3, "This will pass --force to sbx secret set.", inner_w, theme.danger, bg, false);
         if (win.height >= 7) {
             if (dialog.loading.message()) |text| {
-                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, text);
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, win.height - 3, lline, inner_w, theme.border_dialog, bg, true);
             }
             const footer_text = if (dialog.loading.isActive()) "Processing...  Esc cancel" else "Enter/y confirm   Esc/n cancel";
@@ -1130,7 +1163,8 @@ pub const SecretsDialogRenderer = struct {
             _ = drawCleanText(win, inner_x, win.height - 2, footer_text, inner_w, footer_fg, bg, !dialog.loading.isActive());
         } else if (win.height >= 6) {
             if (dialog.loading.message()) |text| {
-                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), text }) catch return error.OutOfMemory;
+                const clean_text = try cleanField(arena, text);
+                const lline = std.fmt.allocPrint(arena, "{s} {s}", .{ dialog.loading.glyph(), clean_text }) catch return error.OutOfMemory;
                 _ = drawCleanText(win, inner_x, win.height - 2, lline, inner_w, theme.border_dialog, bg, true);
             } else {
                 _ = drawCleanText(win, inner_x, win.height - 2, "Enter/y confirm   Esc/n cancel", inner_w, theme.danger, bg, true);
@@ -3724,4 +3758,41 @@ test "CRT-MGT-001.I11 TUI-NAV-001.I8 SecretsDialog Shift+Tab reverse-cycles fiel
     );
     try std.testing.expectEqual(AddMode.static, dialog.form.mode);
     try std.testing.expectEqual(AddField.service, dialog.form.field);
+}
+
+test "REVIEW-BUG secrets form silently truncates overlong service name" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var backend = DialogBackend.init(allocator);
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    dialog.openAddForm();
+    for (0..129) |_| try dialog.handleKey(.{ .char = 'a' }, .host_user_key, backend.asBackend());
+    try std.testing.expect(dialog.inlineError() != null);
+}
+
+test "REVIEW-BUG secrets renderer emits unsanitized loading message" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try SecretsDialog.init(allocator, std.testing.io, "demo", .{ .local_path = local_path });
+    defer dialog.deinit();
+    const raw = "Loading \x1b]2;LOAD_SENTINEL\x07\x1b[31mred\x1b[0m...";
+    @memcpy(dialog.loading.buf[0..raw.len], raw);
+    dialog.loading.len = raw.len;
+    dialog.loading.active = true;
+    var renderer = SecretsDialogRenderer.init(allocator);
+    defer renderer.deinit();
+    var screen = try vaxis.Screen.init(allocator, .{ .rows = 20, .cols = 100, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    try renderer.drawIntoWindow(rootWindow(&screen), &dialog);
+    const text = try screenText(allocator, &screen);
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "LOAD_SENTINEL") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);
 }

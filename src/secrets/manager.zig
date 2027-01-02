@@ -118,6 +118,43 @@ pub const Manager = struct {
         self.local_commands = .empty;
     }
 
+    fn appendCommandsFromDoc(
+        self: *Manager,
+        dest: *std.ArrayList(yaml_codec.CommandSecret),
+        doc: *const yaml_codec.Document,
+        shadow: ?*const yaml_codec.Document,
+    ) Error!void {
+        const loaded = doc.listCommandSecrets(self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        var moved: usize = 0;
+        defer {
+            for (loaded[moved..]) |*item| item.deinit(self.allocator);
+            if (loaded.len > 0) self.allocator.free(loaded);
+        }
+        if (shadow == null) {
+            try dest.ensureUnusedCapacity(self.allocator, loaded.len);
+        } else {
+            var keep: usize = 0;
+            for (loaded) |*item| {
+                if (!shadow.?.hasSecret(item.service)) keep += 1;
+            }
+            try dest.ensureUnusedCapacity(self.allocator, keep);
+        }
+        for (loaded) |*item| {
+            if (shadow) |local_doc| {
+                if (local_doc.hasSecret(item.service)) {
+                    item.deinit(self.allocator);
+                    moved += 1;
+                    continue;
+                }
+            }
+            dest.appendAssumeCapacity(item.*);
+            moved += 1;
+        }
+    }
+
     fn reloadLocalCommands(self: *Manager) Error!void {
         self.freeLocalCommands();
         var doc_opt = self.readLocalDoc() catch |err| switch (err) {
@@ -125,22 +162,20 @@ pub const Manager = struct {
             else => return,
         };
         defer if (doc_opt) |*doc| doc.deinit(self.allocator);
-        if (doc_opt) |*doc| {
-            const loaded = doc.listCommandSecrets(self.allocator) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return,
-            };
-            var moved: usize = 0;
-            defer {
-                for (loaded[moved..]) |*item| item.deinit(self.allocator);
-                if (loaded.len > 0) self.allocator.free(loaded);
-            }
-            try self.local_commands.ensureTotalCapacity(self.allocator, loaded.len);
-            for (loaded) |*item| {
-                self.local_commands.appendAssumeCapacity(item.*);
-                moved += 1;
-            }
+        var combined: std.ArrayList(yaml_codec.CommandSecret) = .empty;
+        errdefer {
+            for (combined.items) |*item| item.deinit(self.allocator);
+            combined.deinit(self.allocator);
         }
+        var template_doc_opt = try self.loadTemplateDoc(if (doc_opt) |*doc| doc else null);
+        defer if (template_doc_opt) |*template_doc| template_doc.deinit(self.allocator);
+        if (template_doc_opt) |*template_doc| {
+            try self.appendCommandsFromDoc(&combined, template_doc, if (doc_opt) |*doc| doc else null);
+        }
+        if (doc_opt) |*doc| {
+            try self.appendCommandsFromDoc(&combined, doc, null);
+        }
+        self.local_commands = combined;
     }
 
     fn localCommandIndex(self: *const Manager, service: []const u8) ?usize {
@@ -629,23 +664,44 @@ pub const Manager = struct {
         return doc;
     }
 
-    fn templateDeclares(self: *Manager, doc: *const yaml_codec.Document, service: []const u8) bool {
-        const tpl_name = doc.templateFilename() orelse return false;
-        const tdir = self.templates_dir orelse return false;
+    fn loadTemplateDoc(self: *Manager, local_doc: ?*const yaml_codec.Document) Error!?yaml_codec.Document {
+        const legacy = if (local_doc) |doc| doc.templateFilename() else null;
+        const tpl_name = (folders.sidecar.resolveTemplateFilename(
+            self.allocator,
+            self.io,
+            self.local_path,
+            legacy,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        }) orelse return null;
+        defer self.allocator.free(tpl_name);
+        const tdir = self.templates_dir orelse return null;
         const trimmed = std.mem.trimEnd(u8, tdir, "/");
         const path = if (trimmed.len == 0)
-            std.fmt.allocPrint(self.allocator, "/{s}", .{tpl_name}) catch return false
+            std.fmt.allocPrint(self.allocator, "/{s}", .{tpl_name}) catch return error.OutOfMemory
         else
-            std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ trimmed, tpl_name }) catch return false;
+            std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ trimmed, tpl_name }) catch return error.OutOfMemory;
         defer self.allocator.free(path);
         const bytes = std.Io.Dir.cwd().readFileAlloc(
             self.io,
             path,
             self.allocator,
             .limited(max_file_bytes),
-        ) catch return false;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         defer self.allocator.free(bytes);
-        var tpl_doc = yaml_codec.Document.parse(self.allocator, bytes) catch return false;
+        const doc = yaml_codec.Document.parse(self.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return doc;
+    }
+
+    fn templateDeclares(self: *Manager, doc: *const yaml_codec.Document, service: []const u8) bool {
+        var tpl_doc = (self.loadTemplateDoc(doc) catch return false) orelse return false;
         defer tpl_doc.deinit(self.allocator);
         return tpl_doc.hasSecret(service);
     }
@@ -1784,4 +1840,71 @@ test "CRT-MGT-001 OOM: manager operations clean up on allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{local_path});
+}
+
+test "REVIEW-BUG secrets templateDeclares ignores sidecar .perithek.yaml template links" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nsecrets:\n  github:\n    command: /usr/bin/true\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nsecrets:\n  github:\n    ref: vault://github\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"team.yaml\"\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    var backend = RecordingBackend.init(allocator);
+    var mgr = try Manager.init(allocator, std.testing.io, "demo", .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+    });
+    defer mgr.deinit();
+    var secret = security.secret_buf.DefaultSecretBuffer.init();
+    try secret.set("replacement-value");
+    const outcome = try mgr.setStaticSecret(backend.asBackend(), "github", &secret, true);
+    try std.testing.expect(outcome.template_still_declares);
+}
+
+test "REVIEW-BUG secrets entryClass ignores template-declared command secrets" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nsecrets:\n  anthropic:\n    command: /usr/bin/true token\n    refresh: 30m\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"team.yaml\"\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    var backend = RecordingBackend.init(allocator);
+    backend.secrets_json = "{\"secrets\":[{\"scope\":\"demo\",\"type\":\"service\",\"name\":\"anthropic\",\"secret\":\"(stored)\"}],\"custom_secrets\":[],\"shadowed_services\":[],\"env_only_count\":0}";
+    var mgr = try Manager.init(allocator, std.testing.io, "demo", .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+    });
+    defer mgr.deinit();
+    try mgr.refreshFromBackend(backend.asBackend());
+    const entry = mgr.entryAt(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(EntryClass.command_service, mgr.entryClass(entry));
+    try std.testing.expectEqualStrings("/usr/bin/true token", mgr.entryCommand(entry) orelse return error.TestUnexpectedResult);
 }
