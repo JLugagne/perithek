@@ -42,8 +42,30 @@ fn utf8TruncateLen(text: []const u8, limit: usize) usize {
     return i;
 }
 
+fn truncateRawForSanitize(raw: []const u8, limit: usize) []const u8 {
+    if (raw.len <= limit) return raw;
+    if (limit == 0) return raw[0..0];
+    // Do not cut through a valid UTF-8 sequence at the byte cap: sanitizeUiText
+    // would turn the orphaned leading bytes into U+FFFD replacement glyphs.
+    var start = limit;
+    const min_start = limit -| 3;
+    while (start > min_start) {
+        start -= 1;
+        const b = raw[start];
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch continue;
+        if (seq_len <= 1) return raw[0..limit];
+        if (start + seq_len <= limit) return raw[0..limit];
+        if (start + seq_len <= raw.len) {
+            _ = std.unicode.utf8Decode(raw[start .. start + seq_len]) catch return raw[0..limit];
+            return raw[0..start];
+        }
+        return raw[0..limit];
+    }
+    return raw[0..limit];
+}
+
 fn sanitizeIntoBuf(dest: *[max_message_bytes]u8, raw: []const u8) usize {
-    const capped = raw[0..@min(raw.len, 512)];
+    const capped = truncateRawForSanitize(raw, 512);
     var scratch: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const cleaned = security.display.sanitizeUiText(fba.allocator(), capped) catch {
@@ -244,4 +266,16 @@ test "tui.loader: Progress publishes sanitized messages across threads" {
     progress.clear();
     progress.syncToDisplay(&display, frame_interval_ms * 5);
     try std.testing.expect(!display.isActive());
+}
+
+test "REVIEW-BUG tui loader truncates raw bytes before sanitization and emits replacement char" {
+    var display = Display{};
+    var raw: [513]u8 = undefined;
+    for (0..62) |i| @memcpy(raw[i * 5 ..][0..5], "\x1b[31m");
+    @memset(raw[310..511], 'a');
+    raw[511] = 0xC3;
+    raw[512] = 0xA9;
+    display.set(&raw, 0);
+    const msg = display.message().?;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "\u{FFFD}") == null);
 }

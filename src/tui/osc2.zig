@@ -46,6 +46,7 @@ pub const Osc2Controller = struct {
     dialog_open: bool = false,
     title_dirty: bool = true,
     bell_pending: bool = false,
+    clear_pending: bool = false,
     last_title: []u8 = &.{},
     seen_approval_ids: std.StringHashMapUnmanaged(u8) = .empty,
 
@@ -200,7 +201,18 @@ pub const Osc2Controller = struct {
     /// @implements(TUI-OSC-001.I3#18f9f1d2)
     /// @implements(TUI-OSC-001.E1#c3db2c34)
     pub fn flush(self: *Osc2Controller) Error!void {
-        if (!self.title_dirty and !self.bell_pending) return;
+        if (!self.clear_pending and !self.title_dirty and !self.bell_pending) return;
+        if (self.clear_pending) {
+            self.writer.write("\x1b]2;\x07") catch |err| {
+                return switch (err) {
+                    error.WouldBlock => error.WouldBlock,
+                    error.WriteFailed => error.WriteFailed,
+                };
+            };
+            self.clear_pending = false;
+            if (self.last_title.len > 0) self.allocator.free(self.last_title);
+            self.last_title = &.{};
+        }
         if (self.title_dirty) {
             const title = try self.formatTitle(self.allocator);
             defer self.allocator.free(title);
@@ -239,11 +251,15 @@ pub const Osc2Controller = struct {
     /// Emit a clean empty OSC 2 title (`\x1b]2;\x07`) on exit.
     /// @implements(TUI-OSC-001.I7#1de2873b)
     pub fn clearTitle(self: *Osc2Controller) void {
-        self.writer.write("\x1b]2;\x07") catch {};
-        if (self.last_title.len > 0) self.allocator.free(self.last_title);
-        self.last_title = &.{};
         self.title_dirty = false;
         self.bell_pending = false;
+        if (self.writer.write("\x1b]2;\x07")) |_| {
+            self.clear_pending = false;
+            if (self.last_title.len > 0) self.allocator.free(self.last_title);
+            self.last_title = &.{};
+        } else |_| {
+            self.clear_pending = true;
+        }
     }
 
     /// Alias for `clearTitle` used during terminal teardown.
@@ -934,4 +950,19 @@ test "TUI-OSC-001 controller OOM safety via checkAllAllocationFailures" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG tui osc2 clearTitle drops WouldBlock cleanup and leaves no retry pending" {
+    const allocator = std.testing.allocator;
+    var fw = FakeWriter{ .fail_at = 1, .fail_code = error.WouldBlock };
+    defer fw.deinit(allocator);
+    var ctl = try Osc2Controller.init(allocator, .{
+        .sandbox = "box",
+        .writer = fw.port(),
+    });
+    defer ctl.deinit();
+    ctl.clearTitle();
+    try std.testing.expectEqual(@as(usize, 0), fw.bytes.items.len);
+    try ctl.flush();
+    try std.testing.expectEqualStrings("\x1b]2;\x07", fw.bytes.items);
 }

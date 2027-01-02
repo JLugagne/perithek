@@ -47,6 +47,10 @@ pub const Card = struct {
     body_len: usize = 0,
     id_buf: [max_field_len]u8 = @splat(0),
     id_len: usize = 0,
+    host_identity_len: usize = 0,
+    host_identity_hash: u64 = 0,
+    id_identity_len: usize = 0,
+    id_identity_hash: u64 = 0,
     hitbox: ?Rect = null,
 
     pub fn host(self: *const Card) []const u8 {
@@ -59,6 +63,16 @@ pub const Card = struct {
 
     pub fn id(self: *const Card) []const u8 {
         return self.id_buf[0..self.id_len];
+    }
+
+    fn matchesHost(self: *const Card, candidate: []const u8) bool {
+        return self.host_identity_len == candidate.len and
+            self.host_identity_hash == std.hash.Wyhash.hash(0, candidate);
+    }
+
+    fn matchesId(self: *const Card, candidate: []const u8) bool {
+        return self.id_identity_len == candidate.len and
+            self.id_identity_hash == std.hash.Wyhash.hash(0, candidate);
     }
 };
 
@@ -203,21 +217,28 @@ pub const ToastStack = struct {
     /// @implements(TUI-NTF-001.I2#d0bd8dfa)
     /// @implements(TUI-NTF-001.I3#350d358e)
     pub fn pushBlocked(self: *ToastStack, host: []const u8, now_ms: u64) void {
+        self.expire(now_ms);
         const expiry = now_ms +| default_ttl_ms;
         for (self.cards[0..self.count]) |*card| {
             if (card.kind != .blocked) continue;
-            if (!std.mem.eql(u8, card.host(), host)) continue;
+            if (!card.matchesHost(host)) continue;
             card.count +|= 1;
             card.expires_at_ms = expiry;
             return;
         }
-        var card = Card{ .kind = .blocked, .expires_at_ms = expiry };
+        var card = Card{
+            .kind = .blocked,
+            .expires_at_ms = expiry,
+            .host_identity_len = host.len,
+            .host_identity_hash = std.hash.Wyhash.hash(0, host),
+        };
         card.host_len = copyFixed(&card.host_buf, host);
         self.insertFront(card);
     }
 
     /// Push a diagnostic card with 6-second TTL.
     pub fn pushDiagnostic(self: *ToastStack, message: []const u8, now_ms: u64) void {
+        self.expire(now_ms);
         var card = Card{ .kind = .diagnostic, .expires_at_ms = now_ms +| default_ttl_ms };
         card.body_len = copyFixed(&card.body_buf, message);
         self.insertFront(card);
@@ -227,12 +248,17 @@ pub const ToastStack = struct {
     pub fn pushApproval(self: *ToastStack, id: []const u8, title: []const u8) void {
         for (self.cards[0..self.count]) |*card| {
             if (card.kind != .approval) continue;
-            if (!std.mem.eql(u8, card.id(), id)) continue;
+            if (!card.matchesId(id)) continue;
             card.body_len = copyFixed(&card.body_buf, title);
             card.expires_at_ms = null;
             return;
         }
-        var card = Card{ .kind = .approval, .expires_at_ms = null };
+        var card = Card{
+            .kind = .approval,
+            .expires_at_ms = null,
+            .id_identity_len = id.len,
+            .id_identity_hash = std.hash.Wyhash.hash(0, id),
+        };
         card.id_len = copyFixed(&card.id_buf, id);
         card.body_len = copyFixed(&card.body_buf, title);
         self.insertFront(card);
@@ -242,7 +268,7 @@ pub const ToastStack = struct {
     pub fn resolveApproval(self: *ToastStack, id: []const u8) void {
         var i: usize = 0;
         while (i < self.count) {
-            if (self.cards[i].kind == .approval and std.mem.eql(u8, self.cards[i].id(), id)) {
+            if (self.cards[i].kind == .approval and self.cards[i].matchesId(id)) {
                 self.removeAt(i);
                 continue;
             }
@@ -786,4 +812,32 @@ test "TUI-NTF-001 toast draw is OOM safe with persistent arena" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG tui toast fixed truncation breaks dedup and approval resolution identity" {
+    const allocator = std.testing.allocator;
+    var stack = ToastStack.init(allocator);
+    defer stack.deinit();
+
+    var host: [200]u8 = @splat('a');
+    stack.pushBlocked(&host, 1000);
+    stack.pushBlocked(&host, 2000);
+    try std.testing.expectEqual(@as(usize, 1), stack.visibleCount());
+    try std.testing.expectEqual(@as(u32, 2), stack.cardAt(0).?.count);
+
+    var id: [200]u8 = @splat('b');
+    stack.pushApproval(&id, "title");
+    try std.testing.expectEqual(@as(usize, 2), stack.visibleCount());
+    stack.resolveApproval(&id);
+    try std.testing.expectEqual(@as(usize, 1), stack.visibleCount());
+}
+
+test "REVIEW-BUG tui toast resurrects expired blocked card with stale count" {
+    const allocator = std.testing.allocator;
+    var stack = ToastStack.init(allocator);
+    defer stack.deinit();
+    stack.pushBlocked("api.example.com", 1000);
+    stack.pushBlocked("api.example.com", 8000);
+    try std.testing.expectEqual(@as(u32, 1), stack.cardAt(0).?.count);
+    try std.testing.expectEqual(@as(?u64, 14000), stack.cardAt(0).?.expires_at_ms);
 }

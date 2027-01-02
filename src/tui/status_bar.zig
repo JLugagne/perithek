@@ -494,98 +494,101 @@ fn renderStandard(
     } else null;
     const width = cells.len;
 
+    const sbx_w = displayWidth(sbx);
+    const agent_w = displayWidth(agent);
+    const tpl_w: usize = if (tpl) |t| displayWidth(t) else 0;
+    const sep_w = displayWidth(separator);
+
+    // Responsive drop order (layout-and-tokens §3): hints, VM metrics, template,
+    // agent name, then sandbox ellipsis truncation. Badge, offline indicator,
+    // and approval/unread counters are always preserved.
+    var include_stats = stats_seg != null and !state.offline;
+    var include_hints = true;
+    var include_tpl = tpl != null;
+    var include_agent = true;
+    // Wide layouts (W >= 120) always retain the shortcut hints; narrower
+    // standard layouts drop hints first to preserve template/agent/sandbox.
+    const lock_hints = width >= 120;
+
     var right_buf: [5]Seg = undefined;
-    var rc: usize = 0;
+    var right_segs: []const Seg = &[_]Seg{};
     var apr_idx: usize = 0;
     var unread_idx: usize = 0;
-    // Reserve enough room for the focus badge and sandbox/agent labels before
-    // deciding whether lower-priority hints/metrics fit (layout-and-tokens §3).
-    const min_left: usize = 22;
+    var right_start: usize = 0;
+    var budget: usize = 0;
+    var full_left = false;
+    var placeable = false;
 
-    if (stats_seg) |stat| {
-        // Drop hints before VM metrics; keep metrics only when sandbox/counters still fit.
-        var probe: [4]Seg = undefined;
-        var pc: usize = 0;
-        if (state.offline) {
-            probe[pc] = offline_seg;
-            pc += 1;
-        }
-        probe[pc] = stat;
-        pc += 1;
-        probe[pc] = apr_seg;
-        pc += 1;
-        probe[pc] = unread_seg;
-        pc += 1;
-        const include_stats = !state.offline and width >= min_standard_width and
-            segsWidth(probe[0..pc]) + min_left <= width;
-
+    while (true) {
+        var rc: usize = 0;
         if (state.offline) {
             right_buf[rc] = offline_seg;
             rc += 1;
         }
         if (include_stats) {
-            right_buf[rc] = stat;
-            rc += 1;
-        }
-        apr_idx = rc;
-        right_buf[rc] = apr_seg;
-        rc += 1;
-        unread_idx = rc;
-        right_buf[rc] = unread_seg;
-        rc += 1;
-
-        const with_hints = rc + 1;
-        right_buf[rc] = hints_seg;
-        if ((include_stats or state.offline) and width >= min_standard_width and
-            segsWidth(right_buf[0..with_hints]) + min_left <= width)
-        {
-            rc = with_hints;
-        }
-    } else {
-        if (state.offline) {
-            right_buf[rc] = offline_seg;
-            rc += 1;
-        }
-        apr_idx = rc;
-        right_buf[rc] = apr_seg;
-        rc += 1;
-        unread_idx = rc;
-        right_buf[rc] = unread_seg;
-        rc += 1;
-        right_buf[rc] = hints_seg;
-        const include_hints = width >= min_standard_width and
-            segsWidth(right_buf[0 .. rc + 1]) + min_left <= width;
-        if (include_hints) rc += 1;
-    }
-    const right_segs = right_buf[0..rc];
-    const right_width = segsWidth(right_segs);
-
-    if (width > 10 and right_width < width and width - right_width > 10) {
-        const right_start = width - right_width;
-        const avail = right_start - 10;
-        const budget = if (avail > 1) avail - 1 else avail;
-
-        const agent_w = displayWidth(agent);
-        const tpl_w: usize = if (tpl) |t| displayWidth(t) else 0;
-        const sep_w = displayWidth(separator);
-        const tail_full = sep_w + agent_w + (if (tpl != null) sep_w + tpl_w else 0);
-        const tail_no_tpl = sep_w + agent_w;
-
-        var col: usize = 10;
-        if (budget >= tail_full + 1) {
-            const sandbox_budget = budget - tail_full;
-            try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, sandbox_budget);
-            _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
-            _ = try drawText(cells, arena, &col, agent, theme.text_primary, base_bg, false, agent_w);
-            if (tpl) |t| {
-                _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
-                _ = try drawText(cells, arena, &col, t, theme.text_secondary, base_bg, false, tpl_w);
+            if (stats_seg) |stat| {
+                right_buf[rc] = stat;
+                rc += 1;
             }
-        } else if (budget >= tail_no_tpl + 1) {
-            const sandbox_budget = budget - tail_no_tpl;
-            try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, sandbox_budget);
-            _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
-            _ = try drawText(cells, arena, &col, agent, theme.text_primary, base_bg, false, agent_w);
+        }
+        apr_idx = rc;
+        right_buf[rc] = apr_seg;
+        rc += 1;
+        unread_idx = rc;
+        right_buf[rc] = unread_seg;
+        rc += 1;
+        if (include_hints) {
+            right_buf[rc] = hints_seg;
+            rc += 1;
+        }
+        right_segs = right_buf[0..rc];
+        const right_width = segsWidth(right_segs);
+        placeable = width > 10 and right_width < width and width - right_width > 10;
+        if (placeable) {
+            right_start = width - right_width;
+            const avail = right_start - 10;
+            budget = if (avail > 1) avail - 1 else avail;
+            const left_agent_w: usize = if (include_agent) sep_w + agent_w else 0;
+            const left_tpl_w: usize = if (include_tpl) sep_w + tpl_w else 0;
+            const left_full_w = sbx_w + left_agent_w + left_tpl_w;
+            if (budget >= left_full_w) {
+                full_left = true;
+                break;
+            }
+        }
+        if (include_hints and !lock_hints) {
+            include_hints = false;
+            continue;
+        }
+        if (include_stats) {
+            include_stats = false;
+            continue;
+        }
+        if (include_tpl) {
+            include_tpl = false;
+            continue;
+        }
+        if (include_agent) {
+            include_agent = false;
+            continue;
+        }
+        break;
+    }
+
+    if (placeable) {
+        var col: usize = 10;
+        if (full_left) {
+            _ = try drawText(cells, arena, &col, sbx, theme.text_primary, base_bg, true, sbx_w);
+            if (include_agent) {
+                _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
+                _ = try drawText(cells, arena, &col, agent, theme.text_primary, base_bg, false, agent_w);
+                if (include_tpl) {
+                    if (tpl) |t| {
+                        _ = try drawText(cells, arena, &col, separator, theme.text_secondary, base_bg, false, sep_w);
+                        _ = try drawText(cells, arena, &col, t, theme.text_secondary, base_bg, false, tpl_w);
+                    }
+                }
+            }
         } else if (budget > 0) {
             try drawTextTruncated(cells, arena, &col, sbx, theme.text_primary, base_bg, true, budget);
         }
@@ -1684,4 +1687,22 @@ test "TUI-BAR-001.I2 SPLIT badge renders active theme tokens into vaxis across d
         try expect(badge_cell.style.bold);
         try expect(screen.readCell(99, row).?.style.bg.eql(theme.surface_bar.toVaxis()));
     }
+}
+
+test "REVIEW-BUG tui status bar drops template before hints and metrics" {
+    const allocator = std.testing.allocator;
+    const state = StatusBarState{
+        .focus = .agent,
+        .sandbox_name = "claude-demo",
+        .agent_name = "claude",
+        .template_name = "zig.yaml",
+        .open_approvals = 2,
+        .unread_count = 5,
+    };
+    var row = try renderRow(allocator, &state, 80);
+    defer row.deinit(allocator);
+    var buf: [512]u8 = undefined;
+    const text = row.rowText(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "tpl:zig.yaml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Alt+M menu") == null);
 }

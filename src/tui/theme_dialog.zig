@@ -27,13 +27,14 @@ pub const save_error_text = "Could not save theme config; previous file kept";
 
 /// Normalize a libvaxis key event into a Theme dialog key.
 pub fn mapKey(vkey: vaxis.Key) ?Key {
+    if (vkey.mods.shift or vkey.mods.ctrl or vkey.mods.alt or
+        vkey.mods.super or vkey.mods.hyper or vkey.mods.meta) return null;
     if (vkey.codepoint == vaxis.Key.up) return .up;
     if (vkey.codepoint == vaxis.Key.down) return .down;
     if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
     if (vkey.codepoint == vaxis.Key.page_down) return .page_down;
     if (vkey.codepoint == vaxis.Key.escape) return .escape;
     if (vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) return .enter;
-    if (vkey.mods.ctrl or vkey.mods.alt or vkey.mods.super or vkey.mods.hyper or vkey.mods.meta) return null;
     if (vkey.codepoint >= 0x20 and vkey.codepoint < 0x7f) {
         return .{ .char = @intCast(vkey.codepoint) };
     }
@@ -421,7 +422,7 @@ test "TUI-THM-001.I5 navigation live-previews every key and Enter persists atomi
     defer allocator.free(path);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "perithek/config.json",
-        .data = "{\"host_shortcut\":\"Alt+H\",\"guest_shortcut\":\"Alt+V\",\"bell_alert\":true,\"vm_shell\":\"/bin/zsh\",\"templates_dir\":\"/opt/tpl\",\"agents\":[\"claude\",\"vibe\"],\"theme\":\"dark\"}",
+        .data = "{\"host_shortcut\":\"Alt+H\",\"guest_shortcut\":\"Alt+V\",\"split_shortcut\":\"Alt+S\",\"bell_alert\":true,\"vm_shell\":\"/bin/zsh\",\"templates_dir\":\"/opt/tpl\",\"agents\":[\"claude\",\"vibe\"],\"theme\":\"dark\"}",
     });
 
     tokens.setActiveThemeId(.dark, .dark);
@@ -637,4 +638,10 @@ test "ThemeDialog draw is OOM safe" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG tui theme dialog accepts modified escape, enter and arrow keys" {
+    try std.testing.expect(mapKey(.{ .codepoint = vaxis.Key.enter, .mods = .{ .ctrl = true } }) == null);
+    try std.testing.expect(mapKey(.{ .codepoint = vaxis.Key.escape, .mods = .{ .alt = true } }) == null);
+    try std.testing.expect(mapKey(.{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } }) == null);
 }

@@ -567,15 +567,16 @@ pub fn encodeKey(key: vaxis.Key, buf: []u8) EncodeError![]const u8 {
     }
 
     if (cp == vaxis.Key.multicodepoint or cp > 0x10ffff) return "";
+    const effective_cp: u21 = if (mods.shift) key.shifted_codepoint orelse cp else cp;
     if (mods.alt) try w.byte(0x1b);
-    if (cp < 128) {
-        var c: u8 = @intCast(cp);
+    if (effective_cp < 128) {
+        var c: u8 = @intCast(effective_cp);
         if (mods.shift and std.ascii.isLower(c)) c = std.ascii.toUpper(c);
         try w.byte(c);
         return w.buf[0..w.pos];
     }
     var utf8_buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(@intCast(cp), &utf8_buf) catch return "";
+    const n = std.unicode.utf8Encode(@intCast(effective_cp), &utf8_buf) catch return "";
     try w.all(utf8_buf[0..n]);
     return w.buf[0..w.pos];
 }
@@ -880,7 +881,7 @@ pub const Router = struct {
                 if (dlg.layer == .sub_form or dlg.layer == .confirm or dlg.layer == .nested) dlg.layer = .root;
             },
             .sub_form => {
-                if (dlg.layer == .root or dlg.layer == .nested) dlg.layer = .sub_form;
+                if (dlg.layer == .root or dlg.layer == .confirm or dlg.layer == .nested) dlg.layer = .sub_form;
             },
             .confirm => {
                 if (dlg.layer == .root or dlg.layer == .sub_form or dlg.layer == .nested) dlg.layer = .confirm;
@@ -1072,6 +1073,7 @@ pub const Router = struct {
     /// Verbatim raw key/control-sequence passthrough (already encoded bytes).
     /// @implements(TUI-NAV-002.I1#032452be)
     pub fn handleRawKeyBytes(self: *Router, bytes: []const u8) Error!Outcome {
+        self.selection.cancel();
         switch (self.focus.mode) {
             .agent, .vm, .split => {
                 if (bytes.len == 0) return .ignored;
@@ -1116,11 +1118,15 @@ pub const Router = struct {
         // Mouse-drag text selection takes precedence only once the pointer
         // moves with the left button held; plain clicks keep their normal
         // hitbox/PTY behavior.
-        if (event.action == .motion and self.selection.isDown()) {
+        if (event.action == .motion and self.selection.isDown() and
+            (event.button == .left or event.button == .none))
+        {
             _ = self.selection.update(event.col, event.row);
             return .mouse_ignored;
         }
-        if (event.action == .release and self.selection.isDown()) {
+        if (event.action == .release and self.selection.isDown() and
+            (event.button == .left or event.button == .none))
+        {
             if (self.selection.finish(event.col, event.row) != null) {
                 return .mouse_ignored;
             }
@@ -1534,22 +1540,29 @@ pub const Router = struct {
             self.paste_scan_rel = null;
             self.paste_match = 0;
 
-            // Intercept double-ESC paste markers (and proper prefixes of them) BEFORE `vaxis.Parser.parse`
-            // so its ESC ESC '[' recursion can NEVER set `self.parser.paste`. Dropping ONLY the redundant
-            // leading ESC routes the remaining "\x1b[200~..." exclusively through Branch 1's bounded paste
+            // Intercept multi-ESC paste markers (and proper prefixes of them) BEFORE `vaxis.Parser.parse`
+            // so its ESC ESC '[' recursion can NEVER set `self.parser.paste`. Dropping all redundant
+            // leading ESCs routes the remaining "\x1b[200~..." exclusively through Branch 1's bounded paste
             // state machine: overlays never close from a smuggled ESC, oversized bodies are discarded,
             // and `self.parser.paste == null` is preserved as an invariant on every step.
             if (slice.len >= 2 and slice[0] == 0x1b and slice[1] == 0x1b) {
-                if (slice.len >= double_bp_start.len and
-                    std.mem.eql(u8, slice[0..double_bp_start.len], double_bp_start))
-                {
-                    pos += 1;
-                    summary.dropped_bytes += 1;
+                const marker_tail = bp_start[1..]; // "[200~"
+                var esc_run: usize = 0;
+                while (esc_run < slice.len and slice[esc_run] == 0x1b) : (esc_run += 1) {}
+                const rest = slice[esc_run..];
+                const starts_paste = rest.len >= marker_tail.len and
+                    std.mem.eql(u8, rest[0..marker_tail.len], marker_tail);
+                if (starts_paste) {
+                    const drop_n = esc_run - 1;
+                    pos += drop_n;
+                    summary.dropped_bytes += drop_n;
                     continue;
                 }
-                if (slice.len < double_bp_start.len and
-                    std.mem.eql(u8, slice, double_bp_start[0..slice.len]))
-                {
+                const is_paste_prefix = rest.len < marker_tail.len and
+                    std.mem.eql(u8, rest, marker_tail[0..rest.len]);
+                // Preserve the existing two-ESC ambiguity wait (e.g. "\x1b\x1b"); for runs
+                // beginning a paste marker, wait until the marker tail is disambiguated.
+                if (is_paste_prefix and (rest.len > 0 or esc_run == 2)) {
                     if (in_pos.* < bytes.len) {
                         try self.topUpPending(&pos, max_pending_bytes, bytes, in_pos);
                         continue;
@@ -5253,4 +5266,56 @@ test "TUI-NAV-001.I8 router forwards CSI Z and vaxis Shift+Tab to open modals un
     try expectEqual(focus.Focus.menu, r2.currentFocus());
     try expectEqual(@as(usize, 0), fo2.key_calls);
     try expectEqual(@as(usize, 0), ft2.totalPtyWriteAttempts());
+}
+
+test "REVIEW-BUG tui router multi-ESC bracketed paste emits Alt+Esc before paste" {
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+    _ = try r.feedHostBytes("\x1b\x1b\x1b[200~tok\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 0), ft.agent_write_calls);
+    try std.testing.expectEqual(@as(usize, 1), ft.paste_calls);
+}
+
+test "REVIEW-BUG tui router right-button motion extends and releases left selection" {
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+    _ = try r.handleMouse(.{ .col = 2, .row = 1, .button = .left, .action = .press });
+    try std.testing.expect(r.selectionRange() == null);
+    _ = try r.handleMouse(.{ .col = 6, .row = 2, .button = .right, .action = .motion });
+    try std.testing.expect(r.selectionRange() == null);
+}
+
+test "REVIEW-BUG tui raw key bytes do not clear active text selection" {
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+    _ = try r.handleMouse(.{ .col = 1, .row = 1, .button = .left, .action = .press });
+    _ = try r.handleMouse(.{ .col = 4, .row = 1, .button = .left, .action = .motion });
+    _ = try r.handleMouse(.{ .col = 4, .row = 1, .button = .left, .action = .release });
+    try std.testing.expect(r.selectionRange() != null);
+    _ = try r.handleRawKeyBytes("a");
+    try std.testing.expect(r.selectionRange() == null);
+}
+
+test "REVIEW-BUG tui router encodeKey ignores shifted codepoint" {
+    var buf: [32]u8 = undefined;
+    const out = try encodeKey(.{ .codepoint = 0xE9, .mods = .{ .shift = true }, .shifted_codepoint = 0xC9 }, &buf);
+    try std.testing.expectEqualStrings("\xC3\x89", out);
+}
+
+test "REVIEW-BUG tui router dialog layer does not transition confirm to sub_form" {
+    var ft = FakeTerminal{};
+    var fo = FakeOverlay{};
+    var r = try makeRouter(&ft, &fo);
+    defer r.deinit();
+    try r.openDialogForHost(.network);
+    r.applyDesiredDialogLayer(.confirm);
+    try std.testing.expectEqual(focus.DialogLayer.confirm, r.focus.dialog.?.layer);
+    r.applyDesiredDialogLayer(.sub_form);
+    try std.testing.expectEqual(focus.DialogLayer.sub_form, r.focus.dialog.?.layer);
 }

@@ -106,6 +106,7 @@ pub const TextSelection = struct {
 /// @implements(TUI-SEL-001.I3#df8c7581)
 pub fn applyHighlight(win: vaxis.Window, range: Range) void {
     if (win.width == 0 or win.height == 0) return;
+    if (range.start.row >= win.height) return;
     const start_row = @min(range.start.row, win.height - 1);
     const end_row = @min(range.end.row, win.height - 1);
     var row = start_row;
@@ -137,6 +138,7 @@ pub fn extractText(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (screen.width == 0 or screen.height == 0) return out.toOwnedSlice(allocator);
+    if (range.start.row >= screen.height) return out.toOwnedSlice(allocator);
 
     const start_row = @min(range.start.row, screen.height - 1);
     const end_row = @min(range.end.row, screen.height - 1);
@@ -149,6 +151,15 @@ pub fn extractText(
             const limit = @min(last_col, screen.width - 1);
             var col = first_col;
             while (col <= limit) {
+                if (col > 0) {
+                    if (screen.readCell(col - 1, row)) |prev| {
+                        if (prev.char.width == 2) {
+                            if (col == std.math.maxInt(u16)) break;
+                            col += 1;
+                            continue;
+                        }
+                    }
+                }
                 const cell = screen.readCell(col, row) orelse break;
                 if (cell.char.grapheme.len > 0 and cell.char.width > 0) {
                     try out.appendSlice(allocator, cell.char.grapheme);
@@ -250,4 +261,32 @@ test "extractText skips wide-character spacer cells" {
     const text = try extractText(test_allocator, &screen, Range.normalized(.{ .col = 0, .row = 0 }, .{ .col = 2, .row = 0 }));
     defer test_allocator.free(text);
     try std.testing.expectEqualStrings("中x", text);
+}
+
+test "REVIEW-BUG tui selection range below screen selects entire last visible row" {
+    var screen = try vaxis.Screen.init(test_allocator, .{ .rows = 4, .cols = 12, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(test_allocator);
+    const win = testWindow(&screen);
+    win.writeCell(0, 3, .{ .char = .{ .grapheme = "T", .width = 1 } });
+    win.writeCell(1, 3, .{ .char = .{ .grapheme = "A", .width = 1 } });
+    win.writeCell(2, 3, .{ .char = .{ .grapheme = "I", .width = 1 } });
+    win.writeCell(3, 3, .{ .char = .{ .grapheme = "L", .width = 1 } });
+    const range = Range.normalized(.{ .col = 0, .row = 5 }, .{ .col = 5, .row = 6 });
+    const text = try extractText(test_allocator, &screen, range);
+    defer test_allocator.free(text);
+    applyHighlight(win, range);
+    const text_empty = std.mem.eql(u8, text, "");
+    const highlighted = win.readCell(0, 3).?.style.reverse;
+    try std.testing.expect(text_empty and !highlighted);
+}
+
+test "REVIEW-BUG tui selection extractText returns stale cell under wide glyph spacer" {
+    var screen = try vaxis.Screen.init(test_allocator, .{ .rows = 2, .cols = 6, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(test_allocator);
+    const win = testWindow(&screen);
+    win.writeCell(0, 0, .{ .char = .{ .grapheme = "中", .width = 2 } });
+    win.writeCell(1, 0, .{ .char = .{ .grapheme = "X", .width = 1 } });
+    const text = try extractText(test_allocator, &screen, Range.normalized(.{ .col = 1, .row = 0 }, .{ .col = 1, .row = 0 }));
+    defer test_allocator.free(text);
+    try std.testing.expectEqualStrings("", text);
 }

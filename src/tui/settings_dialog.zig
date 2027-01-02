@@ -139,13 +139,44 @@ fn noPlainMods(key: vaxis.Key) bool {
         !key.mods.super and !key.mods.hyper and !key.mods.meta;
 }
 
+/// Extract a single printable ASCII character produced by a key event.
+fn shiftedPrintableAscii(text: []const u8) ?u21 {
+    if (text.len != 1) return null;
+    const b = text[0];
+    return if (b >= 0x20 and b < 0x7f) b else null;
+}
+
+/// Resolve the character a shifted key event actually produced (Kitty reports
+/// unshifted codepoints with shifted_codepoint/text; legacy keys send the
+/// shifted codepoint directly).
+fn shiftedKeyCodepoint(key: vaxis.Key) ?u21 {
+    if (key.text) |text| {
+        if (shiftedPrintableAscii(text)) |cp| return cp;
+    }
+    if (key.shifted_codepoint) |cp| {
+        if (cp >= 0x20 and cp < 0x7f) return cp;
+    }
+    return null;
+}
+
 /// Convert a configured chord into a canonical vaxis key matching shape.
 pub fn chordFromVaxisKey(key: vaxis.Key) ?config.shortcut.Chord {
     if (key.mods.super or key.mods.hyper or key.mods.meta) return null;
-    const mod_count: u8 = @as(u8, @intFromBool(key.mods.alt)) + @as(u8, @intFromBool(key.mods.ctrl)) + @as(u8, @intFromBool(key.mods.shift));
+    const alt = key.mods.alt;
+    const ctrl = key.mods.ctrl;
+    var shift = key.mods.shift;
+    var cp = key.codepoint;
+    if (shift) {
+        if (shiftedKeyCodepoint(key)) |shifted_cp| {
+            cp = shifted_cp;
+            shift = false;
+        } else if (cp >= 'a' and cp <= 'z') {
+            cp -= 'a' - 'A';
+        }
+    }
+    const mod_count: u8 = @as(u8, @intFromBool(alt)) + @as(u8, @intFromBool(ctrl)) + @as(u8, @intFromBool(shift));
     if (mod_count != 1) return null;
-    const modifier_text: []const u8 = if (key.mods.alt) "Alt" else if (key.mods.ctrl) "Ctrl" else "Shift";
-    const cp = key.codepoint;
+    const modifier_text: []const u8 = if (alt) "Alt" else if (ctrl) "Ctrl" else "Shift";
     var key_buf: [12]u8 = undefined;
     const key_text: []const u8 = switch (cp) {
         vaxis.Key.up => "Up",
@@ -190,9 +221,17 @@ pub fn mapKey(vkey: vaxis.Key) ?Key {
     if (isPlainEscape(vkey)) return .escape;
     if ((vkey.codepoint == vaxis.Key.enter or vkey.codepoint == vaxis.Key.kp_enter) and noPlainMods(vkey)) return .enter;
     if (vkey.codepoint == vaxis.Key.space and noPlainMods(vkey)) return .space;
-    if (!noPlainMods(vkey)) return null;
-    if (vkey.codepoint >= 0x20 and vkey.codepoint < 0x7f) {
-        return .{ .char = @intCast(vkey.codepoint) };
+    if (vkey.mods.ctrl or vkey.mods.alt or vkey.mods.super or vkey.mods.hyper or vkey.mods.meta) return null;
+    var cp = vkey.codepoint;
+    if (vkey.mods.shift) {
+        if (shiftedKeyCodepoint(vkey)) |shifted_cp| {
+            cp = shifted_cp;
+        } else if (cp >= 'a' and cp <= 'z') {
+            cp -= 'a' - 'A';
+        }
+    }
+    if (cp >= 0x20 and cp < 0x7f) {
+        return .{ .char = @intCast(cp) };
     }
     return null;
 }
@@ -1096,4 +1135,25 @@ test "TUI-NAV-001.I8 SettingsDialog Tab/Shift+Tab moves focus without advancing 
     try expectError(error.ExplicitHostUserActionRequired, dialog.handleKey(.shift_tab, .daemon_event));
     try expectError(error.ExplicitHostUserActionRequired, dialog.handleVaxisKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .daemon_event));
     try expectEqual(@as(usize, 1), dialog.selectedIndex());
+}
+
+test "REVIEW-BUG tui settings dialog ignores shifted Kitty key text and shifted save" {
+    const alt_shift_1 = vaxis.Key{
+        .codepoint = '1',
+        .mods = .{ .alt = true, .shift = true },
+        .shifted_codepoint = '!',
+        .text = "!",
+    };
+    const chord = chordFromVaxisKey(alt_shift_1) orelse return error.TestUnexpectedResult;
+    var buf: [config.shortcut.Chord.max_canonical_len]u8 = undefined;
+    try std.testing.expectEqualStrings("Alt+!", chord.canonical(&buf));
+
+    const shift_s = vaxis.Key{
+        .codepoint = 's',
+        .mods = .{ .shift = true },
+        .shifted_codepoint = 'S',
+        .text = "S",
+    };
+    const mapped = mapKey(shift_s) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Key{ .char = 'S' }, mapped);
 }
