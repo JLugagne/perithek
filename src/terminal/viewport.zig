@@ -1205,9 +1205,10 @@ pub const Viewport = struct {
                 if (x >= win.width) break;
                 if (raw.wide == .spacer_tail) continue;
 
+                const width: u8 = if (raw.wide == .wide) 2 else 1;
+                if (@as(usize, x) + width > win.width) continue;
                 const text = try self.cellText(raw, grapheme);
                 const vx_style = try self.convertStyle(raw, style, rs);
-                const width: u8 = if (raw.wide == .wide) 2 else 1;
                 win.writeCell(@intCast(x), y, .{
                     .char = .{ .grapheme = text, .width = width },
                     .style = vx_style,
@@ -2460,4 +2461,16 @@ test "TRM-RND-001.I1 I3 split frame preserves focused pane cursor position and s
         try std.testing.expectEqual(layout.split.y + 2, vp.screen.?.cursor.row);
         try std.testing.expectEqual(vaxis.Cell.CursorShape.underline, vp.screen.?.cursor_shape);
     }
+}
+
+test "REVIEW-BUG terminal viewport writes width-2 glyph into last column" {
+    const allocator = std.testing.allocator;
+    var state = try vt.VtState.init(allocator, 20, 4);
+    defer state.deinit();
+    try state.feed("AAAAAAAAA\u{4E2D}");
+    var vp = try Viewport.init(allocator, 10, 5);
+    defer vp.deinit();
+    try vp.draw(state);
+    const cell = vp.screen.?.readCell(9, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cell.char.width <= 1);
 }

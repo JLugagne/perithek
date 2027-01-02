@@ -184,62 +184,53 @@ const fish_completion_script =
     \\
 ;
 
-const bash_wrappers_script =
-    \\claude() {
-    \\    if [ "$#" -eq 0 ]; then
-    \\        perithek run --agent claude
-    \\    else
-    \\        perithek run --agent claude -- "$@"
-    \\    fi
-    \\}
-    \\
-    \\opencode() {
-    \\    if [ "$#" -eq 0 ]; then
-    \\        perithek run --agent opencode
-    \\    else
-    \\        perithek run --agent opencode -- "$@"
-    \\    fi
-    \\}
-    \\
-;
+fn wrapperBlock(comptime shell: Shell, comptime agent: []const u8) []const u8 {
+    return switch (shell) {
+        .bash => std.fmt.comptimePrint(
+            \\{s}() {{
+            \\    if [ "$#" -eq 0 ]; then
+            \\        perithek run --agent {s}
+            \\    else
+            \\        perithek run --agent {s} -- "$@"
+            \\    fi
+            \\}}
+        , .{ agent, agent, agent }),
+        .zsh => std.fmt.comptimePrint(
+            \\{s}() {{
+            \\    if (( $# == 0 )); then
+            \\        perithek run --agent {s}
+            \\    else
+            \\        perithek run --agent {s} -- "$@"
+            \\    fi
+            \\}}
+        , .{ agent, agent, agent }),
+        .fish => std.fmt.comptimePrint(
+            \\function {s}
+            \\    if test (count $argv) -eq 0
+            \\        perithek run --agent {s}
+            \\    else
+            \\        perithek run --agent {s} -- $argv
+            \\    end
+            \\end
+        , .{ agent, agent, agent }),
+    };
+}
 
-const zsh_wrappers_script =
-    \\claude() {
-    \\    if (( $# == 0 )); then
-    \\        perithek run --agent claude
-    \\    else
-    \\        perithek run --agent claude -- "$@"
-    \\    fi
-    \\}
-    \\
-    \\opencode() {
-    \\    if (( $# == 0 )); then
-    \\        perithek run --agent opencode
-    \\    else
-    \\        perithek run --agent opencode -- "$@"
-    \\    fi
-    \\}
-    \\
-;
+fn staticWrappers(comptime shell: Shell) []const u8 {
+    return comptime blk: {
+        var out: []const u8 = "";
+        for (config.config.default_agents, 0..) |agent, i| {
+            out = out ++ wrapperBlock(shell, agent) ++ "\n";
+            if (i + 1 < config.config.default_agents.len) out = out ++ "\n";
+        }
+        if (config.config.default_agents.len > 0) out = out ++ "\n";
+        break :blk out;
+    };
+}
 
-const fish_wrappers_script =
-    \\function claude
-    \\    if test (count $argv) -eq 0
-    \\        perithek run --agent claude
-    \\    else
-    \\        perithek run --agent claude -- $argv
-    \\    end
-    \\end
-    \\
-    \\function opencode
-    \\    if test (count $argv) -eq 0
-    \\        perithek run --agent opencode
-    \\    else
-    \\        perithek run --agent opencode -- $argv
-    \\    end
-    \\end
-    \\
-;
+const bash_wrappers_script = staticWrappers(.bash);
+const zsh_wrappers_script = staticWrappers(.zsh);
+const fish_wrappers_script = staticWrappers(.fish);
 
 /// Parses a shell argument, accepting only the literal values bash, zsh, and fish.
 /// @implements(TRM-CLI-002.I1#911f0a8e)
@@ -536,62 +527,56 @@ const golden_fish_completion =
     \\
 ;
 
-const golden_bash_wrappers =
-    \\claude() {
-    \\    if [ "$#" -eq 0 ]; then
-    \\        perithek run --agent claude
-    \\    else
-    \\        perithek run --agent claude -- "$@"
-    \\    fi
-    \\}
-    \\
-    \\opencode() {
-    \\    if [ "$#" -eq 0 ]; then
-    \\        perithek run --agent opencode
-    \\    else
-    \\        perithek run --agent opencode -- "$@"
-    \\    fi
-    \\}
-    \\
-;
+const golden_wrapper_agents = [_][]const u8{
+    "claude", "opencode", "codex", "gemini", "copilot", "cursor-agent",
+    "vibe",   "pi",       "aider", "amp",    "cline",   "goose",
+    "crush",  "droid",    "qwen",
+};
 
-const golden_zsh_wrappers =
-    \\claude() {
-    \\    if (( $# == 0 )); then
-    \\        perithek run --agent claude
-    \\    else
-    \\        perithek run --agent claude -- "$@"
-    \\    fi
-    \\}
-    \\
-    \\opencode() {
-    \\    if (( $# == 0 )); then
-    \\        perithek run --agent opencode
-    \\    else
-    \\        perithek run --agent opencode -- "$@"
-    \\    fi
-    \\}
-    \\
-;
+fn goldenWrappers(comptime shell: Shell) []const u8 {
+    return comptime blk: {
+        var out: []const u8 = "";
+        for (golden_wrapper_agents, 0..) |agent, i| {
+            const block = switch (shell) {
+                .bash => std.fmt.comptimePrint(
+                    \\{s}() {{
+                    \\    if [ "$#" -eq 0 ]; then
+                    \\        perithek run --agent {s}
+                    \\    else
+                    \\        perithek run --agent {s} -- "$@"
+                    \\    fi
+                    \\}}
+                , .{ agent, agent, agent }),
+                .zsh => std.fmt.comptimePrint(
+                    \\{s}() {{
+                    \\    if (( $# == 0 )); then
+                    \\        perithek run --agent {s}
+                    \\    else
+                    \\        perithek run --agent {s} -- "$@"
+                    \\    fi
+                    \\}}
+                , .{ agent, agent, agent }),
+                .fish => std.fmt.comptimePrint(
+                    \\function {s}
+                    \\    if test (count $argv) -eq 0
+                    \\        perithek run --agent {s}
+                    \\    else
+                    \\        perithek run --agent {s} -- $argv
+                    \\    end
+                    \\end
+                , .{ agent, agent, agent }),
+            };
+            out = out ++ block ++ "\n";
+            if (i + 1 < golden_wrapper_agents.len) out = out ++ "\n";
+        }
+        if (golden_wrapper_agents.len > 0) out = out ++ "\n";
+        break :blk out;
+    };
+}
 
-const golden_fish_wrappers =
-    \\function claude
-    \\    if test (count $argv) -eq 0
-    \\        perithek run --agent claude
-    \\    else
-    \\        perithek run --agent claude -- $argv
-    \\    end
-    \\end
-    \\
-    \\function opencode
-    \\    if test (count $argv) -eq 0
-    \\        perithek run --agent opencode
-    \\    else
-    \\        perithek run --agent opencode -- $argv
-    \\    end
-    \\end
-    \\
-;
+const golden_bash_wrappers = goldenWrappers(.bash);
+const golden_zsh_wrappers = goldenWrappers(.zsh);
+const golden_fish_wrappers = goldenWrappers(.fish);
 fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
     if (needle.len == 0) return 0;
     var count: usize = 0;
@@ -855,17 +840,17 @@ test "TRM-CLI-002.I2 init emits one wrapper per agent plus completion with exact
     const bash_init = initScript(.bash, true);
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(bash_init, "claude()"));
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(bash_init, "opencode()"));
-    try std.testing.expectEqual(@as(usize, 2), countOccurrences(bash_init, "-- \"$@\""));
+    try std.testing.expectEqual(golden_wrapper_agents.len, countOccurrences(bash_init, "-- \"$@\""));
 
     const zsh_init = initScript(.zsh, true);
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(zsh_init, "claude()"));
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(zsh_init, "opencode()"));
-    try std.testing.expectEqual(@as(usize, 2), countOccurrences(zsh_init, "-- \"$@\""));
+    try std.testing.expectEqual(golden_wrapper_agents.len, countOccurrences(zsh_init, "-- \"$@\""));
 
     const fish_init = initScript(.fish, true);
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(fish_init, "function claude\n"));
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(fish_init, "function opencode\n"));
-    try std.testing.expectEqual(@as(usize, 2), countOccurrences(fish_init, "-- $argv\n"));
+    try std.testing.expectEqual(golden_wrapper_agents.len, countOccurrences(fish_init, "-- $argv\n"));
     try std.testing.expect(std.mem.indexOf(u8, fish_init, "\"$@\"") == null);
 
     for ([_]Shell{ .bash, .zsh, .fish }) |shell| {
@@ -1172,7 +1157,7 @@ test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
     // Non-skipping structural checks for fish even when fish is not installed.
     const fish_script = initScript(.fish, true);
     try std.testing.expectEqualStrings(golden_fish_wrappers ++ golden_fish_completion, fish_script);
-    try std.testing.expectEqual(@as(usize, 2), countOccurrences(fish_script, "function "));
+    try std.testing.expectEqual(golden_wrapper_agents.len, countOccurrences(fish_script, "function "));
     try std.testing.expect(std.mem.startsWith(u8, fish_script, "function claude\n"));
     try std.testing.expect(std.mem.indexOf(u8, fish_script, "if test (count $argv) -eq 0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fish_script, "perithek run --agent claude -- $argv\n") != null);
@@ -1185,7 +1170,7 @@ test "TRM-CLI-002.S3 fish init emits valid wrappers and completions" {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (std.mem.eql(u8, trimmed, "end")) end_lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 4), end_lines);
+    try std.testing.expectEqual(golden_wrapper_agents.len * 2, end_lines);
 
     const allocator = std.testing.allocator;
     const fish_path = findInPath(allocator, "fish") orelse return;
@@ -1405,4 +1390,10 @@ test "TRM-CLI-002.I2 shell syntax check: bash -n and fish -n accept dynamic scri
         if (run.exitCode() != 0) std.debug.print("zsh -n stderr: {s}\n", .{run.stderr});
         try std.testing.expectEqual(@as(?u8, 0), run.exitCode());
     }
+}
+
+test "REVIEW-BUG terminal static initScript wrappers omit expanded default agent presets" {
+    const script = initScript(.bash, true);
+    try std.testing.expect(std.mem.indexOf(u8, script, "codex()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "cursor-agent()") != null);
 }

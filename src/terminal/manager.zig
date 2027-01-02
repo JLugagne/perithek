@@ -132,7 +132,7 @@ pub const Manager = struct {
     vm: ?*pty.PtyHandle = null,
     split_vm: ?*pty.PtyHandle = null,
     split_visible: bool = false,
-    pending_split_event: ?SplitEvent = null,
+    pending_split_events: std.ArrayList(SplitEvent) = .empty,
     focus: Focus = .agent,
     overlay_return: Focus = .agent,
     vm_return_to: Focus = .agent,
@@ -166,6 +166,7 @@ pub const Manager = struct {
             handle.deinit();
             self.split_vm = null;
         }
+        self.pending_split_events.deinit(self.allocator);
     }
 
     /// @implements(TRM-PTY-001.E1#f52d77de)
@@ -201,10 +202,17 @@ pub const Manager = struct {
         var argv = try buildAgentArgv(self.allocator, self.options.context);
         defer argv.deinit();
         const handle = try self.spawnPty(.agent, argv.slice());
-        self.agent_generation += 1;
         self.agent = handle;
         self.agent_has_output = false;
         self.focus = .agent;
+        self.resizeAll() catch |err| {
+            _ = handle.terminate();
+            handle.deinit();
+            self.agent = null;
+            self.agent_has_output = false;
+            return err;
+        };
+        self.agent_generation += 1;
     }
 
     /// Step 1 of hot recreation: close any open VM console PTY using the
@@ -238,13 +246,13 @@ pub const Manager = struct {
             self.split_vm = null;
         }
         self.split_visible = false;
-        self.pending_split_event = null;
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
         if (self.focus == .split) self.focus = .agent;
         if (self.overlay_return == .split) self.overlay_return = .agent;
         if (self.vm_return_to == .split) self.vm_return_to = .agent;
+        self.pending_split_events.clearRetainingCapacity();
         self.resizeAll() catch {};
     }
 
@@ -269,8 +277,8 @@ pub const Manager = struct {
         if (self.agent != null) return error.AgentAlreadyRunning;
         var argv = try buildRecreationAgentArgv(self.allocator, self.options.context);
         defer argv.deinit();
+        self.closeVmForRecreation();
         const handle = try self.spawnPty(.agent, argv.slice());
-        self.agent_generation += 1;
         self.agent = handle;
         self.agent_has_output = false;
         self.vm_has_output = false;
@@ -280,10 +288,18 @@ pub const Manager = struct {
         self.vm_fallback_active = false;
         self.vm_input_received = false;
         self.split_visible = false;
-        self.pending_split_event = null;
+        self.pending_split_events.clearRetainingCapacity();
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
+        self.resizeAll() catch |err| {
+            _ = handle.terminate();
+            handle.deinit();
+            self.agent = null;
+            self.agent_has_output = false;
+            return err;
+        };
+        self.agent_generation += 1;
     }
 
     /// @implements(TRM-PTY-002.I1#63da2e1e)
@@ -338,13 +354,17 @@ pub const Manager = struct {
             try self.spawnSplitVmHandle(self.options.context.vm_shell);
         } else if (!self.split_visible) {
             self.split_visible = true;
-            try self.resizeAll();
+            self.resizeAll() catch |err| {
+                self.split_visible = false;
+                self.resizeAll() catch {};
+                return err;
+            };
         }
         if (self.focus == .menu or self.focus == .dialog) {
             self.overlay_return = .agent;
             return;
         }
-        self.focus = .split;
+        if (self.isSplitVisible()) self.focus = .split;
     }
 
     /// Toggle the docked split console between visible/focused SPLIT and hidden
@@ -374,7 +394,12 @@ pub const Manager = struct {
         } else {
             self.split_visible = true;
             self.focus = .split;
-            try self.resizeAll();
+            self.resizeAll() catch |err| {
+                self.split_visible = false;
+                self.focus = .agent;
+                self.resizeAll() catch {};
+                return err;
+            };
         }
     }
 
@@ -391,6 +416,7 @@ pub const Manager = struct {
             handle.deinit();
             self.split_vm = null;
             self.split_visible = false;
+            self.resizeAll() catch {};
             return err;
         };
     }
@@ -526,21 +552,31 @@ pub const Manager = struct {
         const rows = self.options.rows;
         const cols = self.options.cols;
         const layout = viewport.computeLayout(cols, rows);
-        if (layout.paused) return;
-        if (self.split_vm != null) {
-            const split_layout = viewport.computeSplitLayout(
+        const split_layout = if (self.split_vm != null)
+            viewport.computeSplitLayout(
                 cols,
                 rows,
                 self.options.split_position,
                 self.options.split_size_percent,
-            );
-            if (self.split_visible and split_layout.active) {
-                if (self.agent) |handle| try handle.resize(split_layout.agent.height, split_layout.agent.width);
-                if (self.split_vm) |handle| try handle.resize(split_layout.split.height, split_layout.split.width);
+            )
+        else
+            null;
+        const split_shown = self.split_visible and self.split_vm != null and split_layout != null and split_layout.?.active;
+        if (!split_shown) {
+            if (self.focus == .split) self.focus = .agent;
+            if (self.overlay_return == .split) self.overlay_return = .agent;
+            if (self.vm_return_to == .split) self.vm_return_to = .agent;
+        }
+        if (layout.paused) return;
+        if (self.split_vm != null) {
+            const sl = split_layout.?;
+            if (self.split_visible and sl.active) {
+                if (self.agent) |handle| try handle.resize(sl.agent.height, sl.agent.width);
+                if (self.split_vm) |handle| try handle.resize(sl.split.height, sl.split.width);
             } else {
                 if (self.agent) |handle| try handle.resize(layout.rows, layout.cols);
-                if (split_layout.active) {
-                    if (self.split_vm) |handle| try handle.resize(split_layout.split.height, split_layout.split.width);
+                if (sl.active) {
+                    if (self.split_vm) |handle| try handle.resize(sl.split.height, sl.split.width);
                 }
             }
         } else {
@@ -605,7 +641,9 @@ pub const Manager = struct {
     }
 
     pub fn tick(self: *Manager) ?Event {
-        if (self.pollSplitInternal()) |ev| self.pending_split_event = ev;
+        if (self.pollSplitInternal()) |ev| {
+            self.pending_split_events.append(self.allocator, ev) catch {};
+        }
         if (self.vm) |vm_handle| {
             if (!self.vm_has_output) {
                 var probe: [1]u8 = undefined;
@@ -641,9 +679,8 @@ pub const Manager = struct {
     /// @implements(TRM-PTY-002.I4#821cacf0)
     /// @implements(TRM-PTY-002.I5#a76cc70d)
     pub fn tickSplit(self: *Manager) ?SplitEvent {
-        if (self.pending_split_event) |ev| {
-            self.pending_split_event = null;
-            return ev;
+        if (self.pending_split_events.items.len > 0) {
+            return self.pending_split_events.orderedRemove(0);
         }
         return self.pollSplitInternal();
     }
@@ -760,8 +797,14 @@ pub const Manager = struct {
             self.vm = null;
         }
         self.vm_has_output = false;
+        self.vm_fallback_active = false;
+        self.vm_input_received = false;
+        self.focus = .agent;
+        self.overlay_return = .agent;
+        self.vm_return_to = .agent;
+        self.agent_has_output = false;
         self.split_visible = false;
-        self.pending_split_event = null;
+        self.pending_split_events.clearRetainingCapacity();
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -796,8 +839,11 @@ pub const Manager = struct {
         self.vm_has_output = false;
         self.vm_fallback_active = false;
         self.vm_input_received = false;
+        self.focus = .agent;
+        self.overlay_return = .agent;
+        self.vm_return_to = .agent;
         self.split_visible = false;
-        self.pending_split_event = null;
+        self.pending_split_events.clearRetainingCapacity();
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -820,8 +866,14 @@ pub const Manager = struct {
             self.vm = null;
         }
         self.vm_has_output = false;
+        self.vm_fallback_active = false;
+        self.vm_input_received = false;
+        self.focus = .agent;
+        self.overlay_return = .agent;
+        self.vm_return_to = .agent;
+        self.agent_has_output = false;
         self.split_visible = false;
-        self.pending_split_event = null;
+        self.pending_split_events.clearRetainingCapacity();
         self.split_vm_has_output = false;
         self.split_vm_fallback_active = false;
         self.split_vm_input_received = false;
@@ -896,7 +948,14 @@ pub const Manager = struct {
     }
 
     pub fn isSplitVisible(self: *const Manager) bool {
-        return self.split_visible and self.split_vm != null;
+        if (!self.split_visible or self.split_vm == null) return false;
+        const layout = viewport.computeSplitLayout(
+            self.options.cols,
+            self.options.rows,
+            self.options.split_position,
+            self.options.split_size_percent,
+        );
+        return layout.active;
     }
 
     pub fn agentHandle(self: *const Manager) ?*pty.PtyHandle {
@@ -987,7 +1046,7 @@ pub const Manager = struct {
     }
 
     fn spawnPty(self: *Manager, kind: PtyKind, argv: []const []const u8) Error!*pty.PtyHandle {
-        const dims = switch (kind) {
+        const dims: pty.Size = switch (kind) {
             .vm => vmViewportSize(self.options.rows, self.options.cols),
             .split_vm => splitViewportSize(
                 self.options.rows,
@@ -995,7 +1054,20 @@ pub const Manager = struct {
                 self.options.split_position,
                 self.options.split_size_percent,
             ),
-            .agent => hostViewportSize(self.options.rows, self.options.cols),
+            .agent => blk: {
+                if (self.split_vm != null and self.split_visible) {
+                    const split_layout = viewport.computeSplitLayout(
+                        self.options.cols,
+                        self.options.rows,
+                        self.options.split_position,
+                        self.options.split_size_percent,
+                    );
+                    if (split_layout.active) {
+                        break :blk pty.Size{ .rows = split_layout.agent.height, .cols = split_layout.agent.width };
+                    }
+                }
+                break :blk hostViewportSize(self.options.rows, self.options.cols);
+            },
         };
         const request = SpawnRequest{
             .kind = kind,
@@ -1154,6 +1226,9 @@ fn buildArgvInternal(
     }
     if (shell) |value| {
         if (value.len == 0) return error.InvalidVmShell;
+        for (value) |c| {
+            if (std.ascii.isWhitespace(c)) return error.InvalidVmShell;
+        }
         security.input.validateHostPath(value) catch return error.InvalidVmShell;
     }
 
@@ -3165,4 +3240,153 @@ test "TRM-RND-001.I4 split mouse translation and input routing target only the a
     try std.testing.expectEqualStrings("\x1b[200~paste-split\x1b[201~", split_handle.lastWritten(&buf));
     try std.testing.expect(manager.split_vm_input_received);
     try std.testing.expect(!manager.vm_input_received);
+}
+
+test "REVIEW-BUG terminal split fallback leaves hidden split focused and routes input to it" {
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        .split_position = .bottom,
+        .split_size_percent = 35,
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.toggleSplitVm();
+    try manager.resize(12, 40);
+    const fallback = viewport.computeSplitLayout(40, 12, .bottom, 35);
+    try std.testing.expect(!fallback.active);
+    try std.testing.expect(!manager.isSplitVisible());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+    const agent = manager.agentHandle().?;
+    const split = manager.splitHandle().?;
+    const before_agent = agent.writeCount();
+    const before_split = split.writeCount();
+    try manager.sendInput("x");
+    try std.testing.expectEqual(before_agent + 1, agent.writeCount());
+    try std.testing.expectEqual(before_split, split.writeCount());
+}
+
+test "REVIEW-BUG terminal replaceAgent spawns replacement at full viewport despite visible split" {
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+        .split_position = .bottom,
+        .split_size_percent = 35,
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.toggleSplitVm();
+    const layout = viewport.computeSplitLayout(120, 40, .bottom, 35);
+    try std.testing.expect(layout.active);
+    try manager.replaceAgent();
+    const replacement = manager.agentHandle().?;
+    try std.testing.expectEqual(pty.Size{ .rows = layout.agent.height, .cols = layout.agent.width }, replacement.size());
+    try std.testing.expectEqual(layout.agent.width, manager.agentVt().?.cols());
+    try std.testing.expectEqual(layout.agent.height, manager.agentVt().?.rows());
+}
+
+test "REVIEW-BUG terminal pending split event overwrites fallback_started with next exit" {
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    spawner.split_exits[0] = .{ .code = 127 };
+    spawner.split_exits[1] = .{ .code = 0 };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.toggleSplitVm();
+    try std.testing.expect(manager.tick() == null);
+    try std.testing.expect(manager.tick() == null);
+    const ev = manager.tickSplit() orelse return error.TestUnexpectedResult;
+    switch (ev) {
+        .split_vm_fallback_started => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "REVIEW-BUG terminal failed split resize leaves agent stuck at split geometry" {
+    const allocator = std.testing.allocator;
+    const FailSplitResizeSpawner = struct {
+        fn spawn(_: ?*anyopaque, alloc: std.mem.Allocator, request: SpawnRequest) Error!*pty.PtyHandle {
+            if (request.kind == .split_vm) {
+                const handle = try pty.PtyHandle.spawn(alloc, .{ .argv = &.{ "/bin/sleep", "30" } });
+                _ = handle.terminate();
+                return handle;
+            }
+            return pty.PtyHandle.initFakeWithSize(alloc, null, request.rows, request.cols);
+        }
+    };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = null, .spawnFn = FailSplitResizeSpawner.spawn },
+        .split_position = .bottom,
+        .split_size_percent = 35,
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    const before = manager.agentHandle().?.size();
+    try std.testing.expectError(error.NotRunning, manager.openSplitVm());
+    try std.testing.expect(!manager.hasSplit());
+    try std.testing.expectEqual(before, manager.agentHandle().?.size());
+}
+
+test "REVIEW-BUG terminal agent exit leaves focus on dead VM console" {
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{ .next_agent_exit = .{ .code = 0 } };
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.guestShortcut();
+    try std.testing.expect(manager.hasVm());
+    try std.testing.expectEqual(Focus.vm, manager.currentFocus());
+    _ = manager.tick() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!manager.hasVm());
+    try std.testing.expect(!manager.hasAgent());
+    try std.testing.expectEqual(Focus.agent, manager.currentFocus());
+}
+
+test "REVIEW-BUG terminal relaunchAgentForRecreation resets split state but keeps stale split handle" {
+    const allocator = std.testing.allocator;
+    var spawner = FakeSpawner{};
+    var manager = Manager.init(allocator, .{
+        .context = test_context,
+        .rows = 40,
+        .cols = 120,
+        .spawner = .{ .ctx = &spawner, .spawnFn = FakeSpawner.spawn },
+    });
+    defer manager.deinit();
+    try manager.startAgent();
+    try manager.toggleSplitVm();
+    try std.testing.expect(manager.hasSplit());
+    manager.detachAndReapAgentForRecreation();
+    try manager.relaunchAgentForRecreation();
+    try std.testing.expect(!manager.hasSplit());
+}
+
+test "REVIEW-BUG terminal buildVmArgv accepts whitespace in vm shell" {
+    const allocator = std.testing.allocator;
+    if (buildVmArgv(allocator, test_context, "bash -c id")) |argv| {
+        var owned = argv;
+        owned.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidVmShell, err);
+    }
 }

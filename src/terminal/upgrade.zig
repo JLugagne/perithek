@@ -557,7 +557,6 @@ pub fn extractBinaryFromTarGz(
         const maybe_file = iterator.next() catch return error.InvalidArchive;
         const file = maybe_file orelse break;
         if (!isSafeMemberName(file.name)) return error.PathTraversal;
-        if (file.size > limits.max_binary_bytes) return error.ArchiveTooLarge;
         switch (file.kind) {
             .directory => continue,
             .sym_link => return error.InvalidArchive,
@@ -566,6 +565,7 @@ pub fn extractBinaryFromTarGz(
         const is_perithek = std.mem.eql(u8, file.name, "perithek") or
             std.mem.eql(u8, file.name, "./perithek");
         if (!is_perithek) continue;
+        if (file.size > limits.max_binary_bytes) return error.ArchiveTooLarge;
         if (result != null) return error.InvalidArchive;
         if (file.size == 0) return error.InvalidArchive;
 
@@ -1717,4 +1717,20 @@ test "TRM-CLI-003 allocating parsers, checksum verifier, extractor and installer
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, InstallRunner.run, .{exe_path});
+}
+
+test "REVIEW-BUG terminal extractBinaryFromTarGz applies binary size limit to unrelated members" {
+    const allocator = std.testing.allocator;
+    const members = [_]TarFixtureMember{
+        .{ .name = "README", .content = "0123456789abcdef" },
+        .{ .name = "perithek", .content = "OK" },
+    };
+    const archive = try buildTarGz(allocator, &members);
+    defer allocator.free(archive);
+    const extracted = try extractBinaryFromTarGz(allocator, archive, .{
+        .max_tar_bytes = 1024 * 1024,
+        .max_binary_bytes = 4,
+    });
+    defer allocator.free(extracted);
+    try std.testing.expectEqualStrings("OK", extracted);
 }

@@ -15,6 +15,14 @@ const SpinLock = struct {
     }
 };
 
+fn lockState(mutex: *std.Io.Mutex) void {
+    mutex.lockUncancelable((ghostty.TinyIo.init).io());
+}
+
+fn unlockState(mutex: *std.Io.Mutex) void {
+    mutex.unlock((ghostty.TinyIo.init).io());
+}
+
 pub const Error = error{
     OutOfMemory,
     InvalidDimensions,
@@ -30,8 +38,6 @@ pub const ReplySink = struct {
     ctx: ?*anyopaque = null,
     writeFn: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
 };
-
-const pending_reply_capacity = 1024;
 
 pub const MouseButton = enum {
     left,
@@ -77,8 +83,11 @@ pub const VtState = struct {
     render_state: ghostty.RenderState = .empty,
     render_held: bool = false,
     reply_sink: ReplySink = .{},
-    pending_reply: [pending_reply_capacity]u8 = undefined,
-    pending_reply_len: usize = 0,
+    pending_reply: std.ArrayList(u8) = .empty,
+    pending_error: ?Error = null,
+    state_mutex: std.Io.Mutex = .init,
+    /// Retained for lock-probe visibility; serialization uses `state_mutex`
+    /// because operations such as render snapshots may block or allocate.
     lock_state: SpinLock = .{},
 
     pub fn init(allocator: std.mem.Allocator, cols_in: u16, rows_in: u16) Error!*VtState {
@@ -122,127 +131,140 @@ pub const VtState = struct {
     pub fn deinit(self: *VtState) void {
         self.stream.deinit();
         self.render_state.deinit(self.allocator);
+        self.pending_reply.deinit(self.allocator);
         self.terminal.deinit(self.allocator);
         self.allocator.destroy(self.terminal);
         self.allocator.destroy(self);
     }
 
     pub fn setReplySink(self: *VtState, ctx: ?*anyopaque, writeFn: *const fn (ctx: ?*anyopaque, bytes: []const u8) void) void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         self.reply_sink = .{ .ctx = ctx, .writeFn = writeFn };
     }
 
     /// Acquire exclusive access to the VT emulator state for a render pass.
     pub fn lock(self: *VtState) void {
-        self.lock_state.acquire();
+        lockState(&self.state_mutex);
     }
 
     /// Release the lock acquired with `lock`.
     pub fn unlock(self: *VtState) void {
-        self.lock_state.release();
+        unlockState(&self.state_mutex);
+    }
+
+    const TakenReplies = struct {
+        replies: std.ArrayList(u8),
+        sink: ReplySink,
+        pending_error: ?Error,
+    };
+
+    fn takePendingReplies(self: *VtState) TakenReplies {
+        const replies = self.pending_reply;
+        self.pending_reply = .empty;
+        const pending_error = self.pending_error;
+        self.pending_error = null;
+        return .{
+            .replies = replies,
+            .sink = self.reply_sink,
+            .pending_error = pending_error,
+        };
+    }
+
+    fn finishPendingReplies(self: *VtState, taken: TakenReplies) void {
+        var replies = taken.replies;
+        defer replies.deinit(self.allocator);
+        if (taken.pending_error != null) return;
+        if (replies.items.len == 0) return;
+        if (taken.sink.writeFn) |writeFn| writeFn(taken.sink.ctx, replies.items);
     }
 
     /// Feed a PTY output chunk into the persistent VT stream parser.
     /// @implements(TRM-RND-001#e5595f0b)
     pub fn feed(self: *VtState, bytes: []const u8) Error!void {
-        var reply_buf: [pending_reply_capacity]u8 = undefined;
-        var reply_len: usize = 0;
-        var sink: ReplySink = .{};
+        lockState(&self.state_mutex);
+        self.pending_error = null;
+        self.stream.nextSlice(bytes);
         var failed = false;
-        {
-            self.lock_state.acquire();
-            defer self.lock_state.release();
-            self.stream.nextSlice(bytes);
-            if (self.stream.handler.semantic_failure) {
-                self.stream.handler.semantic_failure = false;
-                failed = true;
-            }
-            reply_len = self.pending_reply_len;
-            @memcpy(reply_buf[0..reply_len], self.pending_reply[0..reply_len]);
-            self.pending_reply_len = 0;
-            sink = self.reply_sink;
+        if (self.stream.handler.semantic_failure) {
+            self.stream.handler.semantic_failure = false;
+            failed = true;
         }
-        if (reply_len > 0) {
-            if (sink.writeFn) |writeFn| writeFn(sink.ctx, reply_buf[0..reply_len]);
-        }
+        const taken = self.takePendingReplies();
+        unlockState(&self.state_mutex);
+
+        self.finishPendingReplies(taken);
+        if (taken.pending_error) |err| return err;
         if (failed) return error.TerminalFailure;
     }
 
     /// Reset the emulator to a pristine state for PTY replacement.
     /// @implements(TRM-PTY-001.I4#60493f4d)
     pub fn reset(self: *VtState) void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         self.stream.deinit();
         self.render_state.deinit(self.allocator);
         self.render_state = .empty;
         self.render_held = false;
-        self.pending_reply_len = 0;
+        self.pending_reply.clearRetainingCapacity();
+        self.pending_error = null;
         self.terminal.fullReset();
         self.stream = self.makeStream();
     }
 
     pub fn resize(self: *VtState, cols_in: u16, rows_in: u16) Error!void {
         if (cols_in == 0 or rows_in == 0) return error.InvalidDimensions;
-        var reply_buf: [pending_reply_capacity]u8 = undefined;
-        var reply_len: usize = 0;
-        var sink: ReplySink = .{};
+        lockState(&self.state_mutex);
+        self.pending_error = null;
         var resize_error: ?Error = null;
-        {
-            self.lock_state.acquire();
-            defer self.lock_state.release();
-            self.stream.handler.resize(.{ .cols = cols_in, .rows = rows_in }) catch |err| switch (err) {
-                error.OutOfMemory => {
-                    resize_error = error.OutOfMemory;
-                },
-                error.InvalidValue => {
-                    resize_error = error.InvalidDimensions;
-                },
-            };
-            reply_len = self.pending_reply_len;
-            @memcpy(reply_buf[0..reply_len], self.pending_reply[0..reply_len]);
-            self.pending_reply_len = 0;
-            sink = self.reply_sink;
-        }
-        if (reply_len > 0) {
-            if (sink.writeFn) |writeFn| writeFn(sink.ctx, reply_buf[0..reply_len]);
-        }
+        self.stream.handler.resize(.{ .cols = cols_in, .rows = rows_in }) catch |err| switch (err) {
+            error.OutOfMemory => {
+                resize_error = error.OutOfMemory;
+            },
+            error.InvalidValue => {
+                resize_error = error.InvalidDimensions;
+            },
+        };
+        const taken = self.takePendingReplies();
+        unlockState(&self.state_mutex);
+        self.finishPendingReplies(taken);
         if (resize_error) |err| return err;
+        if (taken.pending_error) |err| return err;
     }
 
     pub fn cols(self: *const VtState) u16 {
-        const lock_guard = @constCast(&self.lock_state);
-        lock_guard.acquire();
-        defer lock_guard.release();
+        const self_mut: *VtState = @constCast(self);
+        lockState(&self_mut.state_mutex);
+        defer unlockState(&self_mut.state_mutex);
         return self.terminal.cols;
     }
 
     pub fn rows(self: *const VtState) u16 {
-        const lock_guard = @constCast(&self.lock_state);
-        lock_guard.acquire();
-        defer lock_guard.release();
+        const self_mut: *VtState = @constCast(self);
+        lockState(&self_mut.state_mutex);
+        defer unlockState(&self_mut.state_mutex);
         return self.terminal.rows;
     }
 
     pub fn bracketedPasteEnabled(self: *const VtState) bool {
-        const lock_guard = @constCast(&self.lock_state);
-        lock_guard.acquire();
-        defer lock_guard.release();
+        const self_mut: *VtState = @constCast(self);
+        lockState(&self_mut.state_mutex);
+        defer unlockState(&self_mut.state_mutex);
         return self.terminal.modes.get(.bracketed_paste);
     }
 
     pub fn mouseReportingEnabled(self: *const VtState) bool {
-        const lock_guard = @constCast(&self.lock_state);
-        lock_guard.acquire();
-        defer lock_guard.release();
+        const self_mut: *VtState = @constCast(self);
+        lockState(&self_mut.state_mutex);
+        defer unlockState(&self_mut.state_mutex);
         return self.terminal.flags.mouse_event != @as(@TypeOf(self.terminal.flags.mouse_event), .none);
     }
 
     pub fn synchronizedOutputHeld(self: *const VtState) bool {
-        const lock_guard = @constCast(&self.lock_state);
-        lock_guard.acquire();
-        defer lock_guard.release();
+        const self_mut: *VtState = @constCast(self);
+        lockState(&self_mut.state_mutex);
+        defer unlockState(&self_mut.state_mutex);
         return self.render_held;
     }
 
@@ -252,36 +274,36 @@ pub const VtState = struct {
     }
 
     pub fn isScrolledBack(self: *const VtState) bool {
-        const lock_guard = @constCast(&self.lock_state);
-        lock_guard.acquire();
-        defer lock_guard.release();
+        const self_mut: *VtState = @constCast(self);
+        lockState(&self_mut.state_mutex);
+        defer unlockState(&self_mut.state_mutex);
         return !self.terminal.screens.active.viewportIsBottom();
     }
 
     /// Scroll the active VT viewport by a signed row delta (negative is up).
     /// @implements(TRM-RND-001.I4#d56173be)
     pub fn scrollViewport(self: *VtState, delta: isize) void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         self.terminal.scrollViewport(.{ .delta = delta });
     }
 
     pub fn scrollPage(self: *VtState, up: bool) void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         const page_rows: isize = @intCast(self.terminal.rows);
         self.terminal.scrollViewport(.{ .delta = if (up) -page_rows else page_rows });
     }
 
     pub fn scrollToBottom(self: *VtState) void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         self.terminal.scrollViewport(.bottom);
     }
 
     pub fn updateRender(self: *VtState) Error!void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         try self.updateRenderLocked();
     }
 
@@ -292,8 +314,8 @@ pub const VtState = struct {
 
     /// Snap scrolled-back scrollback to the active bottom on user input.
     pub fn snapScrollOnInput(self: *VtState) void {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         if (!self.terminal.screens.active.viewportIsBottom()) {
             self.terminal.scrollViewport(.bottom);
         }
@@ -305,8 +327,8 @@ pub const VtState = struct {
         const work = try allocator.dupe(u8, text);
         defer allocator.free(work);
         const bracketed = blk: {
-            self.lock_state.acquire();
-            defer self.lock_state.release();
+            lockState(&self.state_mutex);
+            defer unlockState(&self.state_mutex);
             break :blk self.terminal.modes.get(.bracketed_paste);
         };
         const pieces = ghostty.input.encodePaste(work, .{
@@ -349,19 +371,21 @@ pub const VtState = struct {
                 .y = @floatFromInt(event.row),
             },
         };
-        self.lock_state.acquire();
-        defer self.lock_state.release();
-        const opts = ghostty.input.MouseEncodeOptions.fromTerminal(
-            self.terminal,
-            .{
-                .screen = .{
-                    .width = @as(u32, self.terminal.cols),
-                    .height = @as(u32, self.terminal.rows),
+        const opts = blk: {
+            lockState(&self.state_mutex);
+            defer unlockState(&self.state_mutex);
+            break :blk ghostty.input.MouseEncodeOptions.fromTerminal(
+                self.terminal,
+                .{
+                    .screen = .{
+                        .width = @as(u32, self.terminal.cols),
+                        .height = @as(u32, self.terminal.rows),
+                    },
+                    .cell = .{ .width = 1, .height = 1 },
+                    .padding = .{},
                 },
-                .cell = .{ .width = 1, .height = 1 },
-                .padding = .{},
-            },
-        );
+            );
+        };
 
         var aw: std.Io.Writer.Allocating = .init(allocator);
         defer aw.deinit();
@@ -371,8 +395,8 @@ pub const VtState = struct {
 
     /// Return the text of a rendered viewport row for diagnostics/tests.
     pub fn rowText(self: *VtState, allocator: std.mem.Allocator, row: usize) Error![]u8 {
-        self.lock_state.acquire();
-        defer self.lock_state.release();
+        lockState(&self.state_mutex);
+        defer unlockState(&self.state_mutex);
         try self.updateRenderLocked();
         if (row >= self.render_state.rows) return error.InvalidDimensions;
 
@@ -437,10 +461,9 @@ fn stateFromHandler(handler: *ghostty.TerminalStream.Handler) *VtState {
 
 fn onWritePty(handler: *ghostty.TerminalStream.Handler, bytes: []const u8) void {
     const self = stateFromHandler(handler);
-    const remaining = self.pending_reply.len - self.pending_reply_len;
-    const n = @min(remaining, bytes.len);
-    @memcpy(self.pending_reply[self.pending_reply_len..][0..n], bytes[0..n]);
-    self.pending_reply_len += n;
+    self.pending_reply.appendSlice(self.allocator, bytes) catch {
+        self.pending_error = error.OutOfMemory;
+    };
 }
 
 fn onDeviceAttributes(_: *ghostty.TerminalStream.Handler) ghostty.device_attributes.Attributes {
@@ -449,14 +472,17 @@ fn onDeviceAttributes(_: *ghostty.TerminalStream.Handler) ghostty.device_attribu
 
 fn onRenderHold(handler: *ghostty.TerminalStream.Handler, held: bool) void {
     const self = stateFromHandler(handler);
-    if (held) {
-        if (!self.render_held) {
-            self.updateRenderLocked() catch {};
-        }
-        self.render_held = true;
-    } else {
+    if (!held) {
         self.render_held = false;
+        return;
     }
+    if (self.render_held) return;
+    self.render_state.update(self.allocator, self.terminal) catch {
+        self.render_held = false;
+        self.pending_error = error.OutOfMemory;
+        return;
+    };
+    self.render_held = true;
 }
 
 fn onSize(handler: *ghostty.TerminalStream.Handler) ?ghostty.size_report.Size {
@@ -668,4 +694,147 @@ test "TRM-RND-001 OOM paths in VT init, paste and mouse encoding free memory" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG terminal vt reply buffer truncates oversized reply batches mid-sequence" {
+    const allocator = std.testing.allocator;
+    var vt_state = try VtState.init(allocator, 80, 24);
+    defer vt_state.deinit();
+    const BigSink = struct {
+        buf: [4096]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(bytes.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], bytes[0..n]);
+            self.len += n;
+        }
+    };
+    var sink = BigSink{};
+    vt_state.setReplySink(&sink, BigSink.write);
+
+    var input: [200 * 4]u8 = undefined;
+    for (0..200) |i| @memcpy(input[i * 4 ..][0..4], "\x1b[6n");
+    try vt_state.feed(&input);
+
+    try std.testing.expectEqual(@as(usize, 200 * 6), sink.len);
+    var i: usize = 0;
+    while (i < sink.len) : (i += 6) {
+        try std.testing.expectEqualStrings("\x1b[1;1R", sink.buf[i..][0..6]);
+    }
+}
+
+const VtReviewLockProbeAllocator = struct {
+    backing: std.mem.Allocator,
+    state: ?*VtState = null,
+    ops_under_lock: std.atomic.Value(usize) = .init(0),
+
+    fn note(self: *VtReviewLockProbeAllocator) void {
+        if (self.state) |s| {
+            if (s.lock_state.locked.load(.acquire)) _ = self.ops_under_lock.fetchAdd(1, .acq_rel);
+        }
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *VtReviewLockProbeAllocator = @ptrCast(@alignCast(ctx));
+        self.note();
+        return std.mem.Allocator.rawAlloc(self.backing, len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *VtReviewLockProbeAllocator = @ptrCast(@alignCast(ctx));
+        self.note();
+        return std.mem.Allocator.rawResize(self.backing, memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *VtReviewLockProbeAllocator = @ptrCast(@alignCast(ctx));
+        self.note();
+        return std.mem.Allocator.rawRemap(self.backing, memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *VtReviewLockProbeAllocator = @ptrCast(@alignCast(ctx));
+        self.note();
+        std.mem.Allocator.rawFree(self.backing, memory, alignment, ret_addr);
+    }
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocator(self: *VtReviewLockProbeAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+test "REVIEW-BUG terminal vt performs heap allocations while holding its spinlock" {
+    var probe = VtReviewLockProbeAllocator{ .backing = std.testing.allocator };
+    var vt_state = try VtState.init(probe.allocator(), 40, 10);
+    defer vt_state.deinit();
+    probe.state = vt_state;
+    try vt_state.feed("\x1b[?2026h");
+    try std.testing.expectEqual(@as(usize, 0), probe.ops_under_lock.load(.acquire));
+}
+
+const VtReviewFailAllocator = struct {
+    backing: std.mem.Allocator,
+    fail: bool = false,
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *VtReviewFailAllocator = @ptrCast(@alignCast(ctx));
+        if (self.fail) return null;
+        return std.mem.Allocator.rawAlloc(self.backing, len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *VtReviewFailAllocator = @ptrCast(@alignCast(ctx));
+        if (self.fail) return false;
+        return std.mem.Allocator.rawResize(self.backing, memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *VtReviewFailAllocator = @ptrCast(@alignCast(ctx));
+        if (self.fail) return null;
+        return std.mem.Allocator.rawRemap(self.backing, memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *VtReviewFailAllocator = @ptrCast(@alignCast(ctx));
+        std.mem.Allocator.rawFree(self.backing, memory, alignment, ret_addr);
+    }
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocator(self: *VtReviewFailAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+test "REVIEW-BUG terminal vt swallows OOM while latching synchronized-output hold" {
+    var failing = VtReviewFailAllocator{ .backing = std.testing.allocator };
+    var vt_state = try VtState.init(failing.allocator(), 40, 10);
+    defer {
+        failing.fail = false;
+        vt_state.deinit();
+    }
+    failing.fail = true;
+    var got_err: ?Error = null;
+    vt_state.feed("\x1b[?2026h") catch |err| {
+        got_err = err;
+    };
+    if (got_err) |err| {
+        try std.testing.expectEqual(Error.OutOfMemory, err);
+        try std.testing.expect(!vt_state.synchronizedOutputHeld());
+    } else {
+        try std.testing.expect(!vt_state.synchronizedOutputHeld());
+    }
 }

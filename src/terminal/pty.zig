@@ -231,8 +231,7 @@ pub const PtyHandle = struct {
     output: OutputQueue = .{},
     closed: bool = false,
     reply_lock: SpinLock = .{},
-    reply_buf: [1024]u8 = undefined,
-    reply_len: usize = 0,
+    reply_buf: std.ArrayList(u8) = .empty,
     vt_error: ?vt.Error = null,
 
     pub fn spawn(allocator: std.mem.Allocator, options: SpawnOptions) Error!*PtyHandle {
@@ -291,7 +290,13 @@ pub const PtyHandle = struct {
             if (std.c.dup2(slave, std.posix.STDIN_FILENO) < 0) std.c._exit(126);
             if (std.c.dup2(slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(126);
             if (std.c.dup2(slave, std.posix.STDERR_FILENO) < 0) std.c._exit(126);
+            // dup2(fd, fd) does not clear FD_CLOEXEC; clear it explicitly on
+            // every standard descriptor when openpty returned slave as 0/1/2.
+            _ = std.c.fcntl(std.posix.STDIN_FILENO, std.c.F.SETFD, @as(c_int, 0));
+            _ = std.c.fcntl(std.posix.STDOUT_FILENO, std.c.F.SETFD, @as(c_int, 0));
+            _ = std.c.fcntl(std.posix.STDERR_FILENO, std.c.F.SETFD, @as(c_int, 0));
             if (slave > std.posix.STDERR_FILENO) _ = std.c.close(slave);
+            resetChildSignals();
             _ = execvp(argv_strings[0].ptr, argv_z.ptr);
             std.c._exit(127);
         }
@@ -376,13 +381,16 @@ pub const PtyHandle = struct {
     pub fn deinit(self: *PtyHandle) void {
         if (!self.closed) _ = self.terminate();
         self.vt_state.deinit();
+        self.reply_buf.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
     pub fn write(self: *PtyHandle, bytes: []const u8) Error!void {
+        if (self.closed) return error.NotRunning;
+        if (bytes.len == 0) return;
         switch (self.impl) {
             .posix => |*real| {
-                if (self.closed or real.master_fd < 0) return error.NotRunning;
+                if (real.master_fd < 0) return error.NotRunning;
                 var offset: usize = 0;
                 while (offset < bytes.len) {
                     const rc = std.c.write(real.master_fd, bytes[offset..].ptr, bytes.len - offset);
@@ -393,10 +401,6 @@ pub const PtyHandle = struct {
                     if (rc < 0) {
                         switch (std.posix.errno(rc)) {
                             .INTR => continue,
-                            .AGAIN => {
-                                sleepMs(1);
-                                continue;
-                            },
                             else => return error.WriteFailed,
                         }
                     }
@@ -414,9 +418,10 @@ pub const PtyHandle = struct {
 
     pub fn resize(self: *PtyHandle, rows: u16, cols: u16) Error!void {
         if (rows == 0 or cols == 0) return error.InvalidArgument;
+        if (self.closed) return error.NotRunning;
         switch (self.impl) {
             .posix => |*real| {
-                if (self.closed or real.master_fd < 0) return error.NotRunning;
+                if (real.master_fd < 0) return error.NotRunning;
                 var winsize = std.posix.winsize{
                     .row = rows,
                     .col = cols,
@@ -609,7 +614,7 @@ pub const PtyHandle = struct {
         self.vt_state.reset();
         self.reply_lock.acquire();
         defer self.reply_lock.release();
-        self.reply_len = 0;
+        self.reply_buf.clearRetainingCapacity();
         self.vt_error = null;
     }
 
@@ -632,15 +637,15 @@ pub const PtyHandle = struct {
         const lock = @constCast(&self.reply_lock);
         lock.acquire();
         defer lock.release();
-        const n = @min(dest.len, self.reply_len);
-        @memcpy(dest[0..n], self.reply_buf[0..n]);
+        const n = @min(dest.len, self.reply_buf.items.len);
+        @memcpy(dest[0..n], self.reply_buf.items[0..n]);
         return dest[0..n];
     }
 
     pub fn clearReplies(self: *PtyHandle) void {
         self.reply_lock.acquire();
         defer self.reply_lock.release();
-        self.reply_len = 0;
+        self.reply_buf.clearRetainingCapacity();
     }
 
     pub fn lastVtError(self: *const PtyHandle) ?vt.Error {
@@ -732,22 +737,24 @@ pub const PtyHandle = struct {
 fn replySink(ctx: ?*anyopaque, bytes: []const u8) void {
     const handle: *PtyHandle = @ptrCast(@alignCast(ctx.?));
     handle.reply_lock.acquire();
-    const remaining = handle.reply_buf.len - handle.reply_len;
-    const n = @min(remaining, bytes.len);
-    @memcpy(handle.reply_buf[handle.reply_len..][0..n], bytes[0..n]);
-    handle.reply_len += n;
+    handle.reply_buf.appendSlice(handle.allocator, bytes) catch {
+        handle.vt_error = error.OutOfMemory;
+    };
     handle.reply_lock.release();
     switch (handle.impl) {
         .posix => |*real| {
             if (handle.closed or real.master_fd < 0) return;
-            writeReplyFd(real.master_fd, bytes);
+            writeReplyFdCancelable(real.master_fd, bytes, &real.stop_requested);
         },
         .fake => {},
     }
 }
 
 fn writeReplyFd(fd: c_int, bytes: []const u8) void {
-    const deadline = monotonicMs() + 100;
+    writeReplyFdCancelable(fd, bytes, null);
+}
+
+fn writeReplyFdCancelable(fd: c_int, bytes: []const u8, stop_requested: ?*const std.atomic.Value(bool)) void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const rc = std.c.write(fd, bytes[offset..].ptr, bytes.len - offset);
@@ -759,14 +766,43 @@ fn writeReplyFd(fd: c_int, bytes: []const u8) void {
             switch (std.posix.errno(rc)) {
                 .INTR => continue,
                 .AGAIN => {
-                    if (monotonicMs() >= deadline) return;
-                    sleepMs(1);
+                    if (stop_requested) |stop| {
+                        if (stop.load(.acquire)) return;
+                    }
+                    if (comptime builtin.os.tag == .linux) {
+                        const pipe_size = std.c.fcntl(fd, std.c.F.GETPIPE_SZ);
+                        if (pipe_size > 0 and pipe_size < 1024 * 1024 / 2) {
+                            const grown = std.c.fcntl(fd, std.c.F.SETPIPE_SZ, @as(c_int, pipe_size * 2));
+                            if (grown > pipe_size) continue;
+                        }
+                    }
+                    var poll_fds = [_]std.posix.pollfd{.{
+                        .fd = fd,
+                        .events = std.posix.POLL.OUT,
+                        .revents = 0,
+                    }};
+                    const timeout: i32 = if (stop_requested != null) 50 else -1;
+                    _ = std.posix.poll(&poll_fds, timeout) catch return;
+                    if ((poll_fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) return;
                     continue;
                 },
                 else => return,
             }
         }
         return;
+    }
+}
+
+fn resetChildSignals() void {
+    var empty = std.posix.sigemptyset();
+    std.posix.sigprocmask(@intCast(std.posix.SIG.SETMASK), &empty, null);
+    var act = std.mem.zeroes(std.posix.Sigaction);
+    const reset_sigs = [_]std.posix.SIG{
+        .INT,  .TERM, .HUP,  .QUIT, .PIPE, .ALRM, .USR1,
+        .USR2, .CHLD, .TSTP, .TTIN, .TTOU, .CONT, .WINCH,
+    };
+    for (reset_sigs) |sig| {
+        _ = std.c.sigaction(sig, &act, null);
     }
 }
 
@@ -1070,16 +1106,36 @@ test "TRM-PTY-001.I3 terminate wakes, reaps child and closes fds without leaks" 
 test "TRM-PTY-001.E2 escalates to SIGKILL after 1500 ms without zombies" {
     // @test(TRM-PTY-001.E2#90398717)
     const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/usr/bin/perl
+        \\use strict;
+        \\use warnings;
+        \\$| = 1;
+        \\$SIG{TERM} = 'IGNORE';
+        \\print "READY";
+        \\sleep 30;
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ignore_term.pl", .data = script });
+    try tmp.dir.setFilePermissions(
+        std.testing.io,
+        "ignore_term.pl",
+        std.Io.File.Permissions.fromMode(0o755),
+        .{ .follow_symlinks = true },
+    );
+    const script_path = try std.fmt.allocPrint(allocator, "{s}/{s}/ignore_term.pl", .{
+        std.testing.TmpDir.parent_dir_path,
+        tmp.sub_path[0..],
+    });
+    defer allocator.free(script_path);
+
     const before = try countOpenFds();
-    var mask = std.posix.sigemptyset();
-    std.posix.sigaddset(&mask, .TERM);
-    var old: std.posix.sigset_t = undefined;
-    std.posix.sigprocmask(@intCast(std.posix.SIG.BLOCK), &mask, &old);
-    errdefer std.posix.sigprocmask(@intCast(std.posix.SIG.SETMASK), &old, null);
-    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/sleep", "30" } });
-    std.posix.sigprocmask(@intCast(std.posix.SIG.SETMASK), &old, null);
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{script_path} });
     defer handle.deinit();
     const pid = handle.childPid().?;
+    try waitForScreen(handle, "READY", 3000);
 
     const start = monotonicMs();
     const info = handle.terminate();
@@ -1442,4 +1498,166 @@ test "TRM-PTY-001.I4 resetVt clears ghostty state cleanly without leaks" {
     const text = try handle.pointer().rowText(allocator, 0);
     defer allocator.free(text);
     try std.testing.expectEqualStrings("", text);
+}
+
+test "REVIEW-BUG terminal PtyHandle reply buffer truncates buffered replies mid-sequence" {
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.initFake(allocator, null);
+    defer handle.deinit();
+    for (0..171) |_| handle.pushOutput("\x1b[6n");
+    var out: [4096]u8 = undefined;
+    const replies = handle.copyReplies(&out);
+    try std.testing.expectEqual(@as(usize, 171 * 6), replies.len);
+    var i: usize = 0;
+    while (i < replies.len) : (i += 6) {
+        try std.testing.expectEqualStrings("\x1b[1;1R", replies[i..][0..6]);
+    }
+}
+
+test "REVIEW-BUG terminal writeReplyFd gives up and drops reply under 100ms backpressure" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fds: [2]c_int = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer {
+        if (fds[0] >= 0) _ = std.c.close(fds[0]);
+        if (fds[1] >= 0) _ = std.c.close(fds[1]);
+    }
+    try std.testing.expect(setNonblock(fds[1]));
+    try std.testing.expect(setNonblock(fds[0]));
+    var fill: [4096]u8 = @splat('x');
+    var capacity: usize = 0;
+    while (true) {
+        const rc = std.c.write(fds[1], &fill, fill.len);
+        if (rc > 0) {
+            capacity += @intCast(rc);
+            continue;
+        }
+        if (rc < 0 and std.posix.errno(rc) == .AGAIN) break;
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(capacity > 128);
+    const Reader = struct {
+        fn run(fd: c_int) void {
+            sleepMs(150);
+            var buf: [64]u8 = undefined;
+            _ = std.c.read(fd, &buf, buf.len);
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{fds[0]});
+    writeReplyFd(fds[1], "\x1b[1;1R");
+    reader.join();
+
+    var discard: [8192]u8 = undefined;
+    var remaining_old = capacity - 64;
+    while (remaining_old > 0) {
+        const want = @min(remaining_old, discard.len);
+        const rc = std.c.read(fds[0], &discard, want);
+        if (rc <= 0) break;
+        remaining_old -= @intCast(rc);
+    }
+    var got_buf: [64]u8 = undefined;
+    const got_rc = std.c.read(fds[0], &got_buf, got_buf.len);
+    const got_len: usize = if (got_rc > 0) @intCast(got_rc) else 0;
+    try std.testing.expectEqual(@as(usize, "\x1b[1;1R".len), got_len);
+}
+
+test "REVIEW-BUG terminal PtyHandle.write spins forever on EAGAIN" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/sleep", "30" } });
+    var terminated = false;
+    var worker_thread: ?std.Thread = null;
+    defer {
+        if (!terminated) _ = handle.terminate();
+        if (worker_thread) |thread| thread.join();
+        handle.deinit();
+    }
+    const payload = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(payload);
+    @memset(payload, 'x');
+
+    const Worker = struct {
+        fn run(h: *PtyHandle, bytes: []const u8, done: *std.atomic.Value(bool)) void {
+            h.write(bytes) catch {};
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    worker_thread = std.Thread.spawn(.{}, Worker.run, .{ handle, payload, &done }) catch return error.TestUnexpectedResult;
+    sleepMs(150);
+    try std.testing.expect(done.load(.acquire));
+    _ = handle.terminate();
+    terminated = true;
+    worker_thread.?.join();
+    worker_thread = null;
+}
+
+test "REVIEW-BUG terminal fake PTY accepts write and resize after termination" {
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.initFake(allocator, null);
+    defer handle.deinit();
+    _ = handle.terminate();
+    try std.testing.expectError(error.NotRunning, handle.write("x"));
+    try std.testing.expectError(error.NotRunning, handle.resize(10, 10));
+}
+
+test "REVIEW-BUG terminal fake PTY counts empty writes" {
+    const allocator = std.testing.allocator;
+    var handle = try PtyHandle.initFake(allocator, null);
+    defer handle.deinit();
+    try handle.write("");
+    try std.testing.expectEqual(@as(usize, 0), handle.writeCount());
+}
+
+test "REVIEW-BUG terminal PTY child loses std fd when openpty returns fd 0/1/2" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const pid = std.c.fork();
+    if (pid < 0) return error.TestUnexpectedResult;
+    if (pid == 0) {
+        _ = std.c.close(0);
+        _ = std.c.close(1);
+        _ = std.c.close(2);
+        const allocator = std.testing.allocator;
+        var handle = PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/echo", "DUP2-MARKER" } }) catch std.c._exit(2);
+        const info = waitForExit(handle, 3000) catch std.c._exit(3);
+        var buf: [512]u8 = undefined;
+        const screen = handle.screen(&buf);
+        const ok = info.code == 0 and std.mem.indexOf(u8, screen, "DUP2-MARKER") != null;
+        handle.deinit();
+        std.c._exit(if (ok) 0 else 1);
+    }
+    var status: c_int = 0;
+    while (true) {
+        const rc = std.c.waitpid(pid, &status, 0);
+        if (rc == pid) break;
+        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+        return error.TestUnexpectedResult;
+    }
+    const raw: u32 = @bitCast(status);
+    try std.testing.expect(std.posix.W.IFEXITED(raw));
+    try std.testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(raw));
+}
+
+test "REVIEW-BUG terminal PTY child inherits blocked signal mask" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&mask, .TERM);
+    var old: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(@intCast(std.posix.SIG.BLOCK), &mask, &old);
+    errdefer std.posix.sigprocmask(@intCast(std.posix.SIG.SETMASK), &old, null);
+    var handle = try PtyHandle.spawn(allocator, .{ .argv = &.{ "/bin/cat", "/proc/self/status" } });
+    std.posix.sigprocmask(@intCast(std.posix.SIG.SETMASK), &old, null);
+    defer handle.deinit();
+    _ = try waitForExit(handle, 3000);
+    var out: [8192]u8 = undefined;
+    const n = handle.drainOutput(&out);
+    const text = out[0..n];
+    const marker = "SigBlk:";
+    const start = std.mem.indexOf(u8, text, marker) orelse return error.TestUnexpectedResult;
+    const rest = text[start + marker.len ..];
+    const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const value = std.mem.trim(u8, rest[0..line_end], " \t\r");
+    const parsed = std.fmt.parseInt(u64, value, 16) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0), parsed);
 }

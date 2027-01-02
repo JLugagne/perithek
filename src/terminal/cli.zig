@@ -1957,7 +1957,6 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
                 return 1;
             };
             defer preflight_snapshot.deinit(allocator);
-            const local_missing_before = !preflight_snapshot.local_exists;
             if (!preflight_snapshot.local_exists) {
                 if (ctx.template_picker) |picker| {
                     const specs_buf = allocator.alloc(FolderSpec, command.folders.len) catch {
@@ -2043,25 +2042,22 @@ pub fn runCli(allocator: std.mem.Allocator, ctx: RunContext, argv: []const []con
 
             var fresh_sandbox = false;
             if (ctx.policy_syncer != null) {
-                fresh_sandbox = local_missing_before;
-                if (!fresh_sandbox) {
-                    switch (backend.listSandboxes(allocator)) {
-                        .ok => |items| {
-                            defer sandbox.backend.freeItems(sandbox.backend.SandboxInfo, allocator, items);
-                            var present = false;
-                            for (items) |info| {
-                                if (std.mem.eql(u8, info.name, plan.resolved_name.slice())) {
-                                    present = true;
-                                    break;
-                                }
+                switch (backend.listSandboxes(allocator)) {
+                    .ok => |items| {
+                        defer sandbox.backend.freeItems(sandbox.backend.SandboxInfo, allocator, items);
+                        var present = false;
+                        for (items) |info| {
+                            if (std.mem.eql(u8, info.name, plan.resolved_name.slice())) {
+                                present = true;
+                                break;
                             }
-                            fresh_sandbox = !present;
-                        },
-                        .err => |be_val| {
-                            var be = be_val;
-                            be.deinit(allocator);
-                        },
-                    }
+                        }
+                        fresh_sandbox = !present;
+                    },
+                    .err => |be_val| {
+                        var be = be_val;
+                        be.deinit(allocator);
+                    },
                 }
             }
 
@@ -6371,4 +6367,30 @@ test "TRM-CLI-004 fresh-sandbox policy sync hook runs only when sandbox is absen
     try std.testing.expect(!runner.fresh_sandbox_seen);
     try std.testing.expectEqual(@as(usize, 2), runner.calls);
     try std.testing.expectEqual(@as(usize, 0), sync_second.calls);
+}
+
+test "REVIEW-BUG terminal fresh_sandbox skips backend check when local sbxenv is missing" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try HostPty.open();
+    defer host.deinit();
+    var runner = EditRunnerStub{};
+    var store = FakeEnvStore{ .local_exists = false };
+    var backend = FakeListBackend{ .ls_json = "[{\"name\":\"claude-demo\",\"id\":\"sbx-1\",\"agent\":\"claude\",\"status\":\"running\",\"workspaces\":[]}]" };
+    var sync_stub = PolicySyncStub{};
+    const code = runCli(allocator, .{
+        .io = std.testing.io,
+        .streams = .{ .stdin_fd = host.slave, .stdout_fd = host.slave, .stderr_fd = host.slave },
+        .base_dir = tmp.dir,
+        .workdir_basename_override = "demo",
+        .env_store = store.asStore(),
+        .backend = backend.asBackend(),
+        .policy_syncer = sync_stub.syncer(),
+        .session_runner = runner.runner(),
+    }, &.{ "perithek", "run", "--agent", "claude" });
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqual(@as(usize, 1), runner.calls);
+    try std.testing.expectEqual(@as(usize, 1), backend.list_calls);
+    try std.testing.expect(!runner.fresh_sandbox_seen);
 }
