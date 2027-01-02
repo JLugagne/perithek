@@ -266,7 +266,7 @@ pub const EditorModel = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {},
             };
-            model.captureBaseline() catch return error.OutOfMemory;
+            try model.captureBaseline();
             return model;
         }
 
@@ -290,9 +290,9 @@ pub const EditorModel = struct {
         local_owned = false;
         templates_owned = false;
         doc_owned = false;
-        model.captureBaseline() catch {
+        model.captureBaseline() catch |err| {
             model.deinit();
-            return error.OutOfMemory;
+            return err;
         };
         return model;
     }
@@ -385,7 +385,7 @@ pub const EditorModel = struct {
                 else => {},
             };
         }
-        model.captureBaseline() catch return error.OutOfMemory;
+        try model.captureBaseline();
         return model;
     }
 
@@ -421,7 +421,19 @@ pub const EditorModel = struct {
         };
     }
 
+    fn clearInherited(self: *EditorModel) void {
+        if (self.inherited_doc) |*old| {
+            old.deinit(self.allocator);
+            self.inherited_doc = null;
+        }
+        if (self.inherited_sidecar) |*old| {
+            old.deinit(self.allocator);
+            self.inherited_sidecar = null;
+        }
+    }
+
     fn loadInherited(self: *EditorModel) Error!void {
+        self.clearInherited();
         const tpl_name = self.template_name orelse return;
         const tdir = self.templates_dir orelse return;
         if (tdir.len == 0) return;
@@ -626,7 +638,10 @@ pub const EditorModel = struct {
         const old_local = std.Io.Dir.cwd().readFileAlloc(self.io, self.local_path, self.allocator, .limited(max_file_bytes)) catch |err| switch (err) {
             error.FileNotFound => null,
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ReadFailed,
+            else => {
+                self.setErrorMessage("failed to read existing sbxenv.yaml before save");
+                return error.ReadFailed;
+            },
         };
         defer if (old_local) |b| self.allocator.free(b);
 
@@ -653,7 +668,7 @@ pub const EditorModel = struct {
         self.file_on_disk = true;
         self.needs_initialization = false;
         self.dirty = false;
-        self.captureBaseline() catch return error.OutOfMemory;
+        try self.captureBaseline();
         try self.setNotice("Saved sbxenv.yaml and .perithek.yaml");
     }
 
@@ -1065,6 +1080,11 @@ pub const EditorModel = struct {
     pub fn setWorkspacePathValue(self: *EditorModel, value: []const u8) Error!void {
         if (value.len == 0) return self.fail(error.InvalidWorkspacePath, "workspace path is required");
         security.input.validateHostPath(value) catch return self.fail(error.InvalidWorkspacePath, "invalid workspace path");
+        const encloses = self.writableMountEnclosesCommandSecret(value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail(error.InvalidCommand, "could not verify command secret enclosure"),
+        };
+        if (encloses) return self.fail(error.CommandInsideWritableMount, "workspace encloses a declared command secret executable");
         if (self.workspaceClone()) {
             self.doc.setWorkspaceObject(self.allocator, value, true) catch |err| return mapCodecErr(err);
         } else {
@@ -1242,10 +1262,23 @@ pub const EditorModel = struct {
     /// @implements(FLD-EDT-001.I4#720e816e)
     pub fn addEnvVar(self: *EditorModel, key: []const u8, value: []const u8) Error!void {
         if (!validateEnvName(key)) return self.fail(error.InvalidEnvKey, "invalid env key (use [A-Za-z_][A-Za-z0-9_]*)");
-        security.input.validateHostPath(value) catch return self.fail(error.InvalidSecret, "invalid env value");
+        if (containsEnvControl(value)) return self.fail(error.InvalidSecret, "invalid env value");
         self.doc.setEnvVar(self.allocator, key, value) catch |err| return mapCodecErr(err);
         self.markDirty();
         self.clearError();
+    }
+
+    fn containsEnvControl(value: []const u8) bool {
+        var i: usize = 0;
+        while (i < value.len) : (i += 1) {
+            const b = value[i];
+            if (b < 0x20 or b == 0x7f) return true;
+            if (b == 0xC2 and i + 1 < value.len) {
+                const next = value[i + 1];
+                if (next >= 0x80 and next <= 0x9F) return true;
+            }
+        }
+        return false;
     }
 
     pub fn removeEnvVar(self: *EditorModel, key: []const u8) void {
@@ -1687,12 +1720,14 @@ pub const EditorModel = struct {
     pub fn linkTemplate(self: *EditorModel, filename: []const u8) Error!void {
         yaml_codec.validateTemplateFilename(filename) catch return self.fail(error.InvalidTemplate, "invalid template filename");
         if (self.templates_dir == null) return self.fail(error.InvalidTemplate, "templates directory is not configured");
-        self.sidecar.setTemplate(self.allocator, filename) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return self.fail(error.InvalidTemplate, "invalid template filename"),
+        const new_template_name = self.allocator.dupe(u8, filename) catch return error.OutOfMemory;
+        self.sidecar.setTemplate(self.allocator, filename) catch |err| {
+            self.allocator.free(new_template_name);
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return self.fail(error.InvalidTemplate, "invalid template filename");
         };
         if (self.template_name) |old| self.allocator.free(old);
-        self.template_name = self.allocator.dupe(u8, filename) catch return error.OutOfMemory;
+        self.template_name = new_template_name;
         self.template_mode = .override;
         self.doc.clearTemplate(self.allocator);
         self.loadInherited() catch |err| switch (err) {
@@ -1958,6 +1993,7 @@ pub const EditorModel = struct {
             else => return self.fail(error.InvalidMount, "host path does not exist"),
         };
         defer self.allocator.free(canonical);
+        security.input.validateCliFolderMountHostPath(canonical) catch return self.fail(error.InvalidMount, "invalid host path");
         var target_clean: ?[]const u8 = null;
         if (target) |t| {
             if (t.len > 0) {
@@ -2892,4 +2928,120 @@ test "FLD-EDT-001.I3 TUI-NAV-001.I8 cycles skills mode and pull policy backward"
     try expectEqualStrings("always", model.optionValue("pullPolicy").?);
     try model.cyclePullPolicyDirection(false);
     try expectEqualStrings("default", model.optionValue("pullPolicy").?);
+}
+
+test "REVIEW-BUG folders EditorModel.linkTemplate double-frees template_name on OOM" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/a.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/b.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".perithek.yaml", .data = "schemaVersion: \"1\"\ntemplate: \"a.yaml\"\n" });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, lp: []const u8, td: []const u8) !void {
+            var model = EditorModel.init(a, std.testing.io, .{ .local_path = lp, .templates_dir = td }) catch |err| return err;
+            defer model.deinit();
+            model.linkTemplate("b.yaml") catch |err| return err;
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ local_path, templates_dir });
+}
+
+test "REVIEW-BUG folders EditorModel setWorkspacePathValue bypasses command-secret containment" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws");
+    try tmp.dir.createDirPath(std.testing.io, "outside");
+    try writeExec(tmp.dir, "outside/tool", "#!/bin/true\n");
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const ws = try testAbsPath(&tmp, allocator, "ws");
+    defer allocator.free(ws);
+    const outside_tool = try testAbsPath(&tmp, allocator, "outside/tool");
+    defer allocator.free(outside_tool);
+    const root = try testAbsPath(&tmp, allocator, "");
+    defer allocator.free(root);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer model.deinit();
+    try model.setWorkspacePathValue(ws);
+    try model.addCommandSecret("svc", outside_tool, "5m");
+    try std.testing.expectError(error.CommandInsideWritableMount, model.setWorkspacePathValue(root));
+}
+
+test "REVIEW-BUG folders EditorModel.editMount skips canonical host path validation" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "safe");
+    try tmp.dir.createDirPath(std.testing.io, "bad:name");
+    try tmp.dir.symLink(std.testing.io, "bad:name", "link", .{});
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const safe = try testAbsPath(&tmp, allocator, "safe");
+    defer allocator.free(safe);
+    const link = try testAbsPath(&tmp, allocator, "link");
+    defer allocator.free(link);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer model.deinit();
+    try model.addMount(safe, null, true);
+    try std.testing.expectError(error.InvalidMount, model.addMount(link, null, true));
+    try std.testing.expectError(error.InvalidMount, model.editMount(0, link, null, true));
+}
+
+test "REVIEW-BUG folders EditorModel addEnvVar rejects valid empty and dash-leading values" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local_path });
+    defer model.deinit();
+    try model.addEnvVar("EMPTY", "");
+    try model.addEnvVar("FLAG", "-x");
+}
+
+test "REVIEW-BUG folders EditorModel loadInherited keeps stale template state when new template has no sidecar" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/a.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/a.perithek.yaml", .data = "schemaVersion: \"1\"\npolicies:\n  allow:\n    - a.example.com\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/b.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    var model = try EditorModel.init(allocator, std.testing.io, .{ .local_path = local_path, .templates_dir = templates_dir });
+    defer model.deinit();
+    try model.linkTemplate("a.yaml");
+    try std.testing.expect(model.inheritedPolicies() != null);
+    try model.linkTemplate("b.yaml");
+    try std.testing.expect(model.inheritedPolicies() == null);
+}
+
+test "REVIEW-BUG folders EditorModel.init reports invalid schema as OutOfMemory" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nports: bad\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    if (EditorModel.init(allocator, std.testing.io, .{ .local_path = local_path })) |model_const| {
+        var model = model_const;
+        model.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidPort, err);
+    }
 }

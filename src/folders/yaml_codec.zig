@@ -127,6 +127,8 @@ pub const SandboxOptions = struct {
     pull_policy: ?[]u8 = null,
     template: ?[]u8 = null,
     fuse: ?[]u8 = null,
+    gpu: ?[]u8 = null,
+    display: ?[]u8 = null,
 
     pub fn deinit(self: *SandboxOptions, allocator: std.mem.Allocator) void {
         if (self.cpus) |v| allocator.free(v);
@@ -136,6 +138,8 @@ pub const SandboxOptions = struct {
         if (self.pull_policy) |v| allocator.free(v);
         if (self.template) |v| allocator.free(v);
         if (self.fuse) |v| allocator.free(v);
+        if (self.gpu) |v| allocator.free(v);
+        if (self.display) |v| allocator.free(v);
         self.* = .{};
     }
 };
@@ -281,6 +285,8 @@ pub const Document = struct {
             .mapping => {},
             else => return error.MalformedYaml,
         }
+
+        try validateParsedWorkspaceMounts(allocator, &root);
 
         const document = Document{ .template = header, .root = root };
         header = null;
@@ -668,6 +674,10 @@ pub const Document = struct {
                 options.template = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
             } else if (std.mem.eql(u8, key, "fuse")) {
                 options.fuse = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "gpu")) {
+                options.gpu = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "display")) {
+                options.display = allocator.dupe(u8, scalar.text) catch return error.OutOfMemory;
             }
         }
         return options;
@@ -940,6 +950,8 @@ pub const Document = struct {
 /// @implements(FLD-STR-001.I5#a175150d)
 pub fn validateTemplateFilename(name: []const u8) Error!void {
     if (name.len == 0) return error.InvalidTemplateHeader;
+    if (!std.unicode.utf8ValidateSlice(name)) return error.InvalidTemplateHeader;
+    if (std.ascii.isWhitespace(name[0]) or std.ascii.isWhitespace(name[name.len - 1])) return error.InvalidTemplateHeader;
     if (std.mem.eql(u8, name, ".")) return error.InvalidTemplateHeader;
     if (std.mem.eql(u8, name, ".yaml") or std.mem.eql(u8, name, ".yml")) return error.InvalidTemplateHeader;
     if (name[0] == '-') return error.InvalidTemplateHeader;
@@ -1718,6 +1730,9 @@ fn newStringScalar(allocator: std.mem.Allocator, text: []const u8) Error!Value {
 fn emitValueToDoc(doc: *c.yaml_document_t, value: *const Value) Error!c_int {
     switch (value.*) {
         .scalar => |s| {
+            if (!std.unicode.utf8ValidateSlice(s.text) or !std.unicode.utf8ValidateSlice(s.tag)) {
+                return error.SerializationFailed;
+            }
             const len = std.math.cast(c_int, s.text.len) orelse return error.SerializationFailed;
             const ptr: [*c]const c.yaml_char_t = if (s.text.len == 0) "" else s.text.ptr;
             const id = c.yaml_document_add_scalar(doc, s.tag.ptr, ptr, len, scalarStyleToC(s.style));
@@ -1725,6 +1740,7 @@ fn emitValueToDoc(doc: *c.yaml_document_t, value: *const Value) Error!c_int {
             return id;
         },
         .sequence => |seq| {
+            if (!std.unicode.utf8ValidateSlice(seq.tag)) return error.SerializationFailed;
             const id = c.yaml_document_add_sequence(doc, seq.tag.ptr, sequenceStyleToC(seq.style));
             if (id == 0) return error.OutOfMemory;
             for (seq.items.items) |*item| {
@@ -1734,6 +1750,7 @@ fn emitValueToDoc(doc: *c.yaml_document_t, value: *const Value) Error!c_int {
             return id;
         },
         .mapping => |map| {
+            if (!std.unicode.utf8ValidateSlice(map.tag)) return error.SerializationFailed;
             const id = c.yaml_document_add_mapping(doc, map.tag.ptr, mappingStyleToC(map.style));
             if (id == 0) return error.OutOfMemory;
             for (map.pairs.items) |*pair| {
@@ -1838,10 +1855,33 @@ fn parseMountsInto(allocator: std.mem.Allocator, value: *const Value, out: *std.
     }
 }
 
+fn validateParsedWorkspaceMounts(allocator: std.mem.Allocator, root: *const Value) Error!void {
+    const map = asMappingConst(root) orelse return;
+    const value = mappingGetConst(map, "additionalWorkspaces") orelse return;
+    var mounts: std.ArrayList(Mount) = .empty;
+    defer {
+        for (mounts.items) |*mount| mount.deinit(allocator);
+        mounts.deinit(allocator);
+    }
+    try parseMountsInto(allocator, value, &mounts);
+}
+
 fn parseMountEntry(allocator: std.mem.Allocator, value: *const Value) Error!Mount {
     switch (value.*) {
         .scalar => |s| return parseShorthandMount(allocator, s.text),
         .mapping => |*map| {
+            for (map.pairs.items) |*pair| {
+                const key = switch (pair.key) {
+                    .scalar => |s| s.text,
+                    else => return error.InvalidWorkspaceMount,
+                };
+                if (!std.mem.eql(u8, key, "path") and
+                    !std.mem.eql(u8, key, "target") and
+                    !std.mem.eql(u8, key, "readOnly"))
+                {
+                    return error.InvalidWorkspaceMount;
+                }
+            }
             const path_value = mappingGetConst(map, "path") orelse return error.InvalidWorkspaceMount;
             const path_text = switch (path_value.*) {
                 .scalar => |s| s.text,
@@ -3307,4 +3347,33 @@ test "FLD-STR-001.I8 OOM: structured codec parse serialize setters and fixture n
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, FixtureRunner.run, .{full});
+}
+
+test "REVIEW-BUG folders mount parser ignores unknown keys silently flipping readonly" {
+    const input = "schemaVersion: 1\nadditionalWorkspaces:\n  - path: /host/data\n    readonly: true\n    extra: keep\n";
+    if (Document.parse(std.testing.allocator, input)) |doc_const| {
+        var doc = doc_const;
+        defer doc.deinit(std.testing.allocator);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidWorkspaceMount, err);
+    }
+}
+
+test "REVIEW-BUG folders validateTemplateFilename accepts invalid UTF-8 and whitespace" {
+    try std.testing.expectError(error.InvalidTemplateHeader, validateTemplateFilename("bad\xff.yaml"));
+    try std.testing.expectError(error.InvalidTemplateHeader, validateTemplateFilename(" team.yaml "));
+}
+
+test "REVIEW-BUG folders serializer reports invalid UTF-8 scalar as OutOfMemory" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initEmpty(allocator);
+    defer doc.deinit(allocator);
+    try doc.setAgent(allocator, "bad\xffagent");
+    try std.testing.expectError(error.SerializationFailed, doc.serialize(allocator));
+}
+
+test "REVIEW-BUG folders SandboxOptions omits gpu and display fields" {
+    try std.testing.expect(@hasField(SandboxOptions, "gpu"));
+    try std.testing.expect(@hasField(SandboxOptions, "display"));
 }

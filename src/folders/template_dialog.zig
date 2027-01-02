@@ -43,6 +43,7 @@ pub const Key = union(enum) {
 };
 
 fn mapVaxisKey(vkey: vaxis.Key) ?Key {
+    if (vkey.mods.ctrl or vkey.mods.alt or vkey.mods.super or vkey.mods.meta) return null;
     if (vkey.codepoint == vaxis.Key.up) return .up;
     if (vkey.codepoint == vaxis.Key.down) return .down;
     if (vkey.codepoint == vaxis.Key.page_up) return .page_up;
@@ -116,6 +117,7 @@ pub const Dialog = struct {
             .discovery = discovery,
             .render_arena = std.heap.ArenaAllocator.init(allocator),
         };
+        errdefer dialog.deinit();
         if (dialog.discovery.items.len > 0) {
             dialog.selected = 0;
             dialog.mode = defaultModeFor(&dialog.discovery.items[0]);
@@ -2056,4 +2058,32 @@ test "FLD-TPL-001.I3 TUI-NAV-001.I8 template dialog parses CSI Z, maps vaxis Shi
         dialog.handleVaxisKey(std.testing.io, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .daemon_event),
     );
     try std.testing.expectEqual(templates.Mode.override, dialog.mode);
+}
+
+test "REVIEW-BUG folders template dialog mapVaxisKey treats modified characters as plain actions" {
+    try std.testing.expect(mapVaxisKey(.{ .codepoint = 'e', .mods = .{ .ctrl = true } }) == null);
+}
+
+test "REVIEW-BUG folders template dialog init leaks discovery on OOM" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/alpha.yaml",
+        .data = "schemaVersion: 1\nworkspace: .\nkits:\n  - go\n",
+    });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const agents = [_][]const u8{ "claude", "opencode" };
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, td: []const u8, ags: []const []const u8) !void {
+            var dialog = Dialog.init(a, std.testing.io, .{
+                .templates_dir = td,
+                .agents = ags,
+            }) catch |err| return err;
+            defer dialog.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ templates_dir, &agents });
 }

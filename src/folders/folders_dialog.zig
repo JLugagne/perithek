@@ -5,6 +5,7 @@ const terminal = @import("terminal");
 const tui = @import("tui");
 const vaxis = @import("vaxis");
 const branch_store = @import("store.zig");
+const sidecar_mod = @import("sidecar.zig");
 const yaml_codec = @import("yaml_codec.zig");
 const recreate = @import("recreate.zig");
 
@@ -399,7 +400,12 @@ pub const FoldersDialog = struct {
         errdefer freeMounts(allocator, local_mounts);
 
         var merged_doc: yaml_codec.Document = undefined;
-        if (local_doc.templateFilename()) |filename| {
+        const resolved_template = sidecar_mod.resolveTemplateFilename(allocator, self.io, self.local_path, local_doc.templateFilename()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MalformedEnvironment,
+        };
+        defer if (resolved_template) |tpl| allocator.free(tpl);
+        if (resolved_template) |filename| {
             yaml_codec.validateTemplateFilename(filename) catch return error.MalformedEnvironment;
             const templates_dir = self.templates_dir orelse return error.TemplateUnavailable;
             const template_path = joinTemplatePath(allocator, templates_dir, filename) catch return error.OutOfMemory;
@@ -4382,4 +4388,35 @@ test "FLD-REC-001.I1 TUI-NAV-001.I8 FoldersDialog Shift+Tab reverse-cycles mount
     );
     try std.testing.expectEqual(Layer.add_form, dialog.layer);
     try std.testing.expectEqual(AddField.host_path, dialog.form.field);
+}
+
+test "REVIEW-BUG folders dialog ignores sidecar .perithek.yaml template links" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.createDirPath(std.testing.io, "inherited_dir");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nadditionalWorkspaces:\n  - path: /host/inherited\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"team.yaml\"\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    var dialog = try FoldersDialog.init(allocator, std.testing.io, "demo", .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+    });
+    defer dialog.deinit();
+    try dialog.refresh();
+    try std.testing.expectEqual(@as(usize, 1), dialog.inherited_mounts.len);
 }

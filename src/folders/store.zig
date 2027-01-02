@@ -120,7 +120,7 @@ pub const Store = struct {
         allocator: std.mem.Allocator,
         request: terminal.cli.WriteLocalRequest,
     ) Error!void {
-        const canonical_mounts = try canonicalizeRequestMounts(allocator, io, request.additional_workspaces);
+        const canonical_mounts = try canonicalizeRequestMountsForLocal(allocator, io, request.local_path, request.additional_workspaces);
         defer {
             for (canonical_mounts) |*m| m.deinit(allocator);
             allocator.free(canonical_mounts);
@@ -167,7 +167,7 @@ pub const Store = struct {
 
         const yaml_bytes = doc.serialize(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.WriteFailed,
+            else => return error.MalformedEnvironment,
         };
         defer allocator.free(yaml_bytes);
 
@@ -227,8 +227,16 @@ const env_store_vtable = terminal.cli.EnvStore.VTable{
 fn mapWriteCodecError(err: yaml_codec.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.MalformedYaml, error.InvalidWorkspaceMount, error.InvalidSecret => error.MalformedEnvironment,
-        else => error.WriteFailed,
+        error.MalformedYaml,
+        error.InvalidTemplateHeader,
+        error.InvalidWorkspaceMount,
+        error.InvalidSecret,
+        error.InvalidSandboxOptions,
+        error.InvalidPort,
+        error.InvalidKit,
+        error.InvalidMcpServer,
+        => error.MalformedEnvironment,
+        error.SerializationFailed => error.WriteFailed,
     };
 }
 
@@ -322,15 +330,25 @@ fn convertSnapshotMount(
 fn canonicalizeOneMount(
     allocator: std.mem.Allocator,
     io: std.Io,
+    base_dir: []const u8,
     mount: terminal.cli.WorkspaceMount,
 ) Error!yaml_codec.Mount {
     // @implements(FLD-STR-001.I7#bf29ba59)
     security.input.validateCliFolderMountHostPath(mount.path) catch return error.WriteFailed;
+    var resolved_path: ?[]u8 = null;
+    defer if (resolved_path) |value| allocator.free(value);
+    const path_to_resolve: []const u8 = if (std.fs.path.isAbsolute(mount.path))
+        mount.path
+    else blk: {
+        const resolved = std.fs.path.resolveAlloc(allocator, &.{ base_dir, mount.path }) catch return error.OutOfMemory;
+        resolved_path = resolved;
+        break :blk resolved;
+    };
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = if (std.fs.path.isAbsolute(mount.path))
-        std.Io.Dir.realPathFileAbsolute(io, mount.path, &real_buf) catch return error.WriteFailed
+    const n = if (std.fs.path.isAbsolute(path_to_resolve))
+        std.Io.Dir.realPathFileAbsolute(io, path_to_resolve, &real_buf) catch return error.WriteFailed
     else
-        std.Io.Dir.cwd().realPathFile(io, mount.path, &real_buf) catch return error.WriteFailed;
+        std.Io.Dir.cwd().realPathFile(io, path_to_resolve, &real_buf) catch return error.WriteFailed;
     const canonical = real_buf[0..n];
     security.input.validateCliFolderMountHostPath(canonical) catch return error.WriteFailed;
 
@@ -351,10 +369,10 @@ fn canonicalizeOneMount(
     };
 }
 
-/// Canonicalizes and validates CLI `additionalWorkspaces` mappings for atomic persistence.
-pub fn canonicalizeRequestMounts(
+fn canonicalizeRequestMountsWithBase(
     allocator: std.mem.Allocator,
     io: std.Io,
+    base_dir: []const u8,
     mounts: []const terminal.cli.WorkspaceMount,
 ) Error![]yaml_codec.Mount {
     var out: std.ArrayList(yaml_codec.Mount) = .empty;
@@ -363,13 +381,35 @@ pub fn canonicalizeRequestMounts(
         out.deinit(allocator);
     }
     for (mounts) |mount| {
-        var canonical = try canonicalizeOneMount(allocator, io, mount);
+        var canonical = try canonicalizeOneMount(allocator, io, base_dir, mount);
         out.append(allocator, canonical) catch |err| {
             canonical.deinit(allocator);
             return err;
         };
     }
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
+/// Canonicalizes CLI `additionalWorkspaces` mappings, resolving relative host
+/// paths against the directory containing `local_path`.
+pub fn canonicalizeRequestMountsForLocal(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    local_path: []const u8,
+    mounts: []const terminal.cli.WorkspaceMount,
+) Error![]yaml_codec.Mount {
+    const dirname = std.fs.path.dirname(local_path) orelse ".";
+    const base_dir = if (dirname.len == 0) "." else dirname;
+    return canonicalizeRequestMountsWithBase(allocator, io, base_dir, mounts);
+}
+
+/// Canonicalizes and validates CLI `additionalWorkspaces` mappings for atomic persistence.
+pub fn canonicalizeRequestMounts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mounts: []const terminal.cli.WorkspaceMount,
+) Error![]yaml_codec.Mount {
+    return canonicalizeRequestMountsWithBase(allocator, io, ".", mounts);
 }
 
 /// Writes `bytes` atomically (`tmp` + fsync + rename) honoring test fault hooks.
@@ -1014,4 +1054,44 @@ test "FLD-POL-001.I4 writeLocal leaves sbxenv clean and does not touch sidecar p
     const sidecar_after = try tmp.dir.readFileAlloc(std.testing.io, ".perithek.yaml", allocator, .limited(1024 * 1024));
     defer allocator.free(sidecar_after);
     try std.testing.expectEqualStrings(sidecar_text, sidecar_after);
+}
+
+test "REVIEW-BUG folders relative mount resolves against process cwd instead of local_path directory" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "project/relmount_review");
+    const local_path = try testAbsPath(&tmp, allocator, "project/sbxenv.yaml");
+    defer allocator.free(local_path);
+    const mount_path = try testAbsPath(&tmp, allocator, "project/relmount_review");
+    defer allocator.free(mount_path);
+    const store_inst = Store{};
+    try store_inst.writeLocal(std.testing.io, allocator, .{
+        .local_path = local_path,
+        .agent = "claude",
+        .derived_name = "demo",
+        .additional_workspaces = &.{.{ .path = "relmount_review" }},
+    });
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, local_path, allocator, .limited(65536));
+    defer allocator.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, mount_path) != null);
+}
+
+test "REVIEW-BUG folders writeLocal maps invalid schema serialization to WriteFailed" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\nports:\n  - sandbox: 99999\n",
+    });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const store_inst = Store{};
+    try std.testing.expectError(error.MalformedEnvironment, store_inst.writeLocal(std.testing.io, allocator, .{
+        .local_path = local_path,
+        .agent = "claude",
+        .derived_name = "demo",
+        .additional_workspaces = &.{},
+    }));
 }

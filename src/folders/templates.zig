@@ -3,6 +3,7 @@ const security = @import("security");
 const sandbox = @import("sandbox");
 const terminal = @import("terminal");
 const store = @import("store.zig");
+const sidecar_mod = @import("sidecar.zig");
 const yaml_codec = @import("yaml_codec.zig");
 
 /// Materialization mode for a selected startup template candidate (`FLD-TPL-001`).
@@ -328,9 +329,83 @@ pub const Materialized = struct {
 fn mapCodecError(err: yaml_codec.Error) MaterializeError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.MalformedYaml => error.MalformedTemplate,
+        error.MalformedYaml,
+        error.InvalidTemplateHeader,
+        error.InvalidWorkspaceMount,
+        error.InvalidSecret,
+        error.InvalidSandboxOptions,
+        error.InvalidPort,
+        error.InvalidKit,
+        error.InvalidMcpServer,
+        => error.MalformedTemplate,
+        error.SerializationFailed => error.WriteFailed,
+    };
+}
+
+fn mapSidecarUpdateError(err: sidecar_mod.Error) MaterializeError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidTemplate => error.InvalidTemplate,
         else => error.WriteFailed,
     };
+}
+
+const SidecarUpdate = struct {
+    state: ?sidecar_mod.Sidecar = null,
+    bytes: ?[]u8 = null,
+    path: ?[]u8 = null,
+    delete_file: bool = false,
+    allocator: std.mem.Allocator,
+    state_owned: bool = false,
+
+    fn deinit(self: *SidecarUpdate) void {
+        const allocator = self.allocator;
+        if (self.bytes) |bytes| allocator.free(bytes);
+        if (self.path) |path| allocator.free(path);
+        self.bytes = null;
+        self.path = null;
+        self.delete_file = false;
+        if (self.state_owned) {
+            if (self.state) |*state| state.deinit(allocator);
+            self.state = null;
+            self.state_owned = false;
+        }
+    }
+};
+
+fn prepareSidecarUpdate(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    local_path: []const u8,
+    mode: Mode,
+    template_filename: ?[]const u8,
+) sidecar_mod.Error!SidecarUpdate {
+    var update = SidecarUpdate{ .allocator = allocator };
+    errdefer update.deinit();
+    var loaded = try sidecar_mod.readLocal(io, allocator, local_path);
+    if (loaded) |state| {
+        update.state = state;
+        loaded = null;
+        update.state_owned = true;
+    }
+    if (mode == .override) {
+        if (!update.state_owned) {
+            update.state = sidecar_mod.Sidecar.initEmpty();
+            update.state_owned = true;
+        }
+        try update.state.?.setTemplate(allocator, template_filename.?);
+        update.bytes = try update.state.?.serialize(allocator);
+        update.path = try sidecar_mod.sidecarPath(allocator, local_path);
+    } else if (update.state_owned) {
+        update.state.?.clearTemplate(allocator);
+        if (update.state.?.isActive()) {
+            update.bytes = try update.state.?.serialize(allocator);
+        } else {
+            update.delete_file = true;
+        }
+        update.path = try sidecar_mod.sidecarPath(allocator, local_path);
+    }
+    return update;
 }
 
 fn loadCopyDocument(
@@ -393,9 +468,10 @@ pub fn materialize(
         template_filename = filename;
     }
 
-    const canonical_mounts = store.canonicalizeRequestMounts(
+    const canonical_mounts = store.canonicalizeRequestMountsForLocal(
         allocator,
         io,
+        options.local_path,
         options.additional_workspaces,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -421,37 +497,69 @@ pub fn materialize(
     doc.setSchemaVersion(allocator, "1") catch |err| return mapCodecError(err);
     doc.setAgent(allocator, options.agent) catch |err| return mapCodecError(err);
     doc.setName(allocator, resolved_name.slice()) catch |err| return mapCodecError(err);
-    doc.setWorkspace(allocator, ".") catch |err| return mapCodecError(err);
+    if (doc.workspaceClone()) {
+        doc.setWorkspaceObject(allocator, ".", true) catch |err| return mapCodecError(err);
+    } else {
+        doc.setWorkspace(allocator, ".") catch |err| return mapCodecError(err);
+    }
     doc.addWorkspaces(allocator, canonical_mounts) catch |err| return mapCodecError(err);
     doc.setWritableEnvFilesFalse(allocator) catch |err| return mapCodecError(err);
 
     const yaml_bytes = doc.serialize(allocator) catch |err| return mapCodecError(err);
     defer allocator.free(yaml_bytes);
 
+    const path_count: usize = if (options.mode == .override) 2 else 1;
+    const env_paths = allocator.alloc([]u8, path_count) catch return error.OutOfMemory;
+    var filled_paths: usize = 0;
+    errdefer {
+        for (env_paths[0..filled_paths]) |path| allocator.free(path);
+        allocator.free(env_paths);
+    }
+    if (options.mode == .override) {
+        const templates_dir = options.templates_dir.?;
+        env_paths[0] = joinSlashPath(allocator, templates_dir, template_filename.?) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        filled_paths = 1;
+        env_paths[1] = allocator.dupe(u8, options.local_path) catch return error.OutOfMemory;
+        filled_paths = 2;
+    } else {
+        env_paths[0] = allocator.dupe(u8, options.local_path) catch return error.OutOfMemory;
+        filled_paths = 1;
+    }
+
+    var sidecar_scratch: [256 * 1024]u8 = undefined;
+    var scratch_fba = std.heap.FixedBufferAllocator.init(&sidecar_scratch);
+    var sidecar_update: SidecarUpdate = undefined;
+    if (options.mode == .override) {
+        sidecar_update = prepareSidecarUpdate(io, allocator, options.local_path, .override, template_filename.?) catch |err| return mapSidecarUpdateError(err);
+    } else {
+        if (prepareSidecarUpdate(io, scratch_fba.allocator(), options.local_path, .copy, null)) |update| {
+            sidecar_update = update;
+        } else |err| switch (err) {
+            error.OutOfMemory => {
+                sidecar_update = prepareSidecarUpdate(io, allocator, options.local_path, .copy, null) catch |err2| return mapSidecarUpdateError(err2);
+            },
+            else => return mapSidecarUpdateError(err),
+        }
+    }
+    defer sidecar_update.deinit();
+
     store.atomicWrite(io, allocator, options.local_path, yaml_bytes, options.hooks) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.WriteFailed,
     };
 
-    if (options.mode == .override) {
-        const templates_dir = options.templates_dir.?;
-        const joined = try joinSlashPath(allocator, templates_dir, template_filename.?);
-        errdefer allocator.free(joined);
-        const paths = allocator.alloc([]u8, 2) catch return error.OutOfMemory;
-        errdefer allocator.free(paths);
-        paths[0] = joined;
-        paths[1] = allocator.dupe(u8, options.local_path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+    if (sidecar_update.bytes) |bytes| {
+        sidecar_mod.atomicWrite(io, allocator, sidecar_update.path.?, bytes, options.hooks) catch |err| return mapSidecarUpdateError(err);
+    } else if (sidecar_update.delete_file) {
+        std.Io.Dir.cwd().deleteFile(io, sidecar_update.path.?) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.WriteFailed,
         };
-        return .{ .env_paths = paths };
     }
 
-    const paths = allocator.alloc([]u8, 1) catch return error.OutOfMemory;
-    errdefer allocator.free(paths);
-    paths[0] = allocator.dupe(u8, options.local_path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    return .{ .env_paths = paths };
+    return .{ .env_paths = env_paths };
 }
 
 fn testAbsPath(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, sub: []const u8) ![]u8 {
@@ -1035,4 +1143,158 @@ test "FLD-TPL-001 OOM: discovery and materialization clean up on allocation fail
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.overrideFn, .{ local_path, templates_dir, &mounts });
     tmp.dir.deleteFile(std.testing.io, "sbxenv.yaml") catch {};
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.copyMinimalFn, .{ local_path, templates_dir });
+}
+
+test "REVIEW-BUG folders override materialize does not persist sidecar template link" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n",
+    });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var discovery = try discover(allocator, std.testing.io, templates_dir, "");
+    defer discovery.deinit(allocator);
+    var candidate: ?*const Candidate = null;
+    for (discovery.items) |*item| {
+        if (item.kind == .template_dir) candidate = item;
+    }
+    const chosen = candidate orelse return error.TestUnexpectedResult;
+    var materialized = try materialize(allocator, std.testing.io, .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+        .candidate = chosen,
+        .mode = .override,
+        .agent = "claude",
+        .workdir_basename = "demo",
+    });
+    defer materialized.deinit(allocator);
+    tmp.dir.access(std.testing.io, ".perithek.yaml", .{}) catch return error.TestUnexpectedResult;
+    const side_text = try tmp.dir.readFileAlloc(std.testing.io, ".perithek.yaml", allocator, .limited(65536));
+    defer allocator.free(side_text);
+    try std.testing.expect(std.mem.indexOf(u8, side_text, "team.yaml") != null);
+}
+
+test "REVIEW-BUG folders override materialize ignores stale sidecar template link" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/team.yaml",
+        .data = "schemaVersion: 1\nname: new-name\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/old.yaml",
+        .data = "schemaVersion: 1\nname: old-name\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"old.yaml\"\n",
+    });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var discovery = try discover(allocator, std.testing.io, templates_dir, "");
+    defer discovery.deinit(allocator);
+    var candidate: ?*const Candidate = null;
+    for (discovery.items) |*item| {
+        if (item.kind == .template_dir and std.mem.eql(u8, item.display_name, "team.yaml")) candidate = item;
+    }
+    const chosen = candidate orelse return error.TestUnexpectedResult;
+    var materialized = try materialize(allocator, std.testing.io, .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+        .candidate = chosen,
+        .mode = .override,
+        .agent = "claude",
+        .workdir_basename = "demo",
+    });
+    defer materialized.deinit(allocator);
+    const store_inst = store.Store{};
+    var snap = try store_inst.readMerged(std.testing.io, allocator, local_path, templates_dir);
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), snap.env_paths.len);
+    try std.testing.expect(std.mem.endsWith(u8, snap.env_paths[0], "/team.yaml"));
+}
+
+test "REVIEW-BUG folders copy materialize leaves stale sidecar template link" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "templates/old.yaml",
+        .data = "schemaVersion: 1\nname: old-name\nagent: claude\nworkspace: .\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".perithek.yaml",
+        .data = "schemaVersion: \"1\"\ntemplate: \"old.yaml\"\n",
+    });
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var discovery = try discover(allocator, std.testing.io, templates_dir, "");
+    defer discovery.deinit(allocator);
+    var candidate: ?*const Candidate = null;
+    for (discovery.items) |*item| {
+        if (item.kind == .minimal_blank) candidate = item;
+    }
+    const chosen = candidate orelse return error.TestUnexpectedResult;
+    var materialized = try materialize(allocator, std.testing.io, .{
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+        .candidate = chosen,
+        .mode = .copy,
+        .agent = "claude",
+        .workdir_basename = "demo",
+    });
+    defer materialized.deinit(allocator);
+    const store_inst = store.Store{};
+    var snap = try store_inst.readMerged(std.testing.io, allocator, local_path, templates_dir);
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), snap.env_paths.len);
+}
+
+test "REVIEW-BUG folders copy materialize destroys object-form workspace.clone" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "home/.sbxenv.yaml",
+        .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace:\n  path: source-ws\n  clone: true\n",
+    });
+    const home = try testAbsPath(&tmp, allocator, "home");
+    defer allocator.free(home);
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var discovery = try discover(allocator, std.testing.io, null, home);
+    defer discovery.deinit(allocator);
+    var candidate: ?*const Candidate = null;
+    for (discovery.items) |*item| {
+        if (item.kind == .home) candidate = item;
+    }
+    const chosen = candidate orelse return error.TestUnexpectedResult;
+    var materialized = try materialize(allocator, std.testing.io, .{
+        .local_path = local_path,
+        .candidate = chosen,
+        .mode = .copy,
+        .agent = "claude",
+        .workdir_basename = "app",
+    });
+    defer materialized.deinit(allocator);
+    const bytes = try tmp.dir.readFileAlloc(std.testing.io, "sbxenv.yaml", allocator, .limited(65536));
+    defer allocator.free(bytes);
+    var doc = try yaml_codec.Document.parse(allocator, bytes);
+    defer doc.deinit(allocator);
+    try std.testing.expect(std.mem.eql(u8, doc.primaryWorkspace() orelse "", "."));
+    try std.testing.expect(doc.workspaceClone());
 }

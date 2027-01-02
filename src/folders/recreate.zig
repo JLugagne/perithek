@@ -116,6 +116,7 @@ pub const State = struct {
     }
 
     pub fn setErrorFmt(self: *State, comptime fmt: []const u8, args: anytype) void {
+        self.clearError();
         const raw = std.fmt.allocPrint(self.allocator, fmt, args) catch return;
         defer self.allocator.free(raw);
         self.setErrorText(raw);
@@ -476,7 +477,7 @@ pub fn writeLocalMounts(
     var doc = yaml_codec.Document.parse(allocator, bytes) catch |err| return mapCodecError(err);
     defer doc.deinit(allocator);
 
-    const canonical = branch_store.canonicalizeRequestMounts(allocator, io, mounts) catch |err| return mapStoreError(err);
+    const canonical = branch_store.canonicalizeRequestMountsForLocal(allocator, io, local_path, mounts) catch |err| return mapStoreError(err);
     defer {
         for (canonical) |*mount| mount.deinit(allocator);
         if (canonical.len > 0) allocator.free(canonical);
@@ -719,4 +720,16 @@ test "FLD-REC-001.E2 writeLocalMounts surfaces injected atomic write faults" {
     const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, local_path, allocator, .limited(1024 * 1024));
     defer allocator.free(after);
     try expectEqualStrings(original, after);
+}
+
+test "REVIEW-BUG folders recreate setErrorFmt keeps stale error text on OOM" {
+    var state = State.init(std.testing.allocator);
+    defer state.deinit();
+    state.setErrorText("old error");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    state.allocator = failing.allocator();
+    state.setErrorFmt("new {d}", .{2});
+    if (state.error_text) |text| {
+        try std.testing.expect(!std.mem.eql(u8, text, "old error"));
+    }
 }

@@ -594,18 +594,39 @@ pub const EditorDialog = struct {
         }
     }
 
+    fn syncTemplateModeForSelection(self: *EditorDialog) void {
+        self.template_mode = if (self.selectedTemplate()) |cand|
+            (if (cand.kind == .template_dir) .override else .copy)
+        else
+            .copy;
+    }
+
     fn handleTemplateInitKey(self: *EditorDialog, key: Key) Error!void {
         const discovery = &(self.template_discovery orelse return);
         switch (key) {
             .up => {
-                if (self.template_selected > 0) self.template_selected -= 1;
+                if (self.template_selected > 0) {
+                    self.template_selected -= 1;
+                    self.syncTemplateModeForSelection();
+                }
             },
             .down => {
-                if (self.template_selected + 1 < discovery.items.len) self.template_selected += 1;
+                if (self.template_selected + 1 < discovery.items.len) {
+                    self.template_selected += 1;
+                    self.syncTemplateModeForSelection();
+                }
             },
-            .page_up => self.template_selected = 0,
+            .page_up => {
+                if (self.template_selected != 0) {
+                    self.template_selected = 0;
+                    self.syncTemplateModeForSelection();
+                }
+            },
             .page_down => {
-                if (discovery.items.len > 0) self.template_selected = discovery.items.len - 1;
+                if (discovery.items.len > 0 and self.template_selected != discovery.items.len - 1) {
+                    self.template_selected = discovery.items.len - 1;
+                    self.syncTemplateModeForSelection();
+                }
             },
             .tab, .backtab => {
                 if (self.selectedTemplate()) |cand| {
@@ -626,10 +647,16 @@ pub const EditorDialog = struct {
             },
             .char => |ch| switch (ch) {
                 'j' => {
-                    if (self.template_selected + 1 < discovery.items.len) self.template_selected += 1;
+                    if (self.template_selected + 1 < discovery.items.len) {
+                        self.template_selected += 1;
+                        self.syncTemplateModeForSelection();
+                    }
                 },
                 'k' => {
-                    if (self.template_selected > 0) self.template_selected -= 1;
+                    if (self.template_selected > 0) {
+                        self.template_selected -= 1;
+                        self.syncTemplateModeForSelection();
+                    }
                 },
                 else => {},
             },
@@ -839,13 +866,9 @@ pub const EditorDialog = struct {
                 return;
             },
             .ctrl_q => {
-                if (!self.session_mode) {
-                    if (self.model.isDirty()) {
-                        self.layer = .unsaved_guard;
-                        self.close_after_save = true;
-                    } else {
-                        self.close_requested = true;
-                    }
+                if (self.model.isDirty()) {
+                    self.layer = .unsaved_guard;
+                    if (!self.session_mode) self.close_after_save = true;
                 } else {
                     self.close_requested = true;
                 }
@@ -1132,7 +1155,12 @@ pub const EditorDialog = struct {
                         self.close_after_save = true;
                         try self.handleSave();
                     } else {
-                        self.model.saveAll() catch {};
+                        self.model.saveAll() catch {
+                            if (self.model.inlineError() == null) {
+                                self.model.failExternal("failed to save sbxenv.yaml");
+                            }
+                            return;
+                        };
                         if (self.model.inlineError() == null) {
                             self.layer = .editor;
                             self.close_requested = true;
@@ -1316,7 +1344,11 @@ pub const EditorDialog = struct {
     fn handleSave(self: *EditorDialog) Error!void {
         self.model.clearFeedback();
         if (!self.session_mode) {
-            self.model.saveAll() catch {};
+            self.model.saveAll() catch {
+                if (self.model.inlineError() == null) self.model.failExternal("failed to save sbxenv.yaml");
+                self.close_after_save = false;
+                return;
+            };
             if (self.model.inlineError() == null and self.close_after_save) {
                 self.close_requested = true;
                 self.close_after_save = false;
@@ -1326,7 +1358,11 @@ pub const EditorDialog = struct {
         const change = self.model.changeKind();
         switch (change) {
             .none => {
-                self.model.saveAll() catch {};
+                self.model.saveAll() catch {
+                    if (self.model.inlineError() == null) self.model.failExternal("failed to save sbxenv.yaml");
+                    self.close_after_save = false;
+                    return;
+                };
                 if (self.model.inlineError() == null) {
                     self.layer = .editor;
                     if (self.close_after_save) {
@@ -1337,6 +1373,8 @@ pub const EditorDialog = struct {
             },
             .policy_only => {
                 self.model.saveSidecarOnly() catch {
+                    if (self.model.inlineError() == null) self.model.failExternal("failed to save .perithek.yaml");
+                    self.close_after_save = false;
                     self.layer = .editor;
                     return;
                 };
@@ -4589,4 +4627,71 @@ test "FLD-EDT-001.I3 Network lists effective sbx rules read-only with default ki
     try expectEqual(@as(usize, 3), dialog.model.effectivePolicyCount());
     try expectEqual(@as(usize, 5), dialog.model.rowCount());
     try expectEqual(@as(usize, 3), fake.policy_list_calls);
+}
+
+test "REVIEW-BUG folders template-init candidate change keeps stale override mode" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "templates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "templates/a.yaml", .data = "schemaVersion: 1\nagent: claude\nworkspace: .\n" });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    const templates_dir = try testAbsPath(&tmp, allocator, "templates");
+    defer allocator.free(templates_dir);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local_path,
+        .templates_dir = templates_dir,
+        .workdir_basename = "app",
+    });
+    defer dialog.deinit();
+    try std.testing.expectEqual(Layer.template_init, dialog.layer);
+    try std.testing.expectEqual(templates.Mode.override, dialog.template_mode);
+    try dialog.handleKey(.down, .host_user_key, null);
+    try std.testing.expectEqual(templates.Mode.copy, dialog.template_mode);
+}
+
+test "REVIEW-BUG folders unsaved guard closes editor when saveAll fails without inline error" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local_path,
+        .workdir_basename = "app",
+    });
+    defer dialog.deinit();
+    try dialog.model.setOptionValue("cpus", "4");
+    try tmp.dir.deleteFile(std.testing.io, "sbxenv.yaml");
+    try tmp.dir.createDirPath(std.testing.io, "sbxenv.yaml");
+    try dialog.handleKey(.escape, .host_user_key, null);
+    try std.testing.expectEqual(Layer.unsaved_guard, dialog.layer);
+    try dialog.handleKey(.{ .char = 's' }, .host_user_key, null);
+    try std.testing.expectEqual(Layer.unsaved_guard, dialog.layer);
+    try std.testing.expect(!dialog.close_requested);
+    try std.testing.expect(dialog.model.inlineError() != null);
+}
+
+test "REVIEW-BUG folders session Ctrl+Q closes dirty editor without unsaved guard" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sbxenv.yaml", .data = "schemaVersion: 1\nname: demo\nagent: claude\nworkspace: .\n" });
+    const local_path = try testAbsPath(&tmp, allocator, "sbxenv.yaml");
+    defer allocator.free(local_path);
+    var dialog = try EditorDialog.init(allocator, std.testing.io, .{
+        .io = std.testing.io,
+        .local_path = local_path,
+        .workdir_basename = "app",
+        .session_mode = true,
+    });
+    defer dialog.deinit();
+    try dialog.model.setOptionValue("cpus", "4");
+    try dialog.handleKey(.ctrl_q, .host_user_key, null);
+    try std.testing.expectEqual(Layer.unsaved_guard, dialog.layer);
+    try std.testing.expect(!dialog.close_requested);
 }
