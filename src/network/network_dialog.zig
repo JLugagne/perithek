@@ -503,9 +503,11 @@ pub const NetworkDialog = struct {
         }
 
         const next_count = if (count) |reported| @max(reported, 1) else 1;
+        const host_key = sandbox.resync.normalizeBaselineHost(host);
 
         for (self.connections) |*entry| {
-            if (!std.mem.eql(u8, entry.host, host)) continue;
+            const entry_key = sandbox.resync.normalizeBaselineHost(entry.host);
+            if (!std.mem.eql(u8, entry_key, host_key)) continue;
             entry.decision = .deny;
             entry.count = @max(entry.count +| 1, next_count);
             if (cleaned_reason) |text| {
@@ -7603,4 +7605,19 @@ test "SessionDialogs live blocked events update an open Network dialog connectio
         if (std.mem.eql(u8, entry.host, "fresh.example.com:443")) fresh = entry;
     }
     try std.testing.expectEqual(@as(u64, 3), fresh.?.count);
+}
+
+test "REVIEW-BUG network live blocked event duplicates host:port connection entry" {
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{
+        .policy_ls_json = "{\"rules\":[]}",
+        .policy_log_json = "{\"updated_at\":null,\"allowed\":[],\"blocked\":[{\"host\":\"registry.npmjs.org\",\"count\":3}]}",
+        .approvals_json = "[]",
+    });
+    var dialog = try NetworkDialog.init(allocator, "claude-demo");
+    defer dialog.deinit();
+    try dialog.loadFromBackend(fake.asBackend());
+    try std.testing.expectEqual(@as(usize, 1), dialog.connectionCount());
+    try dialog.applyLiveBlockedEvent("registry.npmjs.org:443", 4, null);
+    try std.testing.expectEqual(@as(usize, 1), dialog.connectionCount());
 }

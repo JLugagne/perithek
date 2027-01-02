@@ -104,11 +104,15 @@ pub const RespondResult = struct {
     }
 };
 
-/// Execute a prepared `RespondPlan` against `backend`, publishing live step
-/// descriptions to `progress` without touching any dialog UI state.
-pub fn executeRespondPlan(
+fn setFirstDetail(allocator: std.mem.Allocator, out: *RespondResult, text: []const u8) void {
+    if (out.first_detail == null) {
+        out.first_detail = allocator.dupe(u8, text) catch null;
+    }
+}
+
+fn executeRespondPlanInternal(
     allocator: std.mem.Allocator,
-    backend: sandbox.backend.SbxBackend,
+    backend: ?sandbox.backend.SbxBackend,
     plan: *const RespondPlan,
     progress: ?*tui.loader.Progress,
 ) RespondResult {
@@ -123,12 +127,27 @@ pub fn executeRespondPlan(
         if (target.skip_reason) |reason| {
             out.failed += 1;
             if (target.validation_error) out.had_error = true;
-            if (out.first_detail == null) {
-                out.first_detail = allocator.dupe(u8, reason) catch null;
-            }
+            setFirstDetail(allocator, &out, reason);
             continue;
         }
         const opt_id = target.option_id orelse {
+            out.failed += 1;
+            continue;
+        };
+        if (security.input.validateApprovalId(target.id)) |_| {
+            if (security.input.validateOptionId(opt_id)) |_| {} else |_| {
+                out.failed += 1;
+                out.had_error = true;
+                setFirstDetail(allocator, &out, "invalid option identifier");
+                continue;
+            }
+        } else |_| {
+            out.failed += 1;
+            out.had_error = true;
+            setFirstDetail(allocator, &out, "invalid approval identifier");
+            continue;
+        }
+        const be = backend orelse {
             out.failed += 1;
             continue;
         };
@@ -140,7 +159,7 @@ pub fn executeRespondPlan(
                 p.setFmt("{s} {s}...", .{ verb, label });
             }
         }
-        switch (backend.respondApproval(allocator, target.id, opt_id)) {
+        switch (be.respondApproval(allocator, target.id, opt_id)) {
             .ok => {
                 out.succeeded += 1;
                 const id_copy = allocator.dupe(u8, target.id) catch null;
@@ -149,32 +168,45 @@ pub fn executeRespondPlan(
                 }
             },
             .err => |be_val| {
-                var be = be_val;
-                defer be.deinit(allocator);
+                var be_err = be_val;
+                defer be_err.deinit(allocator);
                 out.failed += 1;
                 out.had_error = true;
                 if (out.first_detail == null) {
-                    const stderr = be.sanitizedStderr();
+                    const stderr = be_err.sanitizedStderr();
                     out.first_detail = if (stderr.len > 0)
-                        std.fmt.allocPrint(allocator, "approval response failed: {s}: {s}", .{ be.summary(), stderr }) catch null
+                        std.fmt.allocPrint(allocator, "approval response failed: {s}: {s}", .{ be_err.summary(), stderr }) catch null
                     else
-                        std.fmt.allocPrint(allocator, "approval response failed: {s}", .{be.summary()}) catch null;
+                        std.fmt.allocPrint(allocator, "approval response failed: {s}", .{be_err.summary()}) catch null;
                 }
             },
         }
     }
 
     if (out.had_error) {
-        if (progress) |p| p.set("Refreshing open approvals...");
-        switch (backend.listApprovals(allocator)) {
-            .ok => |items| out.refreshed_items = items,
-            .err => |be_val| {
-                var be = be_val;
-                be.deinit(allocator);
-            },
+        if (backend) |be| {
+            if (progress) |p| p.set("Refreshing open approvals...");
+            switch (be.listApprovals(allocator)) {
+                .ok => |items| out.refreshed_items = items,
+                .err => |be_val| {
+                    var be_err = be_val;
+                    be_err.deinit(allocator);
+                },
+            }
         }
     }
     return out;
+}
+
+/// Execute a prepared `RespondPlan` against `backend`, publishing live step
+/// descriptions to `progress` without touching any dialog UI state.
+pub fn executeRespondPlan(
+    allocator: std.mem.Allocator,
+    backend: sandbox.backend.SbxBackend,
+    plan: *const RespondPlan,
+    progress: ?*tui.loader.Progress,
+) RespondResult {
+    return executeRespondPlanInternal(allocator, backend, plan, progress);
 }
 
 const OptionTokenClass = struct {
@@ -385,7 +417,14 @@ pub const ApprovalStore = struct {
             return error.OutOfMemory;
         };
         for (owned) |request| {
-            new_items.appendAssumeCapacity(.{ .request = request, .selected_grant = 0 });
+            var selected_grant: usize = 0;
+            for (self.items.items) |*old_item| {
+                if (std.mem.eql(u8, old_item.id(), request.id)) {
+                    selected_grant = old_item.selected_grant;
+                    break;
+                }
+            }
+            new_items.appendAssumeCapacity(.{ .request = request, .selected_grant = selected_grant });
         }
         if (owned.len > 0) self.allocator.free(owned);
         self.freeItems();
@@ -1037,7 +1076,7 @@ pub const ApprovalStore = struct {
             }
         }
         if (!any_callable) {
-            var res = executeRespondPlan(self.allocator, undefined, &plan, null);
+            var res = executeRespondPlanInternal(self.allocator, null, &plan, null);
             defer res.deinit(self.allocator);
             _ = try self.applyRespondResult(&res);
             plan.deinit(self.allocator);
@@ -2071,4 +2110,45 @@ test "NET-APR-001.I3 checklist and batch operations pass checkAllAllocationFailu
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG network approval refresh resets selected grant option" {
+    const allocator = std.testing.allocator;
+    const json = try readFixture(allocator, "testdata/sbx/json/approval_ls.json");
+    defer allocator.free(json);
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    var store = try ApprovalStore.init(allocator, "claude-demo");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+    store.cycleGrantNext();
+    try std.testing.expectEqualStrings("opt-allow-persist", store.selectedGrantOption().?.id);
+    const refreshed = try sandbox.json_parsers.parseApprovalLs(allocator, json);
+    try store.replaceFromOwnedApprovals(refreshed);
+    try std.testing.expectEqualStrings("opt-allow-persist", store.selectedGrantOption().?.id);
+}
+
+test "REVIEW-BUG network executeRespondPlan bypasses validation for hand-built plan" {
+    const allocator = std.testing.allocator;
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{});
+    var plan = RespondPlan{ .mode = .grant, .is_batch = true };
+    defer plan.deinit(allocator);
+    try plan.targets.append(allocator, .{
+        .id = try allocator.dupe(u8, "--evil"),
+        .option_id = try allocator.dupe(u8, "--opt"),
+        .title = try allocator.dupe(u8, "bad"),
+    });
+    var result = executeRespondPlan(allocator, fake.asBackend(), &plan, null);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), fake.approval_responses);
+}
+
+test "REVIEW-BUG network all-skipped invalid batch executes with undefined backend" {
+    const allocator = std.testing.allocator;
+    const json = "[{\"id\":\"--evil\",\"title\":\"Bad\",\"sandbox_name\":\"s\",\"options\":[{\"id\":\"allow\",\"label\":\"Allow\"}]}]";
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .approvals_json = json });
+    var store = try ApprovalStore.init(allocator, "s");
+    defer store.deinit();
+    try store.loadFromBackend(fake.asBackend());
+    try store.toggleCheckAll();
+    _ = try store.prepareRespondPlan(.host_user_key, .grant);
 }

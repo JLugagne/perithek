@@ -5,7 +5,7 @@ const sandbox = @import("sandbox");
 /// Fixed notification ring capacity (`NET-NTF-001.I1`).
 pub const capacity: usize = 256;
 /// Maximum stored sanitized text bytes per entry.
-pub const max_text_bytes: usize = 256;
+pub const max_text_bytes: usize = 512;
 /// Maximum stored sanitized reason bytes per blocked entry.
 pub const max_reason_bytes: usize = 96;
 
@@ -555,4 +555,15 @@ test "NET-NTF-001.I1 feed pushes pass checkAllAllocationFailures without leaks" 
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Impl.run, .{});
+}
+
+test "REVIEW-BUG network notification host truncation changes valid port suffix" {
+    const allocator = std.testing.allocator;
+    var host: [253]u8 = @splat('a');
+    var raw_buf: [260]u8 = undefined;
+    const raw = try std.fmt.bufPrint(&raw_buf, "{s}:443", .{host[0..]});
+    var feed = NotificationFeed{};
+    try feed.pushBlocked(allocator, raw, 1, null);
+    try std.testing.expectEqualStrings(raw, feed.entryAt(0).?.text());
+    try std.testing.expectEqualStrings(raw, feed.selectedAllowHost() orelse return error.TestUnexpectedResult);
 }

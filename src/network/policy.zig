@@ -118,15 +118,22 @@ fn parseHostPort(raw: []const u8) HostParts {
     if (raw[0] == '[') {
         const close = std.mem.indexOfScalar(u8, raw, ']') orelse return .{ .host = raw, .port = null };
         const inside = raw[1..close];
-        _ = std.Io.net.IpAddress.parseIp6(inside, 0) catch return .{ .host = raw, .port = null, .valid = false };
-        const rest = raw[close + 1 ..];
-        if (rest.len == 0) return .{ .host = inside, .port = null };
-        if (rest[0] != ':') return .{ .host = raw, .port = null, .valid = false };
-        const port_text = rest[1..];
-        if (!allAsciiDigits(port_text)) return .{ .host = raw, .port = null, .valid = false };
-        const port = std.fmt.parseInt(u16, port_text, 10) catch return .{ .host = raw, .port = null, .valid = false };
-        if (port == 0) return .{ .host = raw, .port = null, .valid = false };
-        return .{ .host = inside, .port = port };
+        if (std.mem.indexOfScalar(u8, inside, ':') != null) {
+            _ = std.Io.net.IpAddress.parseIp6(inside, 0) catch return .{ .host = raw, .port = null, .valid = false };
+            const rest = raw[close + 1 ..];
+            if (rest.len == 0) return .{ .host = inside, .port = null };
+            if (rest[0] != ':') return .{ .host = raw, .port = null, .valid = false };
+            const port_text = rest[1..];
+            if (!allAsciiDigits(port_text)) return .{ .host = raw, .port = null, .valid = false };
+            const port = std.fmt.parseInt(u16, port_text, 10) catch return .{ .host = raw, .port = null, .valid = false };
+            if (port == 0) return .{ .host = raw, .port = null, .valid = false };
+            return .{ .host = inside, .port = port };
+        }
+        if (inside.len == 0) return .{ .host = raw, .port = null, .valid = false };
+        // A leading `[...]` without a colon is an sbx glob character class
+        // (e.g. `[a-z].example.com:443`) rather than a bracketed IPv6 literal.
+        // Fall through to generic optional-port parsing so the brackets are
+        // preserved for hostPatternMatches.
     }
     const colon_index = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return .{ .host = raw, .port = null };
     if (std.mem.indexOfScalar(u8, raw[0..colon_index], ':') != null) {
@@ -146,6 +153,43 @@ fn asciiEndsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return std.ascii.eqlIgnoreCase(haystack[haystack.len - needle.len ..], needle);
 }
 
+fn findBracketEnd(pattern: []const u8, start: usize) ?usize {
+    if (start >= pattern.len or pattern[start] != '[') return null;
+    var i = start + 1;
+    if (i >= pattern.len) return null;
+    if (pattern[i] == '!' or pattern[i] == '^') i += 1;
+    if (i >= pattern.len or pattern[i] == ']') return null;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == ']') return i + 1;
+    }
+    return null;
+}
+
+fn bracketClassMatches(content: []const u8, byte: u8) bool {
+    if (content.len == 0) return false;
+    var i: usize = 0;
+    var negated = false;
+    if (content[0] == '!' or content[0] == '^') {
+        negated = true;
+        i = 1;
+    }
+    if (i >= content.len) return false;
+    const host_ch = std.ascii.toLower(byte);
+    var matched = false;
+    while (i < content.len) {
+        if (i + 2 < content.len and content[i + 1] == '-') {
+            const lo = std.ascii.toLower(content[i]);
+            const hi = std.ascii.toLower(content[i + 2]);
+            if (host_ch >= lo and host_ch <= hi) matched = true;
+            i += 3;
+        } else {
+            if (std.ascii.toLower(content[i]) == host_ch) matched = true;
+            i += 1;
+        }
+    }
+    return matched != negated;
+}
+
 fn globMatchesHost(pattern: []const u8, host: []const u8) bool {
     if (pattern.len == 0) return host.len == 0;
     var p: usize = 0;
@@ -153,6 +197,22 @@ fn globMatchesHost(pattern: []const u8, host: []const u8) bool {
     var star_p: ?usize = null;
     var star_h: usize = 0;
     while (h < host.len) {
+        if (p < pattern.len and pattern[p] == '[') {
+            if (findBracketEnd(pattern, p)) |end| {
+                if (bracketClassMatches(pattern[p + 1 .. end - 1], host[h])) {
+                    p = end;
+                    h += 1;
+                    continue;
+                }
+                if (star_p) |sp| {
+                    p = sp + 1;
+                    star_h += 1;
+                    h = star_h;
+                    continue;
+                }
+                return false;
+            }
+        }
         if (p < pattern.len and (pattern[p] == '?' or std.ascii.eqlIgnoreCase(pattern[p .. p + 1], host[h .. h + 1]))) {
             p += 1;
             h += 1;
@@ -195,7 +255,7 @@ fn hostPatternMatches(pattern_in: []const u8, host_in: []const u8) bool {
         if (host.len <= suffix.len + 1) return false;
         return host[host.len - suffix.len - 1] == '.' and asciiEndsWithIgnoreCase(host, suffix);
     }
-    if (std.mem.indexOfAny(u8, pattern, "*?") != null) {
+    if (std.mem.indexOfAny(u8, pattern, "*?[") != null) {
         return globMatchesHost(pattern, host);
     }
     return std.ascii.eqlIgnoreCase(pattern, host);
@@ -697,6 +757,12 @@ pub fn resolveConflictTargetsWithProgress(
     _ = try security.authz.authorize(origin, action);
     try security.input.validateSandboxName(sandbox_name);
     try security.input.validateHostname(host);
+    for (targets) |target| {
+        switch (target) {
+            .id => |id| try security.input.validatePolicyRuleId(id),
+            .resource => |resource| try security.input.validateHostname(resource),
+        }
+    }
 
     for (targets, 0..) |target, idx| {
         if (progress) |p| {
@@ -1557,4 +1623,48 @@ test "NET-POL-001.I5 resolveConflictByResourceAndRetry validates origin, sandbox
     try std.testing.expectEqual(@as(usize, 0), backend.allow_calls);
     try std.testing.expectEqual(@as(usize, 1), backend.deny_calls);
     try std.testing.expectEqual(@as(usize, 1), backend.policy_list_calls);
+}
+
+test "REVIEW-BUG network bracket wildcard patterns are rejected by policy matching" {
+    var allow_resources = [_][]u8{@constCast("[a-z].example.com:443")};
+    const allow_rule = sandbox.backend.PolicyRule{
+        .scope = @constCast("sandbox:s"),
+        .applies_to = @constCast("sandbox:s"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("allow"),
+        .editable = true,
+        .resources = allow_resources[0..],
+    };
+    try std.testing.expect(ruleMatchesHost(&allow_rule, "a.example.com:443"));
+
+    var deny_resources = [_][]u8{@constCast("[a-z].example.com")};
+    const global_deny = sandbox.backend.PolicyRule{
+        .scope = @constCast("global"),
+        .resource_type = @constCast("network"),
+        .decision = @constCast("deny"),
+        .resources = deny_resources[0..],
+    };
+    try std.testing.expect(isShadowedByOuterDeny(&.{global_deny}, "a.example.com"));
+}
+
+test "REVIEW-BUG network resolveConflictTargetsWithProgress forwards unvalidated selector" {
+    var fake = sandbox.fake_backend.FakeSbxBackend.init(.{ .policy_ls_json = "{\"rules\":[]}" });
+    const bad_id = try std.testing.allocator.dupe(u8, "--evil");
+    defer std.testing.allocator.free(bad_id);
+    const targets = [_]ConflictRemovalTarget{.{ .id = bad_id }};
+    try std.testing.expectError(
+        error.InitialHyphen,
+        resolveConflictTargetsWithProgress(
+            std.testing.allocator,
+            fake.asBackend(),
+            "claude-demo",
+            "api.example.com",
+            .allow,
+            &targets,
+            .host_user_key,
+            null,
+            null,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.rule_removals);
 }
